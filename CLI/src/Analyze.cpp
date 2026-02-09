@@ -183,6 +183,7 @@ static void displayHelp(const char* argv0)
     printf("  --mode={strict|nonstrict}: set the analyzer to use the given mode as the default for typechecking (default: `nonstrict`)\n");
     printf("  --solver={new|old}: selects which typechecker to use (default: `new`)\n");
     printf("  --timetrace: record compiler time tracing information into trace.json\n");
+    printf("  --version: display version information\n");
 }
 
 static int assertionHandler(const char* expr, const char* file, int line, const char* function)
@@ -444,6 +445,12 @@ int main(int argc, char** argv)
     if (argc >= 2 && strcmp(argv[1], "--help") == 0)
     {
         displayHelp(argv[0]);
+        return 0;
+    }
+
+    if (argc >= 2 && strcmp(argv[1], "--version") == 0)
+    {
+        printf("Luau %s\n", LUAU_VERSION);
         return 0;
     }
 
