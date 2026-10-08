@@ -292,6 +292,10 @@ struct Subtyping
     // a covariant test where an invariant test would otherwise be required.
     const DenseHashSet<TypeId>* uniqueTypes = nullptr;
 
+    // If set, a generic that is in scope is not assumed to be never when it is
+    // the subtype, and the generic part of a normalized type is not ignored.
+    bool rigidGenerics = false;
+
     using SeenSet = DenseHashSet<std::pair<TypeId, TypeId>, TypePairHash>;
     using SeenTypePackSet = DenseHashSet<std::pair<TypePackId, TypePackId>, TypePairHash>;
 
