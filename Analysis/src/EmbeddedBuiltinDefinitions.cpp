@@ -7,6 +7,7 @@
 
 LUAU_FASTFLAG(LuauBufferVectorLibrary)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAG(DebugLuauVectorAxisConstants)
 LUAU_FASTFLAGVARIABLE(LuauEZAddBuiltins)
 LUAU_FASTFLAGVARIABLE(LuauNarrowSelectSignature)
 
@@ -841,6 +842,14 @@ end
     table.registerProp("lerp", "@checked (vec1: vector, vec2: vector, t: number) -> vector");
     table.registerProp("zero", "vector");
     table.registerProp("one", "vector");
+
+    // 'waxis' is not included because it only exists in 4-wide vector mode
+    if (FFlag::DebugLuauVectorAxisConstants)
+    {
+        table.registerProp("xaxis", "vector");
+        table.registerProp("yaxis", "vector");
+        table.registerProp("zaxis", "vector");
+    }
 }
 
 static void buildClassDefinitions(TypeDefBuilder& builder)
