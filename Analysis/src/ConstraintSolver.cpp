@@ -3,7 +3,6 @@
 
 #include "Luau/Anyification.h"
 #include "Luau/ApplyTypeFunction.h"
-#include "Luau/AstUtils.h"
 #include "Luau/BuiltinTypeFunctions.h"
 #include "Luau/Clone.h"
 #include "Luau/Common.h"
@@ -33,6 +32,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
 LUAU_FASTINTVARIABLE(LuauSolverConstraintLimit, 1000)
@@ -42,13 +42,14 @@ LUAU_FASTFLAGVARIABLE(DebugLuauAssertOnForcedConstraint)
 LUAU_FASTFLAGVARIABLE(DebugLuauLogSolver)
 LUAU_FASTFLAGVARIABLE(DebugLuauLogBindings)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAGVARIABLE(LuauForceLess)
 LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
 LUAU_FASTFLAGVARIABLE(LuauTraverseScopeToFunction)
 LUAU_FLAGVERSION(LuauTraverseScopeToFunction, 2)
+LUAU_FASTFLAGVARIABLE(LuauIterableMetatableSelfReference)
 LUAU_FASTFLAGVARIABLE(LuauEqualityConstraintBinds)
 LUAU_FASTFLAGVARIABLE(LuauNonreentrantLookupTableProp)
 LUAU_FASTFLAG(LuauOneBitAssumedConstraintTracking)
+LUAU_FASTFLAGVARIABLE(LuauAssignIndexHandlesUnions)
 LUAU_FASTFLAGVARIABLE(LuauIterableConstraintUnionIndexers)
 
 namespace Luau
@@ -838,7 +839,6 @@ void ConstraintSolver::bind(NotNull<const Constraint> constraint, TypePackId tp,
 
 bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool force)
 {
-
     LUAU_ASSERT(force || !cgraph->hasUnsolvedDependencies(constraint.get()));
     bool success = false;
 
@@ -849,7 +849,7 @@ bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool fo
     else if (auto gc = get<GeneralizationConstraint>(*constraint))
         success = tryDispatch(*gc, constraint);
     else if (auto ic = get<IterableConstraint>(*constraint))
-        success = tryDispatch(*ic, constraint, force);
+        success = tryDispatch(*ic, constraint);
     else if (auto nc = get<NameConstraint>(*constraint))
         success = tryDispatch(*nc, constraint);
     else if (auto taec = get<TypeAliasExpansionConstraint>(*constraint))
@@ -857,7 +857,7 @@ bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool fo
     else if (auto fcc = get<FunctionCallConstraint>(*constraint))
         success = tryDispatch(*fcc, constraint);
     else if (auto fcc = get<FunctionCheckConstraint>(*constraint))
-        success = tryDispatch(*fcc, constraint, force);
+        success = tryDispatch(*fcc, constraint);
     else if (auto hpc = get<HasPropConstraint>(*constraint))
         success = tryDispatch(*hpc, constraint);
     else if (auto spc = get<HasIndexerConstraint>(*constraint))
@@ -871,7 +871,7 @@ bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool fo
     else if (auto rc = get<ReduceConstraint>(*constraint))
         success = tryDispatch(*rc, constraint, force);
     else if (auto rpc = get<ReducePackConstraint>(*constraint))
-        success = tryDispatch(*rpc, constraint, force);
+        success = tryDispatch(*rpc, constraint);
     else if (auto eqc = get<EqualityConstraint>(*constraint))
         success = tryDispatch(*eqc, constraint);
     else if (auto sc = get<SimplifyConstraint>(*constraint))
@@ -881,7 +881,7 @@ bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool fo
     else if (auto esgc = get<TypeInstantiationConstraint>(*constraint))
         success = tryDispatch(*esgc, constraint);
     else if (auto ptc = get<PushTypeConstraint>(*constraint))
-        success = tryDispatch(*ptc, constraint, force);
+        success = tryDispatch(*ptc, constraint);
     else
         LUAU_ASSERT(false);
 
@@ -1021,11 +1021,8 @@ bool ConstraintSolver::tryDispatch(const GeneralizationConstraint& c, NotNull<co
     return true;
 }
 
-bool ConstraintSolver::tryDispatch(const IterableConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const IterableConstraint& c, NotNull<const Constraint> constraint)
 {
-    if (FFlag::LuauForceLess)
-        force = false;
-
     /*
      * for .. in loops can play out in a bunch of different ways depending on
      * the shape of iteratee.
@@ -1052,13 +1049,6 @@ bool ConstraintSolver::tryDispatch(const IterableConstraint& c, NotNull<const Co
 
     auto block_ = [&](auto&& t)
     {
-        if (force)
-        {
-            // If we haven't figured out the type of the iteratee by now,
-            // there's nothing we can do.
-            return true;
-        }
-
         block(t, constraint);
         return false;
     };
@@ -1136,7 +1126,7 @@ bool ConstraintSolver::tryDispatch(const IterableConstraint& c, NotNull<const Co
     }
 
     else
-        return tryDispatchIterableTable(iterator.head[0], c, constraint, force);
+        return tryDispatchIterableTable(iterator.head[0], c, constraint);
 
     return true;
 }
@@ -1764,11 +1754,8 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
     return true;
 }
 
-bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<const Constraint> constraint)
 {
-    if (FFlag::LuauForceLess)
-        force = false;
-
     TypeId fn = follow(c.fn);
     const TypePackId argsPack = follow(c.argsPack);
 
@@ -1836,7 +1823,7 @@ bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<con
         // We need `keyof<Direction>` to reduce prior to inferring that the
         // arguments to `move` must generalize to their lower bounds. This
         // is how we ensure that ordering.
-        if (!force && !result.incompleteTypes.empty())
+        if (!result.incompleteTypes.empty())
         {
             for (const auto& [newExpectedTy, newTargetTy, newExpr] : result.incompleteTypes)
             {
@@ -1904,8 +1891,10 @@ bool ConstraintSolver::tryDispatch(const HasPropConstraint& c, NotNull<const Con
     // It doesn't matter whether this type came from an indexer or not.
     auto [blocked, result, _isIndex] =
         FFlag::LuauNonreentrantLookupTableProp
-            ? lookupTableProp(constraint, subjectType, c.prop, ValueContext::RValue, c.inConditional, c.suppressSimplification)
-            : lookupTableProp_DEPRECATED(constraint, subjectType, c.prop, ValueContext::RValue, c.inConditional, c.suppressSimplification);
+            ? lookupTableProp(constraint, subjectType, c.prop, ValueContext::RValue, c.inConditional, c.suppressSimplification, c.privateField)
+            : lookupTableProp_DEPRECATED(
+                  constraint, subjectType, c.prop, ValueContext::RValue, c.inConditional, c.suppressSimplification, c.privateField
+              );
 
     if (!blocked.empty())
     {
@@ -2173,6 +2162,28 @@ bool ConstraintSolver::tryDispatch(const AssignPropConstraint& c, NotNull<const 
 
     if (auto lhsExternType = get<ExternType>(lhsType))
     {
+        if (FFlag::DebugLuauUserDefinedClasses && c.privateField)
+        {
+            // lhsType could be an extern type which needs to index with brackets
+            if (!lhsExternType->relation)
+            {
+                bind(constraint, c.propType, builtinTypes->anyType);
+                return true;
+            }
+
+            if (const TypeId* propType = lhsExternType->privateProps.find(propName))
+            {
+                bind(constraint, c.propType, *propType);
+                unify(constraint, rhsType, c.propType);
+                return true;
+            }
+            else
+            {
+                bind(constraint, c.propType, builtinTypes->anyType);
+                return true;
+            }
+        }
+
         const Property* prop = lookupExternTypeProp(lhsExternType, propName);
         if (!prop || !prop->writeTy.has_value())
         {
@@ -2185,9 +2196,16 @@ bool ConstraintSolver::tryDispatch(const AssignPropConstraint& c, NotNull<const 
         return true;
     }
 
+    if (FFlag::DebugLuauUserDefinedClasses && c.privateField)
+    {
+        bind(constraint, c.propType, builtinTypes->anyType);
+        unify(constraint, lhsType, builtinTypes->objectType);
+        return true;
+    }
 
     if (auto lhsFree = getMutable<FreeType>(lhsType))
     {
+
         auto lhsFreeUpperBound = follow(lhsFree->upperBound);
 
         const auto [blocked, maybeTy, isIndex] =
@@ -2419,7 +2437,6 @@ bool ConstraintSolver::tryDispatch(const AssignIndexConstraint& c, NotNull<const
 
     if (auto lhsIntersection = getMutable<IntersectionType>(lhsType))
     {
-
         TypeIds parts;
 
         for (TypeId t : lhsIntersection)
@@ -2460,6 +2477,47 @@ bool ConstraintSolver::tryDispatch(const AssignIndexConstraint& c, NotNull<const
         TypeId res = simplifyIntersection(constraint->scope, constraint->location, std::move(parts));
 
         unify(constraint, rhsType, res);
+    }
+
+    if (FFlag::LuauAssignIndexHandlesUnions)
+    {
+        if (const UnionType* lhsUnion = get<UnionType>(lhsType))
+        {
+            TypeIds indexParts, indexResultParts;
+            for (TypeId t : lhsUnion)
+            {
+                t = follow(t);
+                if (const TableType* tbl = get<TableType>(t))
+                {
+                    if (tbl->indexer)
+                    {
+                        indexParts.insert(tbl->indexer->indexType);
+                        indexResultParts.insert(tbl->indexer->indexResultType);
+                    }
+                }
+                else if (const ExternType* ex = get<ExternType>(t))
+                {
+                    for (; ex != nullptr; ex = get<ExternType>(ex->parent))
+                    {
+                        if (ex->indexer)
+                        {
+                            indexParts.insert(ex->indexer->indexType);
+                            indexResultParts.insert(ex->indexer->indexResultType);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            TypeId index = simplifyIntersection(constraint->scope, constraint->location, std::move(indexParts));
+            unify(constraint, indexType, index);
+
+            TypeId indexResult = simplifyIntersection(constraint->scope, constraint->location, std::move(indexResultParts));
+            unify(constraint, rhsType, indexResult);
+            bind(constraint, c.propType, indexResult);
+
+            return true;
+        }
     }
 
     // Other types do not support index assignment.
@@ -2589,15 +2647,12 @@ bool ConstraintSolver::tryDispatch(const ReduceConstraint& c, NotNull<const Cons
     return reductionFinished;
 }
 
-bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const Constraint> constraint)
 {
-    if (FFlag::LuauForceLess)
-        force = false;
-
     TypePackId tp = follow(c.tp);
 
     TypeFunctionContext context{NotNull{this}, constraint->scope, constraint, subtyping};
-    FunctionGraphReductionResult result = reduceTypeFunctions(tp, constraint->location, NotNull{&context}, force);
+    FunctionGraphReductionResult result = reduceTypeFunctions(tp, constraint->location, NotNull{&context}, false);
 
     for (TypeId r : result.reducedTypes)
         unblock(r, constraint->location);
@@ -2607,7 +2662,7 @@ bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const 
 
     bool reductionFinished = result.blockedTypes.empty() && result.blockedPacks.empty();
 
-    if (force || reductionFinished)
+    if (reductionFinished)
     {
         // if we're completely dispatching this constraint, we want to record any uninhabited type functions to unblock.
         for (auto error : result.errors)
@@ -2618,9 +2673,6 @@ bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const 
                 uninhabitedTypeFunctions.insert(utpf->tp);
         }
     }
-
-    if (force)
-        return true;
 
     for (TypeId b : result.blockedTypes)
         block(b, constraint);
@@ -2942,11 +2994,8 @@ TypeId ConstraintSolver::instantiateFunctionType(
     return *result;
 }
 
-bool ConstraintSolver::tryDispatch(const PushTypeConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const PushTypeConstraint& c, NotNull<const Constraint> constraint)
 {
-    if (FFlag::LuauForceLess)
-        force = false;
-
     Unifier2 u2{arena, builtinTypes, constraint->scope, NotNull{&iceReporter}, &uninhabitedTypeFunctions};
 
     // NOTE: If we don't do this check up front, we almost immediately start
@@ -2954,9 +3003,7 @@ bool ConstraintSolver::tryDispatch(const PushTypeConstraint& c, NotNull<const Co
     if (isBlocked(c.expectedType))
     {
         block(c.expectedType, constraint);
-        // If we're forcing this constraint and the expected type is blocked, we
-        // should just bail.
-        return force;
+        return false;
     }
 
     DenseHashSet<const void*> empty;
@@ -2964,9 +3011,7 @@ bool ConstraintSolver::tryDispatch(const PushTypeConstraint& c, NotNull<const Co
         c.astTypes, c.astExpectedTypes, NotNull{this}, NotNull{constraint}, NotNull{&empty}, NotNull{&u2}, subtyping, c.expectedType, c.expr
     );
 
-    // If we're forcing this constraint, just early exit: we can continue
-    // inferring the rest of the file, we might just error when we shouldn't.
-    if (force || result.incompleteTypes.empty())
+    if (result.incompleteTypes.empty())
         return true;
 
     for (auto [newExpectedTy, newTargetTy, newExpr] : result.incompleteTypes)
@@ -2989,11 +3034,8 @@ bool ConstraintSolver::tryDispatch(const PushTypeConstraint& c, NotNull<const Co
     return true;
 }
 
-bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const IterableConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const IterableConstraint& c, NotNull<const Constraint> constraint)
 {
-    if (FFlag::LuauForceLess)
-        force = false;
-
     iteratorTy = follow(iteratorTy);
 
     if (get<FreeType>(iteratorTy))
@@ -3063,7 +3105,7 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
          *
          * We should eventually introduce a type function to talk about iteration.
          */
-        if (iteratorTable->state == TableState::Free && !force)
+        if (iteratorTable->state == TableState::Free)
             return block(iteratorTy, constraint);
 
         if (iteratorTable->indexer)
@@ -3154,7 +3196,14 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
     else if (auto iteratorMetatable = get<MetatableType>(iteratorTy))
     {
         // If the metatable does not contain a `__iter` metamethod, then we iterate over the table part of the metatable.
-        return tryDispatchIterableTable(iteratorMetatable->table, c, constraint, force);
+        // If we encounter a degenerate metatable, where table points to the original type, then don't recurse.
+        if (FFlag::LuauIterableMetatableSelfReference && follow(iteratorMetatable->table) == iteratorTy)
+        {
+            unpack(builtinTypes->errorType);
+            return true;
+        }
+
+        return tryDispatchIterableTable(iteratorMetatable->table, c, constraint);
     }
     else if (auto primitiveTy = get<PrimitiveType>(iteratorTy); primitiveTy && primitiveTy->type == PrimitiveType::Type::Table)
         unpack(builtinTypes->unknownType);
@@ -3293,12 +3342,14 @@ TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
     const std::string& propName,
     ValueContext context,
     bool inConditional,
-    bool suppressSimplification
+    bool suppressSimplification,
+    bool privateField
 )
 {
     LUAU_ASSERT(!FFlag::LuauNonreentrantLookupTableProp);
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !privateField);
     DenseHashSet<TypeId> seen;
-    return lookupTableProp_DEPRECATED(constraint, subjectType, propName, context, inConditional, suppressSimplification, seen);
+    return lookupTableProp_DEPRECATED(constraint, subjectType, propName, context, inConditional, suppressSimplification, privateField, seen);
 }
 
 TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
@@ -3308,10 +3359,12 @@ TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
     ValueContext context,
     bool inConditional,
     bool suppressSimplification,
+    bool privateField,
     DenseHashSet<TypeId>& seen
 )
 {
     LUAU_ASSERT(!FFlag::LuauNonreentrantLookupTableProp);
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !privateField);
     if (seen.contains(subjectType))
         return {};
 
@@ -3327,6 +3380,9 @@ TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
     }
     else if (auto ttv = getMutable<TableType>(subjectType))
     {
+        if (FFlag::DebugLuauUserDefinedClasses && privateField)
+            return {{}, std::nullopt};
+
         if (auto prop = ttv->props.find(propName); prop != ttv->props.end())
         {
             switch (context)
@@ -3396,11 +3452,11 @@ TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
     else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::LValue)
     {
         // TODO __newindex: CLI-199848
-        return lookupTableProp_DEPRECATED(constraint, mt->table, propName, context, inConditional, suppressSimplification, seen);
+        return lookupTableProp_DEPRECATED(constraint, mt->table, propName, context, inConditional, suppressSimplification, privateField, seen);
     }
     else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::RValue)
     {
-        auto result = lookupTableProp_DEPRECATED(constraint, mt->table, propName, context, inConditional, suppressSimplification, seen);
+        auto result = lookupTableProp_DEPRECATED(constraint, mt->table, propName, context, inConditional, suppressSimplification, privateField, seen);
         if (!result.blockedTypes.empty() || result.propType)
             return result;
 
@@ -3435,13 +3491,22 @@ TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
                 }
             }
             else
-                return lookupTableProp_DEPRECATED(constraint, indexType, propName, context, inConditional, suppressSimplification, seen);
+                return lookupTableProp_DEPRECATED(
+                    constraint, indexType, propName, context, inConditional, suppressSimplification, privateField, seen
+                );
         }
         else if (get<MetatableType>(mtt))
-            return lookupTableProp_DEPRECATED(constraint, mtt, propName, context, inConditional, suppressSimplification, seen);
+            return lookupTableProp_DEPRECATED(constraint, mtt, propName, context, inConditional, suppressSimplification, privateField, seen);
     }
     else if (auto ct = get<ExternType>(subjectType))
     {
+        if (FFlag::DebugLuauUserDefinedClasses && privateField)
+        {
+            if (const TypeId* propType = lookupPrivateProp(ct, propName))
+                return {{}, *propType, false};
+            return {{}, std::nullopt};
+        }
+
         if (auto p = lookupExternTypeProp(ct, propName))
             return {{}, context == ValueContext::RValue ? p->readTy : p->writeTy};
 
@@ -3477,16 +3542,25 @@ TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
         if (indexProp->second.isWriteOnly())
             return {{}, builtinTypes->errorType};
 
-        return lookupTableProp_DEPRECATED(constraint, *indexProp->second.readTy, propName, context, inConditional, suppressSimplification, seen);
+        return lookupTableProp_DEPRECATED(
+            constraint, *indexProp->second.readTy, propName, context, inConditional, suppressSimplification, privateField, seen
+        );
     }
     else if (auto ft = get<FreeType>(subjectType))
     {
+        // If we see a private field access, we just bind to the top object type and give up
+        if (FFlag::DebugLuauUserDefinedClasses && privateField)
+        {
+            unify(constraint, subjectType, builtinTypes->objectType);
+            return {{}, std::nullopt};
+        }
+
         const TypeId upperBound = follow(ft->upperBound);
 
         if (get<TableType>(upperBound) || get<PrimitiveType>(upperBound))
         {
             TablePropLookupResult res =
-                lookupTableProp_DEPRECATED(constraint, upperBound, propName, context, inConditional, suppressSimplification, seen);
+                lookupTableProp_DEPRECATED(constraint, upperBound, propName, context, inConditional, suppressSimplification, privateField, seen);
             // Here, res.propType is empty if res is a sealed table or a primitive that lacks the property.
             // When this happens, we still want to add to the upper bound of the type.
             if (res.propType)
@@ -3525,7 +3599,7 @@ TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
 
         for (TypeId ty : utv)
         {
-            auto result = lookupTableProp_DEPRECATED(constraint, ty, propName, context, inConditional, suppressSimplification, seen);
+            auto result = lookupTableProp_DEPRECATED(constraint, ty, propName, context, inConditional, suppressSimplification, privateField, seen);
             blocked.insert(blocked.end(), result.blockedTypes.begin(), result.blockedTypes.end());
             if (result.propType)
                 options.insert(*result.propType);
@@ -3562,7 +3636,7 @@ TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
 
         for (TypeId ty : itv)
         {
-            auto result = lookupTableProp_DEPRECATED(constraint, ty, propName, context, inConditional, suppressSimplification, seen);
+            auto result = lookupTableProp_DEPRECATED(constraint, ty, propName, context, inConditional, suppressSimplification, privateField, seen);
             blocked.insert(blocked.end(), result.blockedTypes.begin(), result.blockedTypes.end());
             if (result.propType)
                 options.insert(*result.propType);
@@ -3602,14 +3676,18 @@ TablePropLookupResult ConstraintSolver::lookupTableProp(
     const std::string& propName,
     ValueContext context,
     bool inConditional,
-    bool suppressSimplification
+    bool suppressSimplification,
+    bool privateField
 )
 {
     LUAU_ASSERT(FFlag::LuauNonreentrantLookupTableProp);
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !privateField);
     DenseHashMap<TypeId, std::optional<std::pair<TypeId, bool>>> cache;
     TypeIds blockedTypes;
 
-    if (auto result = lookupTablePropHelper(constraint, subjectType, propName, context, blockedTypes, cache, inConditional, suppressSimplification))
+    if (auto result = lookupTablePropHelper(
+            constraint, subjectType, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+        ))
     {
         return {blockedTypes.take(), result->first, result->second};
     }
@@ -3626,10 +3704,12 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
     TypeIds& blockedTypes,
     DenseHashMap<TypeId, std::optional<std::pair<TypeId, bool>>>& cache,
     bool inConditional,
-    bool suppressSimplification
+    bool suppressSimplification,
+    bool privateField
 )
 {
     LUAU_ASSERT(FFlag::LuauNonreentrantLookupTableProp);
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !privateField);
 
     subjectType = follow(subjectType);
 
@@ -3651,6 +3731,9 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
         }
         else if (auto ttv = getMutable<TableType>(subjectType))
         {
+            if (FFlag::DebugLuauUserDefinedClasses && privateField)
+                return std::nullopt;
+
             if (auto prop = ttv->props.find(propName); prop != ttv->props.end())
             {
                 switch (context)
@@ -3723,11 +3806,15 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
         else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::LValue)
         {
             // TODO __newindex: CLI-199848
-            return lookupTablePropHelper(constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification);
+            return lookupTablePropHelper(
+                constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+            );
         }
         else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::RValue)
         {
-            auto result = lookupTablePropHelper(constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification);
+            auto result = lookupTablePropHelper(
+                constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+            );
             if (result || !blockedTypes.empty())
                 return result;
 
@@ -3766,14 +3853,25 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
                 }
                 else
                     return lookupTablePropHelper(
-                        constraint, indexType, propName, context, blockedTypes, cache, inConditional, suppressSimplification
+                        constraint, indexType, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
                     );
             }
             else if (get<MetatableType>(mtt))
-                return lookupTablePropHelper(constraint, mtt, propName, context, blockedTypes, cache, inConditional, suppressSimplification);
+            {
+                return lookupTablePropHelper(
+                    constraint, mtt, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                );
+            }
         }
         else if (auto ct = get<ExternType>(subjectType))
         {
+            if (FFlag::DebugLuauUserDefinedClasses && privateField)
+            {
+                if (const TypeId* propType = lookupPrivateProp(ct, propName))
+                    return {{*propType, false}};
+                return std::nullopt;
+            }
+
             if (auto p = lookupExternTypeProp(ct, propName))
             {
                 switch (context)
@@ -3838,19 +3936,27 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
                 return {{builtinTypes->errorType, false}};
 
             return lookupTablePropHelper(
-                constraint, *indexProp->second.readTy, propName, context, blockedTypes, cache, inConditional, suppressSimplification
+                constraint, *indexProp->second.readTy, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
             );
         }
         else if (auto ft = get<FreeType>(subjectType))
         {
+            // If we see a private field access, we just bind to the top object type and give up
+            if (FFlag::DebugLuauUserDefinedClasses && privateField)
+            {
+                unify(constraint, subjectType, builtinTypes->objectType);
+                return std::nullopt;
+            }
+
             const TypeId upperBound = follow(ft->upperBound);
 
             if (get<TableType>(upperBound) || get<PrimitiveType>(upperBound))
             {
                 // Here, res is empty if res is a sealed table or a primitive that lacks the property.
                 // When this happens, we still want to add to the upper bound of the type.
-                if (auto res =
-                        lookupTablePropHelper(constraint, upperBound, propName, context, blockedTypes, cache, inConditional, suppressSimplification))
+                if (auto res = lookupTablePropHelper(
+                        constraint, upperBound, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                    ))
                     return res;
             }
 
@@ -3889,8 +3995,9 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
 
                 for (TypeId ty : utv)
                 {
-                    if (auto res =
-                            lookupTablePropHelper(constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification))
+                    if (auto res = lookupTablePropHelper(
+                            constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                        ))
                     {
                         options.insert(res->first);
                         isIndex &= res->second;
@@ -3923,8 +4030,9 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
 
                 for (TypeId ty : utv)
                 {
-                    if (auto res =
-                            lookupTablePropHelper(constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification))
+                    if (auto res = lookupTablePropHelper(
+                            constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                        ))
                     {
                         options.insert(res->first);
                         isIndex |= res->second;
@@ -3953,7 +4061,9 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
 
             for (TypeId ty : itv)
             {
-                if (auto res = lookupTablePropHelper(constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification))
+                if (auto res = lookupTablePropHelper(
+                        constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                    ))
                 {
 
                     options.insert(res->first);

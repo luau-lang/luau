@@ -8,8 +8,8 @@
 LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
 LUAU_FASTFLAG(DebugLuauBufferVectorLibrary)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAGVARIABLE(LuauCoroutineFinallyAnalysis)
 LUAU_FASTFLAGVARIABLE(LuauEZAddBuiltins)
+LUAU_FASTFLAGVARIABLE(LuauNarrowSelectSignature)
 
 namespace Luau
 {
@@ -305,21 +305,6 @@ declare os: {
 
 )BUILTIN_SRC";
 
-static constexpr const char* kBuiltinDefinitionCoroutineSrc_DEPRECATED = R"BUILTIN_SRC(
-
-declare coroutine: {
-    create: <A..., R...>(f: (A...) -> R...) -> thread,
-    resume: <A..., R...>(co: thread, A...) -> (boolean, R...),
-    running: () -> thread,
-    status: @checked (co: thread) -> "dead" | "running" | "normal" | "suspended",
-    wrap: <A..., R...>(f: (A...) -> R...) -> ((A...) -> R...),
-    yield: <A..., R...>(A...) -> R...,
-    isyieldable: () -> boolean,
-    close: @checked (co: thread) -> (boolean, any)
-}
-
-)BUILTIN_SRC";
-
 static constexpr const char* kBuiltinDefinitionCoroutineSrc = R"BUILTIN_SRC(
 
 declare coroutine: {
@@ -478,12 +463,7 @@ std::string getBuiltinDefinitionSource()
         result += kBuiltinDefinitionBit32Src;
         result += kBuiltinDefinitionMathSrc;
         result += kBuiltinDefinitionOsSrc;
-
-        if (FFlag::LuauCoroutineFinallyAnalysis)
-            result += kBuiltinDefinitionCoroutineSrc;
-        else
-            result += kBuiltinDefinitionCoroutineSrc_DEPRECATED;
-
+        result += kBuiltinDefinitionCoroutineSrc;
         result += kBuiltinDefinitionTableSrc;
         result += kBuiltinDefinitionDebugSrc;
         result += kBuiltinDefinitionUtf8Src;
@@ -625,7 +605,12 @@ static void buildBaseDefinitions(TypeDefBuilder& builder)
     builder.declareFunction(
         "xpcall", {"E", "A...", "R1...", "R2..."}, {{"f", "(A...) -> R1..."}, {"err", "(E) -> R2..."}, {"...", "A..."}}, "(boolean, R1...)"
     );
-    builder.declareFunction("select", {"A..."}, {{"i", "string | number"}, {"...", "A..."}}, "...any");
+    builder.declareFunction(
+        "select",
+        {"A..."},
+        {{"i", FFlag::LuauNarrowSelectSignature ? "number | \"#\"" : "string | number"}, {"...", "A..."}},
+        "...any"
+    );
     builder.declareCheckedFunction("newproxy", {{"mt", "boolean?"}}, "any");
     builder.declareFunction("unpack", {"V"}, {{"tab", "{V}"}, {"i", "number?"}, {"j", "number?"}}, "...V");
 }
@@ -743,8 +728,7 @@ static void buildCoroutineDefinitions(TypeDefBuilder& builder)
     table.registerProp("yield", "<A..., R...>(A...) -> R...");
     table.registerProp("isyieldable", "() -> boolean");
     table.registerProp("close", "@checked (co: thread) -> (boolean, any)");
-    if (FFlag::LuauCoroutineFinallyAnalysis)
-        table.registerProp("finally", "(co: thread, callback: (status: \"finished\" | \"error\" | \"cancelled\", ...any) -> ()) -> ()");
+    table.registerProp("finally", "(co: thread, callback: (status: \"finished\" | \"error\" | \"cancelled\", ...any) -> ()) -> ()");
 }
 
 static void buildTableDefinitions(TypeDefBuilder& builder)

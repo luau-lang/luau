@@ -1549,4 +1549,64 @@ end
     )"));
 }
 
+TEST_CASE_FIXTURE(ClassesFixture, "underscore_prop_of_extern_type_inside_method_is_not_a_class")
+{
+    loadDefinition(R"(
+        declare extern type Widget with
+            _Tag: number
+        end
+    )");
+
+    CheckResult result = check(R"(
+        class Inspector
+            function tag(self, w: Widget)
+                w._Tag = 5
+                return w._Tag
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+
+    for (const TypeError& err : result.errors)
+    {
+        auto ipa = get<IllegalPrivateAccess>(err);
+        REQUIRE(ipa);
+        CHECK_EQ("_Tag", ipa->propName);
+        CHECK(ipa->reasoning == IllegalPrivateAccess::Reasoning::NotAClass);
+    }
+}
+
+TEST_CASE_FIXTURE(ClassesFixture, "class_type_before_declaration")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+local function useFoo(foo: Foo): Foo
+    return foo
+end
+
+class Foo
+    public bar: number
+end
+    )"));
+}
+
+TEST_CASE_FIXTURE(ClassesFixture, "class_type_hoisting_preserves_superclass_shadowing")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+local open class Foo
+    public a: number
+end
+
+do
+    local class Foo extends Foo
+        public b: number
+    end
+
+    local function getA(foo: Foo): number
+        return foo.a
+    end
+end
+    )"));
+}
+
 TEST_SUITE_END();
