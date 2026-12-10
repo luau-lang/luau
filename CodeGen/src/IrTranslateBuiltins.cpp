@@ -10,6 +10,7 @@
 #include <math.h>
 
 LUAU_FASTFLAGVARIABLE(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAGVARIABLE(LuauCodegenClampFallbackGuard)
 
 // TODO: when nresults is less than our actual result count, we can skip computing/writing unused results
 
@@ -258,8 +259,6 @@ static BuiltinImplResult translateBuiltinMathClamp(
     if (nparams < 3 || nresults > 1)
         return {BuiltinImplType::None, -1};
 
-    IrOp block = build.block(IrBlockKind::Internal);
-
     CODEGEN_ASSERT(args.kind == IrOpKind::VmReg);
 
     builtinCheckDouble(build, build.vmReg(arg), pcpos);
@@ -269,8 +268,19 @@ static BuiltinImplResult translateBuiltinMathClamp(
     IrOp min = builtinLoadDouble(build, args);
     IrOp max = builtinLoadDouble(build, arg3);
 
-    build.inst(IrCmd::JUMP_CMP_NUM, min, max, build.cond(IrCondition::NotLessEqual), fallback, block);
-    build.beginBlock(block);
+    if (FFlag::LuauCodegenClampFallbackGuard)
+    {
+        // Fallback block reads the call arguments from the stack, use a guard so their stores are kept alive
+        // Jumps to a fallback block from a block terminator are not part of block live-outs
+        build.inst(IrCmd::CHECK_CMP_NUM, min, max, build.cond(IrCondition::LessEqual), fallback);
+    }
+    else
+    {
+        IrOp block = build.block(IrBlockKind::Internal);
+
+        build.inst(IrCmd::JUMP_CMP_NUM, min, max, build.cond(IrCondition::NotLessEqual), fallback, block);
+        build.beginBlock(block);
+    }
 
     IrOp v = builtinLoadDouble(build, build.vmReg(arg));
     IrOp r = build.inst(IrCmd::MAX_NUM, min, v);

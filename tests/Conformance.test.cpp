@@ -85,6 +85,7 @@ LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(LuauLoadExplicitGcDisable)
 LUAU_FASTFLAG(LuauCoroWrapFinalizeClear)
+LUAU_FASTFLAG(LuauCodegenClampFallbackGuard)
 
 #ifndef LUAU_CONFORMANCE_SOURCE_DIR
 // Walks up from the current directory looking for the Client folder,
@@ -1412,6 +1413,8 @@ TEST_CASE("BufferCageFirstFitSplitsFreeRange")
 
 TEST_CASE("Math")
 {
+    ScopedFastFlag luauCodegenClampFallbackGuard{FFlag::LuauCodegenClampFallbackGuard, true};
+
     runConformance("math.luau");
 }
 

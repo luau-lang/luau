@@ -22,6 +22,7 @@ LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
 LUAU_FASTFLAG(LuauCodegenUserdataDirect)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAG(LuauCodegenClampFallbackGuard)
 
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
@@ -684,6 +685,43 @@ bb_bytecode_1:
   STORE_TAG R5, tnumber
   INTERRUPT 29u
   RETURN R5, 1i
+)"
+    );
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "MathClampConstantArgumentFallback")
+{
+    ScopedFastFlag luauCodegenClampFallbackGuard{FFlag::LuauCodegenClampFallbackGuard, true};
+
+    // Constant 'max' argument is not read by the fast path, but the fallback call reads it from the stack
+    CHECK_EQ(
+        "\n" + getCodegenAssembly(R"(
+local function foo(x: number, lo: number)
+    return math.clamp(x, lo, 2)
+end
+)"),
+        R"(
+; function foo($arg0, $arg1) line 2
+bb_0:
+  CHECK_TAG R0, tnumber, exit(entry)
+  CHECK_TAG R1, tnumber, exit(entry)
+  JUMP bb_2
+bb_2:
+  JUMP bb_bytecode_1
+bb_bytecode_1:
+  implicit CHECK_SAFE_ENV exit(0)
+  STORE_DOUBLE R5, 2
+  STORE_TAG R5, tnumber
+  %15 = LOAD_DOUBLE R1
+  CHECK_CMP_NUM %15, 2, le, bb_fallback_3
+  %19 = MAX_NUM %15, R0
+  %20 = MIN_NUM 2, %19
+  STORE_DOUBLE R2, %20
+  STORE_TAG R2, tnumber
+  JUMP bb_4
+bb_4:
+  INTERRUPT 8u
+  RETURN R2, 1i
 )"
     );
 }
