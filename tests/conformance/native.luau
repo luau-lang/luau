@@ -955,4 +955,49 @@ end
 
 constantReload()
 
+-- Enough live numbers that restoring the copy of 'p' spills the new value of 'p'
+local function hintedValueEvictedByRestore(b, p)
+    local a00 = buffer.readf64(b, 0)
+    local a01 = buffer.readf64(b, 8)
+    local a02 = buffer.readf64(b, 16)
+    local a03 = buffer.readf64(b, 24)
+    local a04 = buffer.readf64(b, 32)
+    local a05 = buffer.readf64(b, 40)
+    local a06 = buffer.readf64(b, 48)
+    local a07 = buffer.readf64(b, 56)
+    local a08 = buffer.readf64(b, 64)
+    local a09 = buffer.readf64(b, 72)
+    local a10 = buffer.readf64(b, 80)
+    local a11 = buffer.readf64(b, 88)
+    local a12 = buffer.readf64(b, 96)
+    local a13 = buffer.readf64(b, 104)
+    local a14 = buffer.readf64(b, 112)
+    local a15 = buffer.readf64(b, 120)
+    local a16 = buffer.readf64(b, 128)
+    local a17 = buffer.readf64(b, 136)
+    local a18 = buffer.readf64(b, 144)
+    local a19 = buffer.readf64(b, 152)
+    local a20 = buffer.readf64(b, 160)
+    local a21 = buffer.readf64(b, 168)
+    local a22 = buffer.readf64(b, 176)
+    local old = p
+    p = buffer.readf64(b, 184)
+    return a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, p, old
+end
+
+do
+    local b = buffer.create(192)
+    for i = 0, 23 do
+        buffer.writef64(b, i * 8, i + 1)
+    end
+
+    local r = { hintedValueEvictedByRestore(b, -1) }
+
+    for i = 1, 24 do
+        assert(r[i] == i)
+    end
+
+    assert(r[25] == -1)
+end
+
 return('OK')

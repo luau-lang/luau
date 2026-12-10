@@ -6,6 +6,7 @@
 #include "Luau/IrUtils.h"
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
+LUAU_FASTFLAGVARIABLE(LuauCodegenStoreHintKeepMaterialized)
 
 namespace Luau
 {
@@ -64,11 +65,14 @@ void IrValueLocationTracking::processStoreLocationHint(const StoreLocationHint* 
         {
             if (existingLoc.lazy)
             {
-                int prevReg = vmRegOp(existingLoc.op);
+                if (!FFlag::LuauCodegenStoreHintKeepMaterialized)
+                {
+                    int prevReg = vmRegOp(existingLoc.op);
 
-                // Remove previous association for the same value
-                if (vmRegValue[prevReg] == hint->instIdx)
-                    vmRegValue[prevReg] = kInvalidInstIdx;
+                    // Remove previous association for the same value
+                    if (vmRegValue[prevReg] == hint->instIdx)
+                        vmRegValue[prevReg] = kInvalidInstIdx;
+                }
             }
             else
             {
@@ -83,6 +87,21 @@ void IrValueLocationTracking::processStoreLocationHint(const StoreLocationHint* 
         bool captured = function.cfg.captured.regs.test(reg);
 
         invalidateRestoreOp(hint->op, /*skipValueInvalidation*/ false);
+
+        if (FFlag::LuauCodegenStoreHintKeepMaterialized && existingLoc.lazy)
+        {
+            ValueRestoreLocation currLoc = function.findRestoreLocation(hint->instIdx, /*limitToCurrentBlock*/ false);
+
+            // Restoring the previous value of the register can evict the hinted value, which materializes its location
+            if (currLoc.op.kind != IrOpKind::None && !currLoc.lazy)
+                return;
+
+            int prevReg = vmRegOp(existingLoc.op);
+
+            // Remove previous association for the same value
+            if (vmRegValue[prevReg] == hint->instIdx)
+                vmRegValue[prevReg] = kInvalidInstIdx;
+        }
 
         if (!captured)
         {
