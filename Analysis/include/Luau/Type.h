@@ -1086,11 +1086,19 @@ bool isSubclass(const ExternType* cls, const ExternType* parent);
 
 const ExternType* getClassInstanceType(TypeId classTy);
 
+// Returns the parent of a user-defined class type.
+// For an instance type this is `parent`. Class objects do not chain through `parent` (so that `typeof(Derived)` is not a nominal subtype of
+// `typeof(Base)`), so for a class object we traverse: class object -> instance (Obj) -> parent -> class object (Klass). Returns nullopt if `et` is
+// not a user-defined class, or is a class object whose class has no user-defined superclass.
+std::optional<TypeId> getClassParent(const ExternType* et);
+
+// Looks up private prop in class type without looking up inheritance chain or checking whether the access is legal
+const TypeId* classHasPrivateProp(const ExternType* et, const Name& name);
 // Looks up a private member of a user-defined class. Private fields live on the
 // instance type and private methods on the class object, so a lookup on an
 // instance also searches its class object. Returns nullptr if `et` is not a
-// user-defined class or has no such member.
-const TypeId* lookupPrivateProp(const ExternType* et, const Name& name);
+// user-defined class or has no such member. We could be lexically inside an ancestor of et, so we walk up its inheritance chain too
+const TypeId* lookupPrivateProp(const ExternType* et, const Name& name, const Location& location);
 
 Type* asMutable(TypeId ty);
 

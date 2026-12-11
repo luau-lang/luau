@@ -8,7 +8,6 @@
 #include "Luau/UnifierSharedState.h"
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauOneBitAssumedConstraintTracking)
 
 using namespace Luau;
 
@@ -261,7 +260,6 @@ TEST_CASE_FIXTURE(OverloadResolverFixture, "new_select")
 
 TEST_CASE_FIXTURE(OverloadResolverFixture, "new_pass_table_with_indexer")
 {
-    ScopedFastFlag _{FFlag::LuauOneBitAssumedConstraintTracking, true};
     // {[any]: number}
     TypeId anyNumberTable = arena->addType(
         TableType{TableType::Props{}, TableIndexer{builtinTypes->anyType, builtinTypes->numberType}, TypeLevel{}, &rootScope, TableState::Sealed}

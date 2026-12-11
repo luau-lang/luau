@@ -27,6 +27,21 @@ const size_t kPageSize = sysconf(_SC_PAGESIZE);
 #include <stdint.h>
 #include <stdlib.h>
 
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+
+// LeakSanitizer does not scan anonymous mmap regions, so heap objects referenced only from frozen arena pages would be
+// reported as leaks. Registering the pages as root regions makes LSan treat their contents as live pointers.
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer) || defined(__SANITIZE_ADDRESS__) || defined(LUAU_ENABLE_ASAN)
+#include <sanitizer/lsan_interface.h>
+#define LUAU_LSAN_REGISTER_ROOT_REGION(addr, size) __lsan_register_root_region((addr), (size))
+#define LUAU_LSAN_UNREGISTER_ROOT_REGION(addr, size) __lsan_unregister_root_region((addr), (size))
+#else
+#define LUAU_LSAN_REGISTER_ROOT_REGION(addr, size) (void)0
+#define LUAU_LSAN_UNREGISTER_ROOT_REGION(addr, size) (void)0
+#endif
+
 LUAU_FASTFLAG(DebugLuauFreezeArena)
 
 namespace Luau
@@ -52,7 +67,12 @@ void* pagedAllocate(size_t size)
 #elif defined(__FreeBSD__)
     return aligned_alloc(kPageSize, size);
 #else
-    return mmap(nullptr, pageAlign(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void* result = mmap(nullptr, pageAlign(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (result == MAP_FAILED)
+        return nullptr;
+
+    LUAU_LSAN_REGISTER_ROOT_REGION(result, pageAlign(size));
+    return result;
 #endif
 }
 
@@ -67,6 +87,8 @@ void pagedDeallocate(void* ptr, size_t size)
 #elif defined(__FreeBSD__)
     free(ptr);
 #else
+    LUAU_LSAN_UNREGISTER_ROOT_REGION(ptr, pageAlign(size));
+
     int rc = munmap(ptr, size);
     LUAU_ASSERT(rc == 0);
 #endif

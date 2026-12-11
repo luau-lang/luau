@@ -18,7 +18,6 @@
 #define MAXTAGLOOP 100
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
-LUAU_FASTFLAG(LuauPromoteProto)
 LUAU_FASTFLAG(LuauRuntimeFeedback)
 
 const TValue* luaV_tonumber(const TValue* obj, TValue* n)

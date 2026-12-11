@@ -59,31 +59,23 @@ void luaC_validate(lua_State* L);
 LUAU_FASTFLAG(DebugLuauAbortingChecks)
 LUAU_FASTFLAG(LuauRuntimeFeedback)
 LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
-LUAU_FASTFLAG(LuauCodegenUserdataDirect)
-LUAU_FASTFLAG(LuauPromoteProto)
 LUAU_FASTFLAG(LuauBytecodeFold)
 LUAU_FASTFLAG(LuauBytecodeSlotAlloc)
 LUAU_FASTFLAG(LuauInlinerNamecallSelfFromMove)
 LUAU_FASTFLAG(LuauCodegenFastcallAnalysisLimit)
-LUAU_FASTFLAG(LuauCodegenMarkUsed)
 LUAU_FASTFLAG(LuauCompileTableFoldConditionLocals)
 LUAU_FASTINT(CodegenHeuristicsInstructionLimit)
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(DebugLuauBufferVectorLibrary)
-LUAU_FASTFLAG(DebugLuauBufferVectorFastcalls)
-LUAU_FASTFLAG(LuauCodegenA64ReloadLargeConstOffset)
+LUAU_FASTFLAG(LuauBufferVectorLibrary)
+LUAU_FASTFLAG(LuauBufferVectorFastcalls)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAG(LuauGcTraceUdata)
 LUAU_DYNAMIC_FASTFLAG(LuauGcHeapShrinkFix)
-LUAU_FASTFLAG(LuauPcallErrorContinuationReentry)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
-LUAU_FASTFLAG(LuauSandboxFreezesVectorMetatable)
 LUAU_FASTFLAG(LuauBufferCage)
-LUAU_FASTFLAG(LuauCodegenCmpAnySideEffecting)
 LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
-LUAU_FASTFLAG(LuauLoadExplicitGcDisable)
 LUAU_FASTFLAG(LuauCoroWrapFinalizeClear)
 
 #ifndef LUAU_CONFORMANCE_SOURCE_DIR
@@ -374,6 +366,9 @@ static StateRef runConformance(
     lua_pushboolean(L, true);
     lua_setglobal(L, "limitedstack");
 #endif
+
+    lua_pushinteger(L, LUAI_MAXCSTACK);
+    lua_setglobal(L, "maxcstack");
 
     // Extra test-specific setup
     if (setup)
@@ -1347,8 +1342,8 @@ TEST_CASE("Basic")
 
 TEST_CASE("Buffers")
 {
-    ScopedFastFlag bufferVectorLibrary{FFlag::DebugLuauBufferVectorLibrary, true};
-    ScopedFastFlag bufferVectorFastcalls{FFlag::DebugLuauBufferVectorFastcalls, true};
+    ScopedFastFlag bufferVectorLibrary{FFlag::LuauBufferVectorLibrary, true};
+    ScopedFastFlag bufferVectorFastcalls{FFlag::LuauBufferVectorFastcalls, true};
 
     runConformance(
         "buffers.luau",
@@ -1371,8 +1366,8 @@ static void setupBufferCage(lua_State* L)
 TEST_CASE("BuffersWithCage")
 {
     ScopedFastFlag luauBufferCage{FFlag::LuauBufferCage, true};
-    ScopedFastFlag bufferVectorLibrary{FFlag::DebugLuauBufferVectorLibrary, true};
-    ScopedFastFlag bufferVectorFastcalls{FFlag::DebugLuauBufferVectorFastcalls, true};
+    ScopedFastFlag bufferVectorLibrary{FFlag::LuauBufferVectorLibrary, true};
+    ScopedFastFlag bufferVectorFastcalls{FFlag::LuauBufferVectorFastcalls, true};
 
     BufferCage cage;
     bufferCage = &cage;
@@ -1672,8 +1667,6 @@ static void* blockableRealloc(void* ud, void* ptr, size_t osize, size_t nsize)
 
 TEST_CASE("GC")
 {
-    ScopedFastFlag luauLoadExplicitGcDisable{FFlag::LuauLoadExplicitGcDisable, true};
-
     runConformance(
         "gc.luau",
         [](lua_State* L)
@@ -2066,7 +2059,6 @@ int pcallThenXCallContinuation(lua_State* L, int status)
 
 TEST_CASE("CYield")
 {
-    ScopedFastFlag luauPcallErrorContinuationReentry{FFlag::LuauPcallErrorContinuationReentry, true};
     runConformance(
         "cyield.luau",
         [](lua_State* L)
@@ -4983,9 +4975,6 @@ TEST_CASE("SafeEnv")
 
 TEST_CASE("Native")
 {
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-    ScopedFastFlag reloadLargeConstOffset{FFlag::LuauCodegenA64ReloadLargeConstOffset, true};
-    ScopedFastFlag luauCodegenCmpAnySideEffecting{FFlag::LuauCodegenCmpAnySideEffecting, true};
     ScopedFastFlag luauCodegenFastcallAnalysisLimit{FFlag::LuauCodegenFastcallAnalysisLimit, true};
 
     // This tests requires code to run natively, otherwise all 'is_native' checks will fail
@@ -5128,6 +5117,189 @@ TEST_CASE("NativeUserdata")
     );
 }
 
+static const double kAtomicOpsCtxAddend = 1000.0; // checks that ctx reaches the callee
+
+// NOGC callees check they receive a thread of this VM
+static lua_State* atomicOpsMainThread = nullptr;
+
+static double atomicOpsNum(lua_State* L, void* ctx, void* self)
+{
+    CHECK(lua_mainthread(L) == atomicOpsMainThread);
+    const Vec2* v = static_cast<const Vec2*>(self);
+    return double(v->x) + *static_cast<const double*>(ctx);
+}
+
+static int atomicOpsInt(lua_State* L, void* ctx, void* self)
+{
+    CHECK(lua_mainthread(L) == atomicOpsMainThread);
+    (void)ctx;
+    const Vec2* v = static_cast<const Vec2*>(self);
+    return v->x > 0.0f ? 1 : 0;
+}
+
+static void atomicOpsVec(lua_State* L, void* ctx, void* self, float* out)
+{
+    CHECK(lua_mainthread(L) == atomicOpsMainThread);
+    (void)ctx;
+    const Vec2* v = static_cast<const Vec2*>(self);
+    out[0] = v->x;
+    out[1] = v->y;
+    out[2] = v->x + v->y;
+}
+
+static void atomicOpsBoxed(lua_State* L, void* ctx, void* self, void* outPayload)
+{
+    CHECK(lua_mainthread(L) == atomicOpsMainThread);
+    (void)ctx;
+    const Vec2* v = static_cast<const Vec2*>(self);
+    Vec2* out = static_cast<Vec2*>(outPayload);
+    out->x = v->x * 2.0f;
+    out->y = v->y * 2.0f;
+}
+
+static void atomicOpsGcStr(lua_State* L, void* ctx, void* self, int resultReg)
+{
+    (void)ctx;
+    (void)self;
+    lua_pushstring(L, "vec2!");
+    lua_replace(L, resultReg + 1);
+}
+
+static int atomicOpsGated(lua_State* L, void* ctx, void* self, int resultReg)
+{
+    (void)ctx;
+    const Vec2* v = static_cast<const Vec2*>(self);
+    lua_pushnumber(L, double(v->x));
+    lua_replace(L, resultReg + 1);
+    return 1;
+}
+
+static int atomicOpsGatedDenied(lua_State* L, void* ctx, void* self, int resultReg)
+{
+    (void)L;
+    (void)ctx;
+    (void)self;
+    (void)resultReg;
+    return 0;
+}
+
+static uint8_t atomicOpsBytecodeType(uint8_t type, const char* member, size_t memberLength)
+{
+    if (typeToUserdataIndex(type) != kUserdataVec2)
+        return LBC_TYPE_ANY;
+    if (compareMemberName(member, memberLength, "NoGcNum") || compareMemberName(member, memberLength, "GcGated"))
+        return LBC_TYPE_NUMBER;
+    if (compareMemberName(member, memberLength, "NoGcInt"))
+        return LBC_TYPE_BOOLEAN;
+    if (compareMemberName(member, memberLength, "NoGcVec"))
+        return LBC_TYPE_VECTOR;
+    if (compareMemberName(member, memberLength, "NoGcBoxed"))
+        return userdataIndexToType(kUserdataVec2);
+    if (compareMemberName(member, memberLength, "GcStr"))
+        return LBC_TYPE_STRING;
+    return LBC_TYPE_ANY;
+}
+
+static bool atomicOpsUserdataAccess(
+    Luau::CodeGen::IrBuilder& build,
+    uint8_t type,
+    const char* member,
+    size_t memberLength,
+    int resultReg,
+    int sourceReg,
+    int pcpos,
+    int directAccessSlot
+)
+{
+    using namespace Luau::CodeGen;
+    (void)type;
+    (void)directAccessSlot;
+
+    IrOp udata = build.inst(IrCmd::LOAD_POINTER, build.vmReg(sourceReg));
+    build.inst(IrCmd::CHECK_USERDATA_TAG, udata, build.constInt(kTagVec2), build.vmExit(pcpos));
+
+    const IrOp ctx = build.constInt64(reinterpret_cast<int64_t>(&kAtomicOpsCtxAddend));
+
+    if (compareMemberName(member, memberLength, "NoGcNum"))
+    {
+        IrOp v = build.inst(IrCmd::CALL_ATOMIC_NOGC_NUM, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsNum)), udata, build.undef(), ctx);
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(resultReg), v);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TNUMBER));
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "NoGcInt"))
+    {
+        IrOp v = build.inst(IrCmd::CALL_ATOMIC_NOGC_INT, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsInt)), udata, build.undef(), ctx);
+        build.inst(IrCmd::STORE_INT, build.vmReg(resultReg), v);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TBOOLEAN));
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "NoGcVec"))
+    {
+        build.inst(IrCmd::CALL_ATOMIC_NOGC_VEC, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsVec)), udata, build.vmReg(resultReg), ctx);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TVECTOR));
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "NoGcBoxed"))
+    {
+        build.inst(IrCmd::CHECK_GC);
+        IrOp out = build.inst(IrCmd::NEW_USERDATA, build.constInt(sizeof(Vec2)), build.constInt(kTagVec2));
+        build.inst(IrCmd::CALL_ATOMIC_NOGC_BOXED, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsBoxed)), udata, out, ctx);
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(resultReg), out);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TUSERDATA));
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "GcStr"))
+    {
+        build.inst(IrCmd::CALL_ATOMIC_GC, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsGcStr)), udata, build.vmReg(resultReg), ctx);
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "GcGated") || compareMemberName(member, memberLength, "GcGatedDenied"))
+    {
+        void* callee = compareMemberName(member, memberLength, "GcGated") ? reinterpret_cast<void*>(&atomicOpsGated)
+                                                                       : reinterpret_cast<void*>(&atomicOpsGatedDenied);
+        IrOp ok = build.inst(IrCmd::CALL_ATOMIC_GC_GATED, build.constInt64(reinterpret_cast<int64_t>(callee)), udata, build.vmReg(resultReg), ctx);
+        build.inst(IrCmd::CHECK_CMP_INT, ok, build.constInt(1), build.cond(IrCondition::Equal), build.vmExit(pcpos));
+        return true;
+    }
+
+    return false;
+}
+
+TEST_CASE("NativeAtomicCalls")
+{
+    // Test members have no metatable fallback, so they only work natively
+    if (!codegen || !luau_codegen_supported() || LUA_VECTOR_DOUBLE != 0)
+        return;
+
+    static const char* kAtomicOpsCompileTypes[] = {"vec2", "color", "mat3", "vertex", nullptr};
+
+    lua_CompileOptions copts = defaultOptions();
+    copts.userdataTypes = kAtomicOpsCompileTypes;
+
+    Luau::CodeGen::CompilationOptions nativeOpts = defaultCodegenOptions();
+    nativeOpts.hooks.userdataAccessBytecodeType = atomicOpsBytecodeType;
+    nativeOpts.hooks.userdataAccess = atomicOpsUserdataAccess;
+    nativeOpts.userdataTypes = kUserdataRunTypes;
+
+    runConformance(
+        "native_atomic_calls.luau",
+        [](lua_State* L)
+        {
+            atomicOpsMainThread = lua_mainthread(L);
+            Luau::CodeGen::setUserdataRemapper(L, kUserdataRunTypes, remapUserdataTypes);
+            setupVectorHelpers(L);
+            setupUserdataHelpers(L);
+            setupNativeHelpers(L);
+        },
+        nullptr,
+        nullptr,
+        &copts,
+        false,
+        &nativeOpts
+    );
+}
+
 static std::string getRecordedFastPathCounters(lua_State* L, const char* global)
 {
     struct Context
@@ -5220,7 +5392,6 @@ TEST_CASE("Promotion")
 {
     ScopedFastFlag luauRuntimeFeedback{FFlag::LuauRuntimeFeedback, true};
     ScopedFastFlag luauCodegenRuntimeFeedback{FFlag::LuauCodegenRuntimeFeedback, true};
-    ScopedFastFlag luauPromoteProto{FFlag::LuauPromoteProto, true};
 
     Luau::CodeGen::CompilationOptions nativeOpts = defaultCodegenOptions();
 
@@ -5812,7 +5983,6 @@ TEST_CASE("PromotionInstructionLimit")
 
     ScopedFastFlag luauRuntimeFeedback{FFlag::LuauRuntimeFeedback, true};
     ScopedFastFlag luauCodegenRuntimeFeedback{FFlag::LuauCodegenRuntimeFeedback, true};
-    ScopedFastFlag luauPromoteProto{FFlag::LuauPromoteProto, true};
     ScopedFastInt codegenHeuristicsInstructionLimit{FInt::CodegenHeuristicsInstructionLimit, 100};
 
     const char* source = R"(
@@ -6150,8 +6320,6 @@ TEST_CASE("ClassInheritanceRepeatedCallMemberOffsetCorruption")
 
 TEST_CASE("SandboxFreezesVectorMetatable")
 {
-    ScopedFastFlag freezeVectorMetatable{FFlag::LuauSandboxFreezesVectorMetatable, true};
-
     StateRef globalState(luaL_newstate(), lua_close);
     lua_State* L = globalState.get();
 

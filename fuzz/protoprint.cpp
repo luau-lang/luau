@@ -198,7 +198,6 @@ static const std::string kNames[] = {
     "intersectionof",
     "newtable",
     "newfunction",
-    "integer",
     "neg",
     "add",
     "sub",
@@ -217,10 +216,6 @@ static const std::string kNames[] = {
     "ule",
     "ugt",
     "uge",
-    "readinteger",
-    "writeinteger",
-    "mininteger",
-    "maxinteger",
 };
 
 static const std::string kTypes[] = {
@@ -229,7 +224,6 @@ static const std::string kTypes[] = {
     "buffer",
     "nil",
     "number",
-    "integer",
     "string",
     "thread",
     "vector",
@@ -297,14 +291,11 @@ static const BuiltinLibrary kBuiltinLibraries[] = {
     {"table", {"clear", "clone", "concat", "create", "find", "freeze", "insert", "isfrozen", "maxn", "move", "remove", "sort", "unpack"}},
     {"buffer", {"create",  "fromstring", "len",     "tostring", "copy",       "fill",        "readi8",      "readu8",      "writei8",
                 "writeu8", "readi16",    "readu16", "writei16", "writeu16",   "readi32",     "readu32",     "writei32",    "writeu32",
-                "readf32", "writef32",   "readf64", "writef64", "readstring", "writestring", "readinteger", "writeinteger"}},
+                "readf32", "writef32",   "readf64", "writef64", "readstring", "writestring"}},
     {"coroutine", {"close", "create", "isyieldable", "resume", "running", "status", "wrap", "yield"}},
     {"os", {"clock", "date", "difftime", "time"}},
     {"utf8", {"char", "codepoint", "codes", "len", "offset", "charpattern", "graphemes"}},
     {"vector", {"create", "magnitude", "normalize", "cross", "dot", "floor", "ceil", "abs", "sign", "clamp", "min", "max", "lerp"}},
-    {"integer", {"add", "sub",  "mul",    "div",    "idiv",    "udiv",    "mod",     "rem",     "urem",    "neg",     "create",  "clamp", "min",
-                 "max", "band", "bor",    "bxor",   "bnot",    "btest",   "bswap",   "lt",      "le",      "gt",      "ge",      "ult",   "ule",
-                 "ugt", "uge",  "lshift", "rshift", "arshift", "lrotate", "rrotate", "countlz", "countrz", "extract", "tonumber"}},
 };
 
 struct ProtoToLuau
@@ -423,8 +414,6 @@ struct ProtoToLuau
             print(expr.bool_());
         else if (expr.has_number())
             print(expr.number());
-        else if (expr.has_integer())
-            print(expr.integer());
         else if (expr.has_string())
             print(expr.string());
         else if (expr.has_local())
@@ -497,11 +486,6 @@ struct ProtoToLuau
     void print(const luau::ExprConstantNumber& expr)
     {
         source += std::to_string(expr.val());
-    }
-
-    void print(const luau::ExprConstantInteger& expr)
-    {
-        source += std::to_string(expr.val()) + "i";
     }
 
     void print(const luau::ExprConstantString& expr)
@@ -1500,8 +1484,6 @@ struct ProtoToLuau
             print(lit.bool_());
         else if (lit.has_number())
             print(lit.number());
-        else if (lit.has_integer())
-            print(lit.integer());
         else if (lit.has_string())
             print(lit.string());
     }

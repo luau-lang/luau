@@ -13,7 +13,6 @@
 
 LUAU_FASTFLAGVARIABLE(DebugCodegenChaosA64)
 LUAU_FASTFLAGVARIABLE(DebugCodegenLimitRegs)
-LUAU_FASTFLAGVARIABLE(LuauCodegenA64ReloadLargeConstOffset)
 
 namespace Luau
 {
@@ -570,20 +569,15 @@ void IrRegAllocA64::restore(const IrRegAllocA64::Spill& s, RegisterA64 reg)
 
         AddressA64 addr = getReloadAddress(restoreLocation);
 
-        CODEGEN_ASSERT(FFlag::LuauCodegenA64ReloadLargeConstOffset || addr.base != xzr);
-
         RegisterA64 addrTemp = noreg;
 
-        if (FFlag::LuauCodegenA64ReloadLargeConstOffset)
+        if (addr.base == xzr)
         {
-            if (addr.base == xzr)
-            {
-                CODEGEN_ASSERT(restoreLocation.op.kind == IrOpKind::VmConst);
+            CODEGEN_ASSERT(restoreLocation.op.kind == IrOpKind::VmConst);
 
-                addrTemp = allocTemp(KindA64::x);
-                emitAddOffset(build, addrTemp, rConstants, vmConstOp(restoreLocation.op) * sizeof(TValue) + getReloadOffset(restoreLocation.kind));
-                addr = addrTemp;
-            }
+            addrTemp = allocTemp(KindA64::x);
+            emitAddOffset(build, addrTemp, rConstants, vmConstOp(restoreLocation.op) * sizeof(TValue) + getReloadOffset(restoreLocation.kind));
+            addr = addrTemp;
         }
 
         IrValueKind spillValueKind = getCmdValueKind(inst.cmd);
@@ -609,7 +603,7 @@ void IrRegAllocA64::restore(const IrRegAllocA64::Spill& s, RegisterA64 reg)
             build.ldr(reg, addr);
         }
 
-        if (FFlag::LuauCodegenA64ReloadLargeConstOffset && addrTemp != noreg)
+        if (addrTemp != noreg)
             freeTemp(addrTemp);
 
         if (logger && logger->options.includeRegSpills)

@@ -38,7 +38,6 @@ LUAU_FASTFLAGVARIABLE(LuauCheckFunctionStatementTypes)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 LUAU_FASTFLAG(LuauDoesCallErrorUnwrapsGroups)
-LUAU_FASTFLAG(LuauOneBitAssumedConstraintTracking)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 LUAU_FASTFLAGVARIABLE(LuauTypeCheckGeneralizedIterationSoundness)
 LUAU_FASTFLAGVARIABLE(LuauTypeCheckUseNotIterable)
@@ -2144,16 +2143,8 @@ void TypeChecker2::visitCall(AstExprCall* call)
     TypePackId argsPack = module->internalTypes->addTypePack(args);
     const OverloadResolution result2 = resolver.resolveOverload(fnTy, argsPack, call->func->location, false);
 
-    if (FFlag::LuauOneBitAssumedConstraintTracking)
-    {
-        if (!result2.potentialOverloads.empty())
-            reportError(InternalError{"Internal error: outstanding free or blocked type in function call"}, call->location);
-    }
-    else
-    {
-        if (!result2.potentialOverloads_DEPRECATED.empty())
-            reportError(InternalError{"Internal error: outstanding free or blocked type in function call"}, call->location);
-    }
+    if (!result2.potentialOverloads.empty())
+        reportError(InternalError{"Internal error: outstanding free or blocked type in function call"}, call->location);
 
     /*
      * If one overload matches, stop.  Nothing to report.
@@ -2371,7 +2362,7 @@ void TypeChecker2::checkPrivateFieldAccess(TypeId exprType, Location location, c
             bool propFound = false;
             for (const ExternType* et : classStack)
             {
-                if (lookupPrivateProp(et, propName))
+                if (lookupPrivateProp(et, propName, location))
                 {
                     propFound = true;
                     break;
@@ -2390,31 +2381,9 @@ void TypeChecker2::checkPrivateFieldAccess(TypeId exprType, Location location, c
         return;
     }
 
-    if (const Klass* klass = cls->relation->get_if<Klass>()) // cls is an instance
+    if (const Obj* obj = cls->relation->get_if<Obj>()) // cls is a class
     {
-        const ExternType* klassType = get<ExternType>(klass->ty);
-        LUAU_ASSERT(klassType);
-        // Does this class have this private property?
-        if (!lookupPrivateProp(cls, propName))
-        {
-            reportError(IllegalPrivateAccess{cls->name, propName, IllegalPrivateAccess::Reasoning::UnknownPropOnInstance}, location);
-            return;
-        }
-        // Can we access this class's private properties?
-        if (!classStack.contains(cls))
-        {
-            reportError(IllegalPrivateAccess{cls->name, propName, IllegalPrivateAccess::Reasoning::NonMethodContext}, location);
-            return;
-        }
-        // Are we trying to write to a static private?
-        if (context == ValueContext::LValue && klassType->privateProps.contains(propName))
-        {
-            reportError(PropertyAccessViolation{exprType, propName, PropertyAccessViolation::CannotWrite}, location);
-            return;
-        }
-    }
-    else if (const Obj* obj = cls->relation->get_if<Obj>()) // cls is a class
-    {
+        // Unlike instances, we don't need to walk the ancestry chain, since class objects aren't polymorphic
         // Does this class have this private property?
         if (!cls->privateProps.contains(propName))
         {
@@ -2434,8 +2403,46 @@ void TypeChecker2::checkPrivateFieldAccess(TypeId exprType, Location location, c
             return;
         }
     }
-    else
-        LUAU_UNREACHABLE();
+    else // cls is an instance
+    {
+        LUAU_ASSERT(cls->relation->get_if<Klass>());
+        // Does this class or an enclosing ancestor have this private property?
+        bool propFound = false, accessOk = false;
+        for (const ExternType* clsExtern = cls; clsExtern != nullptr; clsExtern = get<ExternType>(clsExtern->parent))
+        {
+            // Are we trying to write to a static private?
+            if (context == ValueContext::LValue)
+            {
+                const Klass* klass = clsExtern->relation->get_if<Klass>();
+                const ExternType* klassType = get<ExternType>(klass->ty);
+                LUAU_ASSERT(klassType);
+                if (klassType->privateProps.contains(propName))
+                {
+                    reportError(PropertyAccessViolation{exprType, propName, PropertyAccessViolation::CannotWrite}, location);
+                    return;
+                }
+            }
+            // Does this class have this private property?
+            if (!classHasPrivateProp(clsExtern, propName))
+                continue;
+            propFound = true;
+            // Can we access this class's private properties?
+            if (!classStack.contains(clsExtern))
+                continue;
+            accessOk = true;
+            break;
+        }
+        if (!propFound)
+        {
+            reportError(IllegalPrivateAccess{cls->name, propName, IllegalPrivateAccess::Reasoning::UnknownPropOnInstance}, location);
+            return;
+        }
+        else if (!accessOk)
+        {
+            reportError(IllegalPrivateAccess{cls->name, propName, IllegalPrivateAccess::Reasoning::NonMethodContext}, location);
+            return;
+        }
+    }
 }
 
 void TypeChecker2::visitExprName(
@@ -4363,7 +4370,7 @@ static std::optional<IllegalPrivateAccess> privateAccessOutsideMethodError(const
     if (!et->relation || prop[0] != '_' || prop[1] == '_')
         return std::nullopt;
 
-    if (lookupPrivateProp(et, prop))
+    if (classHasPrivateProp(et, prop))
         return IllegalPrivateAccess{et->name, prop, IllegalPrivateAccess::Reasoning::NonMethodContext};
 
     return IllegalPrivateAccess{

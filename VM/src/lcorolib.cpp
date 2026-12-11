@@ -9,6 +9,7 @@
 #include "lvm.h"
 
 LUAU_FASTFLAGVARIABLE(LuauCoroWrapFinalizeClear)
+LUAU_FASTFLAGVARIABLE(LuauCoroResumeSpace)
 
 static const char* const statnames[] = {"running", "suspended", "normal", "dead", "dead"}; // dead appears twice for LUA_COERR and LUA_COFIN
 
@@ -55,8 +56,18 @@ static LUAU_FORCEINLINE int auxresumefinishsuccess(lua_State* L, lua_State* co)
 {
     int nres = cast_int(co->top - co->base);
 
-    if (nres + 1 > LUA_MINSTACK && !lua_checkstack(L, nres + 1))
-        luaL_error(L, "too many results to resume");
+    if (FFlag::LuauCoroResumeSpace)
+    {
+        int count = nres + 1;
+
+        if ((count > LUA_MINSTACK || stacklimitreached(L, count)) && !lua_checkstack(L, count))
+            luaL_error(L, "too many results to resume");
+    }
+    else
+    {
+        if (nres + 1 > LUA_MINSTACK && !lua_checkstack(L, nres + 1))
+            luaL_error(L, "too many results to resume");
+    }
 
     if (!Wrap)
         lua_pushboolean(L, 1);

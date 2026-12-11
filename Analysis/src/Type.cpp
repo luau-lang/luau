@@ -8,22 +8,19 @@
 #include "Luau/DenseHash.h"
 #include "Luau/Error.h"
 #include "Luau/RecursionCounter.h"
-#include "Luau/StringUtils.h"
 #include "Luau/ToString.h"
 #include "Luau/TypeFunction.h"
 #include "Luau/TypeInfer.h"
 #include "Luau/TypePack.h"
 #include "Luau/VecDeque.h"
-#include "Luau/VisitType.h"
 
 #include <algorithm>
 #include <memory>
 #include <optional>
-#include <stdexcept>
-#include <unordered_map>
 #include <unordered_set>
 
 LUAU_FASTFLAG(DebugLuauFreezeArena)
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 
 LUAU_FASTINTVARIABLE(LuauTypeMaximumStringifierLength, 500)
 LUAU_FASTINTVARIABLE(LuauTableTypeMaximumStringifierLength, 0)
@@ -1050,8 +1047,8 @@ const Property* lookupExternTypeProp(const ExternType* cls, const Name& name)
         if (it != cls->props.end())
             return &it->second;
 
-        if (cls->parent)
-            cls = get<ExternType>(*cls->parent);
+        if (std::optional<TypeId> parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(cls) : cls->parent)
+            cls = get<ExternType>(follow(*parent));
         else
             return nullptr;
 
@@ -1094,19 +1091,62 @@ const ExternType* getClassInstanceType(TypeId classTy)
     return nullptr;
 }
 
-const TypeId* lookupPrivateProp(const ExternType* et, const Name& name)
+std::optional<TypeId> getClassParent(const ExternType* et)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+    if (!et->relation)
+        return et->parent;
+
+    const Obj* obj = et->relation->get_if<Obj>();
+    if (!obj)
+        return et->parent;
+
+    const ExternType* instance = get<ExternType>(follow(obj->ty));
+    if (!instance || !instance->parent)
+        return std::nullopt;
+
+    const ExternType* parentInstance = get<ExternType>(follow(*instance->parent));
+    if (!parentInstance || !parentInstance->relation)
+        return std::nullopt;
+
+    if (const Klass* klass = parentInstance->relation->get_if<Klass>())
+        return follow(klass->ty);
+
+    return std::nullopt;
+}
+
+const TypeId* classHasPrivateProp(const ExternType* et, const Name& name)
+{
+    if (const TypeId* propType = et->privateProps.find(name))
+        return propType;
+
+    const Klass* klass = et->relation->get_if<Klass>();
+
+    if (!klass)
+        return nullptr;
+
+    const ExternType* klassType = get<ExternType>(follow(klass->ty));
+    LUAU_ASSERT(klassType);
+
+    return klassType->privateProps.find(name);
+}
+
+const TypeId* lookupPrivateProp(const ExternType* et, const Name& name, const Location& location)
 {
     if (!et->relation)
         return nullptr;
 
-    if (const TypeId* propType = et->privateProps.find(name))
-        return propType;
-
-    if (const Klass* klass = et->relation->get_if<Klass>())
+    for (; et != nullptr; et = get<ExternType>(follow(et->parent)))
     {
-        const ExternType* klassType = get<ExternType>(follow(klass->ty));
-        LUAU_ASSERT(klassType);
-        return klassType->privateProps.find(name);
+        if (!et->definitionLocation)
+            return nullptr;
+
+        if (!et->definitionLocation->encloses(location))
+            continue;
+
+        if (const TypeId* prop = classHasPrivateProp(et, name))
+            return prop;
     }
 
     return nullptr;

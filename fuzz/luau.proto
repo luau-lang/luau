@@ -23,9 +23,8 @@ message Expr
         ExprBinary binary = 15;
         ExprIfElse ifelse = 16;
         ExprInterpString interpstring = 17;
-        ExprConstantInteger integer = 18;
-        ExprBuiltinRef builtin_ref = 19;
-        ExprClassInst classinst = 20;
+        ExprBuiltinRef builtin_ref = 18;
+        ExprClassInst classinst = 19;
     }
 }
 
@@ -98,11 +97,6 @@ message ExprConstantBool
 message ExprConstantNumber
 {
     required int32 val = 1;
-}
-
-message ExprConstantInteger
-{
-    required int64 val = 1;
 }
 
 message ExprConstantString
@@ -256,7 +250,6 @@ message ExprBuiltinRef
         Os = 6;
         Utf8 = 7;
         Vector = 8;
-        Integer = 9;
     }
     required Library library = 1;
     required int32 method = 2;
@@ -620,7 +613,6 @@ message ExprLiteral
         ExprConstantNumber number = 3;
         ExprConstantString string = 4;
         ExprLiteralTable table = 5;
-        ExprConstantInteger integer = 6;
     }
 }
 

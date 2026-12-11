@@ -41,8 +41,6 @@ LUAU_FLAGVERSION(LuauExportedTypesParticipateInScc, 3)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAGVARIABLE(LuauCompileRequireNoInline)
-LUAU_FASTFLAGVARIABLE(LuauCompileCapturedCallTarget)
-LUAU_FASTFLAGVARIABLE(LuauCompileLoopUnrollNegativeZero)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
 
 namespace Luau
@@ -1158,16 +1156,13 @@ struct Compiler
 
         uint8_t originalTarget = target;
 
-        if (FFlag::LuauCompileCapturedCallTarget)
+        // If some target register is captured, inlined code might write to it before its last use
+        for (size_t i = 0; i < targetCount; i++)
         {
-            // If some target register is captured, inlined code might write to it before its last use
-            for (size_t i = 0; i < targetCount; i++)
+            if (regCaptured[target + i])
             {
-                if (regCaptured[target + i])
-                {
-                    target = allocReg(expr, unsigned(targetCount));
-                    break;
-                }
+                target = allocReg(expr, unsigned(targetCount));
+                break;
             }
         }
 
@@ -1397,7 +1392,7 @@ struct Compiler
 
         inlineFrames.pop_back();
 
-        if (FFlag::LuauCompileCapturedCallTarget && target != originalTarget)
+        if (target != originalTarget)
         {
             for (size_t i = 0; i < targetCount; ++i)
                 bytecode.emitABC(LOP_MOVE, uint8_t(originalTarget + i), uint8_t(target + i), 0);
@@ -4587,11 +4582,7 @@ struct Compiler
         {
             // we need to re-fold constants in the loop body with the new value; this reuses computed constant values elsewhere in the tree
             locstants[var].type = Constant::Type_Number;
-
-            if (FFlag::LuauCompileLoopUnrollNegativeZero)
-                locstants[var].valueNumber = iv == 0 ? from : from + iv * step; // first iteration preserves the 'from' number exactly
-            else
-                locstants[var].valueNumber = from + iv * step;
+            locstants[var].valueNumber = iv == 0 ? from : from + iv * step; // first iteration preserves the 'from' number exactly
 
             if (FFlag::LuauCompileConstantRecordFix || iv == 0)
                 foldConstants(

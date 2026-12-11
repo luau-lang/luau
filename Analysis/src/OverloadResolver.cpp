@@ -12,110 +12,56 @@
 #include "Luau/TypeUtils.h"
 #include "Luau/Unifier2.h"
 
-LUAU_FASTFLAG(LuauOneBitAssumedConstraintTracking)
-
 namespace Luau
 {
 
 SelectedOverload OverloadResolution::getUnambiguousOverload() const
 {
-    if (FFlag::LuauOneBitAssumedConstraintTracking)
+    if (ok.size() == 1 && potentialOverloads.size() == 0)
     {
-        if (ok.size() == 1 && potentialOverloads.size() == 0)
-        {
-            // Unambiguously: there is exactly one overload that matches
-            // without dispatching any more constraints.
-            return {
-                ok.front(),
-                {},
-                false,
-            };
-        }
-
-        if (ok.size() == 0 && potentialOverloads.size() == 1)
-        {
-            // Unambiguously: there are _no_ overloads that match without
-            // dispatching constraints, but there's exactly one that does
-            // match without dispatching constraints.
-            return {potentialOverloads.front(), {}, false};
-        }
-
-        if (ok.size() > 1)
-        {
-            // FIXME CLI-180645: We should try to infer a union of return
-            // types here so that we get better autocomplete / type
-            // inference for the rest of the function.
-            return {std::nullopt, {}, false};
-        }
-
-        if (potentialOverloads.size() + ok.size() > 1)
-        {
-            // This is a first case of "ambiguous" overloads: we have at least
-            // one overload that matches without constraints, and one that matches
-            // with extra constraints.
-            //
-            // This is the one spot where we return `true`, which callers may use
-            // to determine whether they should emit an error or try again later.
-            if (ok.empty())
-                return {potentialOverloads.front(), {}, true};
-            else
-            {
-                LUAU_ASSERT(ok.size() == 1);
-                return {ok.front(), {}, true};
-            }
-        }
-
-        LUAU_ASSERT(potentialOverloads.size() + ok.size() == 0);
+        // Unambiguously: there is exactly one overload that matches
+        // without dispatching any more constraints.
+        return {
+            ok.front(),
+            {},
+            false,
+        };
     }
-    else
+
+    if (ok.size() == 0 && potentialOverloads.size() == 1)
     {
-
-        if (ok.size() == 1 && potentialOverloads_DEPRECATED.size() == 0)
-        {
-            // Unambiguously: there is exactly one overload that matches
-            // without dispatching any more constraints.
-            return {
-                ok.front(),
-                {},
-                false,
-            };
-        }
-
-        if (ok.size() == 0 && potentialOverloads_DEPRECATED.size() == 1)
-        {
-            // Unambiguously: there are _no_ overloads that match without
-            // dispatching constraints, but there's exactly one that does
-            // match without dispatching constraints.
-            return {potentialOverloads_DEPRECATED.front().first, potentialOverloads_DEPRECATED.front().second, false};
-        }
-
-        if (ok.size() > 1)
-        {
-            // FIXME CLI-180645: We should try to infer a union of return
-            // types here so that we get better autocomplete / type
-            // inference for the rest of the function.
-            return {std::nullopt, {}, false};
-        }
-
-        if (potentialOverloads_DEPRECATED.size() + ok.size() > 1)
-        {
-            // This is a first case of "ambiguous" overloads: we have at least
-            // one overload that matches without constraints, and one that matches
-            // with extra constraints.
-            //
-            // This is the one spot where we return `true`, which callers may use
-            // to determine whether they should emit an error or try again later.
-            if (ok.empty())
-                return {potentialOverloads_DEPRECATED.front().first, potentialOverloads_DEPRECATED.front().second, true};
-            else
-            {
-                LUAU_ASSERT(ok.size() == 1);
-                return {ok.front(), {}, true};
-            }
-        }
-
-        LUAU_ASSERT(potentialOverloads_DEPRECATED.size() + ok.size() == 0);
+        // Unambiguously: there are _no_ overloads that match without
+        // dispatching constraints, but there's exactly one that does
+        // match without dispatching constraints.
+        return {potentialOverloads.front(), {}, false};
     }
+
+    if (ok.size() > 1)
+    {
+        // FIXME CLI-180645: We should try to infer a union of return
+        // types here so that we get better autocomplete / type
+        // inference for the rest of the function.
+        return {std::nullopt, {}, false};
+    }
+
+    if (potentialOverloads.size() + ok.size() > 1)
+    {
+        // This is a first case of "ambiguous" overloads: we have at least
+        // one overload that matches without constraints, and one that matches
+        // with extra constraints.
+        //
+        // This is the one spot where we return `true`, which callers may use
+        // to determine whether they should emit an error or try again later.
+        if (ok.empty())
+            return {potentialOverloads.front(), {}, true};
+        else
+        {
+            LUAU_ASSERT(ok.size() == 1);
+            return {ok.front(), {}, true};
+        }
+    }
+
+    LUAU_ASSERT(potentialOverloads.size() + ok.size() == 0);
 
     // In this case, no overloads are valid. Let's try to pick the one that
     // will cause us to report the most legible errors.
@@ -551,29 +497,13 @@ void OverloadResolver::testFunction(
     // TODO: This seems like the wrong spot to do this check.
     if (is<FreeType, BlockedType, PendingExpansionType>(fnTy))
     {
-        if (FFlag::LuauOneBitAssumedConstraintTracking)
-        {
-            result.potentialOverloads.emplace_back(fnTy);
-        }
-        else
-        {
-            std::vector<ConstraintV> constraints; // TODO.  Luckily, these constraints are not yet used.
-            result.potentialOverloads_DEPRECATED.emplace_back(fnTy, std::move(constraints));
-        }
+        result.potentialOverloads.emplace_back(fnTy);
         return;
     }
 
     if (auto tfit = get<TypeFunctionInstanceType>(fnTy); tfit && tfit->state == TypeFunctionInstanceState::Unsolved)
     {
-        if (FFlag::LuauOneBitAssumedConstraintTracking)
-        {
-            result.potentialOverloads.emplace_back(fnTy);
-        }
-        else
-        {
-            std::vector<ConstraintV> constraints; // TODO.  Luckily, these constraints are not yet used.
-            result.potentialOverloads_DEPRECATED.emplace_back(fnTy, std::move(constraints));
-        }
+        result.potentialOverloads.emplace_back(fnTy);
         return;
     }
 
@@ -614,20 +544,10 @@ void OverloadResolver::testFunction(
 
     if (r.isSubtype)
     {
-        if (FFlag::LuauOneBitAssumedConstraintTracking)
-        {
-            if (!r.assumingConstraints)
-                result.ok.emplace_back(fnTy);
-            else
-                result.potentialOverloads.emplace_back(fnTy);
-        }
+        if (!r.assumingConstraints)
+            result.ok.emplace_back(fnTy);
         else
-        {
-            if (r.assumedConstraints_DEPRECATED.empty())
-                result.ok.emplace_back(fnTy);
-            else
-                result.potentialOverloads_DEPRECATED.emplace_back(fnTy, std::move(r.assumedConstraints_DEPRECATED));
-        }
+            result.potentialOverloads.emplace_back(fnTy);
     }
     else
     {
@@ -644,20 +564,10 @@ void OverloadResolver::testFunction(
             // optional arguments.  If the only reason subtyping
             // failed is because optional arguments were not provided,
             // then this overload is actually okay.
-            if (FFlag::LuauOneBitAssumedConstraintTracking)
-            {
-                if (!r.assumingConstraints)
-                    result.ok.emplace_back(fnTy);
-                else
-                    result.potentialOverloads.emplace_back(fnTy);
-            }
+            if (!r.assumingConstraints)
+                result.ok.emplace_back(fnTy);
             else
-            {
-                if (r.assumedConstraints_DEPRECATED.empty())
-                    result.ok.emplace_back(fnTy);
-                else
-                    result.potentialOverloads_DEPRECATED.emplace_back(fnTy, std::move(r.assumedConstraints_DEPRECATED));
-            }
+                result.potentialOverloads.emplace_back(fnTy);
         }
         else
             result.incompatibleOverloads.emplace_back(fnTy, std::move(r.reasoning));
@@ -685,39 +595,15 @@ void OverloadResolver::testFunctionOrUnion(
             testFunctionOrCallMetamethod(innerResult, t, argsPack, fnLocation);
         }
 
-        if (FFlag::LuauOneBitAssumedConstraintTracking)
-        {
-            if (count == innerResult.ok.size())
-                result.ok.emplace_back(fnTy);
-            else if (count == innerResult.ok.size() + innerResult.potentialOverloads.size())
-                result.potentialOverloads.emplace_back(fnTy);
-            else
-            {
-                // FIXME CLI-234745: We should probably report something better here, but it's
-                // important for type checking that we include this.
-                result.incompatibleOverloads.emplace_back(fnTy, ErrorVec{{fnLocation, CannotCallNonFunction{fnTy}}});
-            }
-        }
+        if (count == innerResult.ok.size())
+            result.ok.emplace_back(fnTy);
+        else if (count == innerResult.ok.size() + innerResult.potentialOverloads.size())
+            result.potentialOverloads.emplace_back(fnTy);
         else
         {
-            if (count == innerResult.ok.size())
-            {
-                result.ok.emplace_back(fnTy);
-            }
-            else if (count == innerResult.ok.size() + innerResult.potentialOverloads_DEPRECATED.size())
-            {
-                std::vector<ConstraintV> allConstraints;
-                for (const auto& [_t, constraints] : innerResult.potentialOverloads_DEPRECATED)
-                    allConstraints.insert(allConstraints.end(), constraints.begin(), constraints.end());
-
-                result.potentialOverloads_DEPRECATED.emplace_back(fnTy, std::move(allConstraints));
-            }
-            else
-            {
-                // FIXME CLI-234745: We should probably report something better here, but it's
-                // important for type checking that we include this.
-                result.incompatibleOverloads.emplace_back(fnTy, ErrorVec{{fnLocation, CannotCallNonFunction{fnTy}}});
-            }
+            // FIXME CLI-234745: We should probably report something better here, but it's
+            // important for type checking that we include this.
+            result.incompatibleOverloads.emplace_back(fnTy, ErrorVec{{fnLocation, CannotCallNonFunction{fnTy}}});
         }
     }
     else

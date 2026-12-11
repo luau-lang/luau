@@ -6,7 +6,7 @@
 
 #define sizeCclosure(n) (offsetof(Closure, c.upvals) + sizeof(TValue) * (n))
 #define sizeLclosure(n) (offsetof(Closure, l.uprefs) + sizeof(TValue) * (n))
-#define getproto(cl) ((cl)->isC ? nullptr : (FFlag::LuauPromoteProto && cl->l.p->optimized ? luaF_promoteproto(cl) : (cl)->l.p))
+#define getproto(cl) ((cl)->isC ? nullptr : (cl->l.p->optimized ? luaF_promoteproto(cl) : (cl)->l.p))
 
 LUAI_FUNC Proto* luaF_newproto(lua_State* L);
 LUAI_FUNC Proto* luaF_cloneproto(lua_State* L, Proto* source);

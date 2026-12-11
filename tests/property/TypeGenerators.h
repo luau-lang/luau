@@ -87,10 +87,11 @@ struct ArbitraryType
 
     rc::Gen<TypeId> arbitraryType(size_t fuel = FUEL) const;
 
-    // Generates nil, boolean/string primitives and singletons, or finite unions of them.
+    // Generates nil, number, boolean, string, boolean/string singletons, and combinations of them.
     // Zero fuel permits leaves only; the arena and builtins must outlive evaluation and shrinking.
     rc::Gen<TypeId> arbitraryTestableType(size_t fuel = FUEL) const;
 
+    rc::Gen<TypeId> arbitraryGenericFunction() const;
     rc::Gen<std::tuple<TypeId, TypeId, TypeId>> arbitrarySubtypeChain() const;
 
 private:

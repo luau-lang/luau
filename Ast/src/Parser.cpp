@@ -28,8 +28,6 @@ LUAU_FLAGVERSION(LuauExportValueSyntax, 5)
 
 LUAU_FASTFLAGVARIABLE(LuauNoInline)
 LUAU_FASTFLAGVARIABLE(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAGVARIABLE(LuauAllowGlobalDeclarationToBeCalledClass)
-LUAU_FASTFLAGVARIABLE(LuauSingleTypeOptionalPackReturnsAttributeParens)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalIfLocalSyntax)
 LUAU_FLAGVERSION(LuauExperimentalIfLocalSyntax, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalSyntax)
@@ -2060,10 +2058,6 @@ AstStat* Parser::parseDeclaration(const Location& start, const AstArray<AstAttr*
             retTypes
         );
     }
-    // When FFlag::LuauAllowGlobalDeclarationToBeCalledClass is set, `declare class : T` is parsed as a
-    // global variable declaration whose name is `class`, not as a malformed class declaration. This allows
-    // us to support a global table like string/math/bit32 called `class`. CLI-203833 tracks the work to actually
-    // remove support for `declare class X [extends Y]` syntax.
     else if ((!FFlag::LuauDeclarationFixCrashOnBadUnicode || lexer.current().type == Lexeme::Name) && AstName(lexer.current().name) == "extern")
     {
         if (FFlag::LuauDeclarationFixCrashOnBadUnicode)
@@ -2893,31 +2887,15 @@ AstTypePack* Parser::parseReturnType()
             AstType* inner = nullptr;
 
             bool parensBelongToInnerGroup = false;
-            if (FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens)
+            if (varargAnnotation == nullptr && isTypeFollow(lexer.current().type))
             {
-                if (varargAnnotation == nullptr && isTypeFollow(lexer.current().type))
-                {
-                    inner = allocator.alloc<AstTypeGroup>(location, result[0]);
-                    parensBelongToInnerGroup = true;
-                    if (options.storeCstData)
-                        cstNodeMap[inner] = allocator.alloc<CstTypeGroup>(closeParenFound ? closeParenthesesPosition : Position::missing());
-                }
-                else
-                    inner = result[0];
+                inner = allocator.alloc<AstTypeGroup>(location, result[0]);
+                parensBelongToInnerGroup = true;
+                if (options.storeCstData)
+                    cstNodeMap[inner] = allocator.alloc<CstTypeGroup>(closeParenFound ? closeParenthesesPosition : Position::missing());
             }
             else
-            {
-                if (varargAnnotation == nullptr)
-                {
-                    inner = allocator.alloc<AstTypeGroup>(location, result[0]);
-
-                    if (options.storeCstData)
-                        cstNodeMap[inner] = allocator.alloc<CstTypeGroup>(closeParenFound ? closeParenthesesPosition : Position::missing());
-                }
-                else
-                    inner = result[0];
-            }
-
+                inner = result[0];
 
             AstType* returnType = parseTypeSuffix(inner, begin.location);
 
@@ -2931,19 +2909,13 @@ AstTypePack* Parser::parseReturnType()
 
             AstTypePackExplicit* node =
                 allocator.alloc<AstTypePackExplicit>(Location{location.begin, endPos}, AstTypeList{copy(&returnType, 1), varargAnnotation});
-            if (FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens && options.storeCstData)
+            if (options.storeCstData)
             {
                 cstNodeMap[node] = parensBelongToInnerGroup
                                        ? allocator.alloc<CstTypePackExplicit>()
                                        : allocator.alloc<CstTypePackExplicit>(location.begin, closeParenthesesPosition, copy(commaPositions));
-                return node;
             }
-            else
-            {
-                if (options.storeCstData)
-                    cstNodeMap[node] = allocator.alloc<CstTypePackExplicit>();
-                return node;
-            }
+            return node;
         }
 
         AstTypePackExplicit* node = allocator.alloc<AstTypePackExplicit>(location, AstTypeList{copy(result), varargAnnotation});
