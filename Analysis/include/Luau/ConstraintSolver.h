@@ -211,7 +211,7 @@ private:
         DenseHashMap<TypeId, std::optional<std::pair<TypeId, bool>>>& cache,
         bool inConditional,
         bool suppressSimplification,
-        bool privateField = false
+        const Location* location
     );
 
 
@@ -262,27 +262,6 @@ public:
     // for a, ... in next_function, t, ... do
     bool tryDispatchIterableFunction(TypeId nextTy, TypeId tableTy, const IterableConstraint& c, NotNull<const Constraint> constraint);
 
-    TablePropLookupResult lookupTableProp_DEPRECATED(
-        NotNull<const Constraint> constraint,
-        TypeId subjectType,
-        const std::string& propName,
-        ValueContext context,
-        bool inConditional = false,
-        bool suppressSimplification = false,
-        bool privateField = false
-    );
-
-    TablePropLookupResult lookupTableProp_DEPRECATED(
-        NotNull<const Constraint> constraint,
-        TypeId subjectType,
-        const std::string& propName,
-        ValueContext context,
-        bool inConditional,
-        bool suppressSimplification,
-        bool privateField,
-        DenseHashSet<TypeId>& seen
-    );
-
     TablePropLookupResult lookupTableProp(
         NotNull<const Constraint> constraint,
         TypeId subjectType,
@@ -290,7 +269,7 @@ public:
         ValueContext context,
         bool inConditional,
         bool suppressSimplification,
-        bool privateField = false
+        const Location* location = nullptr
     );
 
     /**

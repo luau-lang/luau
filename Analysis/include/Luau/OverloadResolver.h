@@ -92,10 +92,6 @@ struct OverloadResolution
     // Overloads that could match, but require that other constraints also be satisfied.
     std::vector<TypeId> potentialOverloads;
 
-    // Overloads that could match, but require that other constraints also be satisfied.
-    // Clip with LuauOneBitAssumedConstraintTracking
-    std::vector<std::pair<TypeId, std::vector<ConstraintV>>> potentialOverloads_DEPRECATED;
-
     // Overloads that have the correct arity, but do not work.
     std::vector<std::pair<TypeId, IncompatibilityReason>> incompatibleOverloads;
 

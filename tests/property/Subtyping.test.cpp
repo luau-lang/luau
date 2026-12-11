@@ -2,6 +2,7 @@
 
 #include "SubtypingPropertyFixture.h"
 
+#include "Luau/ApplyTypeFunction.h"
 #include "Luau/Clone.h"
 
 TEST_SUITE_BEGIN("SubtypingProperty");
@@ -66,6 +67,35 @@ TEST_CASE_FIXTURE(SubtypingPropertyFixture, "partial_transitivity")
 
         if (!aSubC.isSubtype)
             RC_FAIL("transitivity failed:\n  a = " + toString(a) + "\n  b = " + toString(b) + "\n  c = " + toString(c));
+    });
+}
+
+// For now, we shrink the possibility space by only substituting generics for testable types.
+TEST_CASE_FIXTURE(SubtypingPropertyFixture, "partial_generic_function_is_subtype_of_instantiation")
+{
+    checkProperty("generic_function_is_subtype_of_instantiation", [this] {
+        TypeId generic = *arbitrary.arbitraryGenericFunction().as("generic function");
+        const FunctionType* signature = get<FunctionType>(generic);
+        RC_ASSERT(signature);
+
+        // Use inhabited leaves: the general generator can produce empty intersections.
+        auto replacement = arbitrary.arbitraryTestableType(0);
+        ApplyTypeFunction substitute{arena};
+        for (TypeId binder : signature->generics)
+            substitute.typeArguments.emplace(binder, *replacement.as("concrete replacement"));
+
+        const auto concreteArgs = substitute.substitute(signature->argTypes);
+        const auto concreteReturns = substitute.substitute(signature->retTypes);
+        RC_ASSERT(concreteArgs && concreteReturns);
+        TypeId concrete = arena->addType(FunctionType{*concreteArgs, *concreteReturns});
+
+        Subtyping subtyping{builtinTypes, arena, NotNull{&normalizer}, NotNull{&typeFunctionRuntime}, iceReporter};
+        ScopePtr rootScope = std::make_shared<Scope>(builtinTypes->emptyTypePack);
+        auto result = subtyping.isSubtype(generic, concrete, NotNull{rootScope.get()});
+        RC_PRE(!result.normalizationTooComplex);
+
+        if (!result.isSubtype)
+            RC_FAIL("instantiation is not a supertype:\n  generic = " + toString(generic) + "\n  concrete = " + toString(concrete));
     });
 }
 

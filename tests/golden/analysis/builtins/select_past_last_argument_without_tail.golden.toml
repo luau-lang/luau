@@ -1,0 +1,16 @@
+[flags-on]
+strict = ""
+nonstrict = ""
+runtime = '''
+
+'''
+
+[flags-off]
+strict = '''
+./analysis/builtins/select_past_last_argument_without_tail.luau(1,1): TypeError: Type inference failed to complete, you may see some confusing types and type errors.
+./analysis/builtins/select_past_last_argument_without_tail.luau(1,7): TypeError: Expected this to be 'T...', but got '*blocked-tp-1*'
+'''
+nonstrict = ""
+runtime = '''
+
+'''

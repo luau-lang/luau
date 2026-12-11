@@ -16,8 +16,6 @@
 
 #include <string.h>
 
-LUAU_FASTFLAGVARIABLE(LuauLoadExplicitGcDisable)
-
 template<typename T>
 struct TempBuffer
 {
@@ -62,19 +60,11 @@ struct TempBuffer
 struct ScopedDisableGC
 {
 public:
-    ScopedDisableGC(global_State* global, size_t newThreshold_DEPRECATED) noexcept
+    ScopedDisableGC(global_State* global) noexcept
         : global{global}
     {
-        if (FFlag::LuauLoadExplicitGcDisable)
-        {
-            originalGcDisabled = global->gcdisabled;
-            global->gcdisabled = 1;
-        }
-        else
-        {
-            originalThreshold_DEPRECATED = global->GCthreshold;
-            global->GCthreshold = newThreshold_DEPRECATED;
-        }
+        originalGcDisabled = global->gcdisabled;
+        global->gcdisabled = 1;
     }
 
     ScopedDisableGC(const ScopedDisableGC&) = delete;
@@ -85,15 +75,11 @@ public:
 
     ~ScopedDisableGC() noexcept
     {
-        if (FFlag::LuauLoadExplicitGcDisable)
-            global->gcdisabled = originalGcDisabled;
-        else
-            global->GCthreshold = originalThreshold_DEPRECATED;
+        global->gcdisabled = originalGcDisabled;
     }
 
 private:
     global_State* global = nullptr;
-    size_t originalThreshold_DEPRECATED = 0;
     uint8_t originalGcDisabled = 0;
 };
 
@@ -1023,7 +1009,7 @@ int luau_load(lua_State* L, const char* chunkname, const char* data, size_t size
     luaC_checkGC(L);
 
     // pause GC for the duration of deserialization - some objects we're creating aren't rooted
-    const ScopedDisableGC pauseGC{L->global, SIZE_MAX};
+    const ScopedDisableGC pauseGC{L->global};
 
     struct LoadContext
     {
@@ -1203,7 +1189,7 @@ int luau_loadlazy(lua_State* L, const char* chunkname, const char* data, size_t 
     luaC_checkGC(L);
 
     // pause GC for the duration of deserialization - some objects we're creating aren't rooted
-    const ScopedDisableGC pauseGC{L->global, SIZE_MAX};
+    const ScopedDisableGC pauseGC{L->global};
 
     LazyLoadContext ctx = {
         NULL,
@@ -1322,7 +1308,7 @@ void luaV_buildlazyproto(lua_State* L, Proto* p)
     int status = 0;
     {
         // pause GC for the duration of deserialization - some objects we're creating aren't rooted
-        const ScopedDisableGC pauseGC{L->global, SIZE_MAX};
+        const ScopedDisableGC pauseGC{L->global};
 
         status = luaD_rawrunprotected(L, &runLazyBuild, &ctx);
     }

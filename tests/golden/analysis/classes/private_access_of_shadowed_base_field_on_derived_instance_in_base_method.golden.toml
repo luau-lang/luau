@@ -1,0 +1,21 @@
+[flags-on]
+strict = '''
+./analysis/classes/private_access_of_shadowed_base_field_on_derived_instance_in_base_method.luau(28,26): TypeError: Expected this to be 'number', but got 'string'
+_luau_print (24, 17): number
+
+_luau_print (25, 17): number
+
+'''
+nonstrict = ""
+runtime = ""
+
+[flags-off]
+strict = '''
+./analysis/classes/private_access_of_shadowed_base_field_on_derived_instance_in_base_method.luau(28,26): TypeError: Expected this to be 'number', but got 'string'
+_luau_print (24, 17): number
+
+_luau_print (25, 17): number
+
+'''
+nonstrict = ""
+runtime = ""

@@ -211,7 +211,7 @@ static uint8_t getBytecodeConstantTag(Proto* proto, unsigned ki)
 {
     TValue protok = proto->k[ki];
 
-    switch (protok.tt)
+    switch (ttype(&protok))
     {
     case LUA_TNIL:
         return LBC_TYPE_NIL;
@@ -851,7 +851,7 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
 
                 regTags[ra] = LBC_TYPE_ANY;
 
-                TString* str = gco2ts(function.proto->k[kc].value.gc);
+                TString* str = tsvalue(&function.proto->k[kc]);
                 const char* field = getstr(str);
 
                 if (bcType.a == LBC_TYPE_VECTOR)
@@ -1329,7 +1329,7 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
 
                 bcType.result = LBC_TYPE_FUNCTION;
 
-                TString* str = gco2ts(function.proto->k[kc].value.gc);
+                TString* str = tsvalue(&function.proto->k[kc]);
                 const char* field = getstr(str);
 
                 if (bcType.a == LBC_TYPE_VECTOR && hostHooks.vectorNamecallBytecodeType)

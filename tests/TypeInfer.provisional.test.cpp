@@ -1507,19 +1507,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "oss_2305_keyof_index_example")
     CHECK(get<UninhabitedTypeFunction>(results.errors[0]));
 }
 
-TEST_CASE_FIXTURE(BuiltinsFixture, "pcall_calling_pcall")
-{
-    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
-
-    // This should have a type checking error, at least, but previously caused
-    // an internal compiler exception.
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
-        --!strict
-        pcall(pcall)
-    )"));
-}
-
-
 // When a union super type has multiple free-type members,
 // propagateToFreeMembers adds subTy as a lower bound to ALL of them. This is an over-approximation:
 // `freeA <: T | U` only requires one of T or U to contain freeA, not both.

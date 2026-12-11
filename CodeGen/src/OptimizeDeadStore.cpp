@@ -12,7 +12,6 @@
 
 LUAU_FASTFLAGVARIABLE(LuauCodegenExitSyncExpectedTag)
 LUAU_FASTFLAGVARIABLE(LuauCodegenSinkConstantLoads)
-LUAU_FASTFLAG(LuauCodegenMarkUsed)
 
 namespace Luau
 {
@@ -63,6 +62,10 @@ static bool isUnsafeToSink(IrInst& inst)
 
     // Can execute user metamethods via luaV_equalval/luaV_lessthan/luaV_lessequal
     case IrCmd::CMP_ANY:
+
+    // Read host state that later calls may change, through a receiver that may be collected by then
+    case IrCmd::CALL_ATOMIC_NOGC_NUM:
+    case IrCmd::CALL_ATOMIC_NOGC_INT:
 
     // Branch operand targets a fallback block: can't appear in an exit sync sequence
     case IrCmd::TRY_NUM_TO_INDEX:
@@ -1276,6 +1279,8 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
     case IrCmd::FALLBACK_NAMECALL:
     case IrCmd::FALLBACK_DUPCLOSURE:
     case IrCmd::FALLBACK_FORGPREP:
+    case IrCmd::CALL_ATOMIC_GC:
+    case IrCmd::CALL_ATOMIC_GC_GATED:
         if (state.hasGcoToClear)
             state.flushGcoRegs();
 
@@ -1291,14 +1296,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         state.markUnusedAtExit(vmRegOp(OP_A(inst)), function.intOp(OP_B(inst)));
         break;
     case IrCmd::MARK_USED:
-        if (FFlag::LuauCodegenMarkUsed)
-        {
-            state.markUsedAtExit(vmRegOp(OP_A(inst)), function.intOp(OP_B(inst)));
-        }
-        else
-        {
-            visitVmRegDefsUses(state, function, inst);
-        }
+        state.markUsedAtExit(vmRegOp(OP_A(inst)), function.intOp(OP_B(inst)));
         break;
 
     default:

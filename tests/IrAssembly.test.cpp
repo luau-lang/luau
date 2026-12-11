@@ -56,7 +56,7 @@ static void normalizeStateOffsets(std::string& text)
         }
         else if (!pendingReg.empty() && pendingReg != "r14")
         {
-            std::regex deref("\\[" + pendingReg + "\\+[^\\]]+\\]");
+            std::regex deref("\\[" + pendingReg + "(?:\\+[^\\]]+)?\\]");
             line = std::regex_replace(line, deref, "[" + pendingReg + "+<offset>]");
         }
 

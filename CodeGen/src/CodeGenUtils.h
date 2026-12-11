@@ -45,5 +45,8 @@ const Instruction* executeNEWCLASSMEMBER(lua_State* L, const Instruction* pc, St
 const Instruction* executeGETPRIVATEFIELD(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executeSETPRIVATEFIELD(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 
+void callAtomicGc(lua_State* L, void* callee, void* ctx, void* self, int resultReg);
+int callAtomicGcGated(lua_State* L, void* callee, void* ctx, void* self, int resultReg);
+
 } // namespace CodeGen
 } // namespace Luau

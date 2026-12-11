@@ -1,0 +1,27 @@
+[flags-on]
+strict = '''
+_luau_print (27, 10): string
+
+_luau_print (28, 10): number
+
+_luau_print (29, 10): string
+
+'''
+nonstrict = ""
+runtime = '''
+base	1	derived
+'''
+
+[flags-off]
+strict = '''
+_luau_print (27, 10): string
+
+_luau_print (28, 10): number
+
+_luau_print (29, 10): string
+
+'''
+nonstrict = ""
+runtime = '''
+base	1	derived
+'''

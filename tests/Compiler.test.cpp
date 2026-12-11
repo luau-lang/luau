@@ -23,7 +23,6 @@ LUAU_FASTINT(LuauCompileInlineThresholdMaxBoost)
 LUAU_FASTINT(LuauCompileLoopUnrollThreshold)
 LUAU_FASTINT(LuauCompileLoopUnrollThresholdMaxBoost)
 LUAU_FASTINT(LuauRecursionLimit)
-LUAU_FASTFLAG(LuauCompileTableFoldFix)
 LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauNoInline)
 LUAU_FASTFLAG(LuauOptimizeExportTable)
@@ -31,10 +30,9 @@ LUAU_FASTFLAG(LuauExportedTypesParticipateInScc)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauCompileTableBuiltinsCreateClear)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
-LUAU_FASTFLAG(LuauCompileCapturedCallTarget)
-LUAU_FASTFLAG(LuauCompileLoopUnrollNegativeZero)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
 LUAU_FASTFLAG(LuauCompileConstantModelIife)
+LUAU_FASTFLAG(LuauCompileTableFoldConditionLocals)
 
 using namespace Luau;
 
@@ -6338,8 +6336,6 @@ RETURN R0 0
 
 TEST_CASE("LoopUnrollNegativeZero")
 {
-    ScopedFastFlag luauCompileLoopUnrollNegativeZero{FFlag::LuauCompileLoopUnrollNegativeZero, true};
-
     CHECK_EQ(
         "\n" + compileFunction(
                    R"(
@@ -8199,8 +8195,6 @@ RETURN R1 1
 
 TEST_CASE("InlineCapturedCallTarget")
 {
-    ScopedFastFlag luauCompileCapturedCallTarget{FFlag::LuauCompileCapturedCallTarget, true};
-
     // Inlining cannot store result into the target register if it is captured and might be used to compute the return value
 
     CHECK_EQ(
@@ -13845,8 +13839,6 @@ RETURN R1 1
 )"
     );
 
-    ScopedFastFlag luauCompileTableFoldFix{FFlag::LuauCompileTableFoldFix, true};
-
     // table used in a binary expression can escape through a metamethod
     CHECK_EQ(
         "\n" + compileFunction0(R"(
@@ -13913,6 +13905,72 @@ DUPTABLE R1 2
 GETTABLE R2 R0 R1
 GETTABLEKS R3 R1 K0 ['a']
 RETURN R3 1
+)"
+    );
+}
+
+TEST_CASE("FoldConstTablePropsConditionalBindings")
+{
+    ScopedFastFlag luauExperimentalIfLocalSyntax{FFlag::LuauExperimentalIfLocalSyntax, true};
+    ScopedFastFlag luauExperimentalWhileLocalSyntax{FFlag::LuauExperimentalWhileLocalSyntax, true};
+    ScopedFastFlag luauCompileTableFoldConditionLocals{FFlag::LuauCompileTableFoldConditionLocals, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1 }
+if local u = t then
+    u.a = 2
+end
+return t.a
+)"),
+        R"(
+DUPTABLE R0 2
+MOVE R1 R0
+JUMPIFNOT R1 L0
+LOADN R2 2
+SETTABLEKS R2 R1 K0 ['a']
+L0: GETTABLEKS R1 R0 K0 ['a']
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1 }
+while local u = t do
+    u.a = 2
+    break
+end
+return t.a
+)"),
+        R"(
+DUPTABLE R0 2
+L0: MOVE R1 R0
+JUMPIFNOT R1 L1
+LOADN R2 2
+SETTABLEKS R2 R1 K0 ['a']
+JUMP L1
+JUMPBACK L0
+L1: GETTABLEKS R1 R0 K0 ['a']
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1 }
+local _ = if local u = t then u else nil
+return t.a
+)"),
+        R"(
+DUPTABLE R0 2
+MOVE R2 R0
+JUMPIFNOT R2 L0
+MOVE R1 R2
+JUMP L1
+L0: LOADNIL R1
+L1: GETTABLEKS R2 R0 K0 ['a']
+RETURN R2 1
 )"
     );
 }

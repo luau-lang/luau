@@ -1,0 +1,33 @@
+[flags-on]
+strict = '''
+./analysis/classes/class_object_reads_inherited_methods_cross_module/init.luau(17,18): TypeError: Property 'missing' not found in class 'Derived'
+_luau_print (11, 10): string
+
+_luau_print (12, 10): number
+
+'''
+nonstrict = ""
+runtime = '''
+Warning: unrecognized flag 'LuauExportValueTypecheck'.
+./analysis/classes/class_object_reads_inherited_methods_cross_module/init.luau:17: this class does not have a key named 'missing'
+stacktrace:
+./analysis/classes/class_object_reads_inherited_methods_cross_module/init.luau:17
+base	1
+'''
+
+[flags-off]
+strict = '''
+./analysis/classes/class_object_reads_inherited_methods_cross_module/init.luau(17,18): TypeError: Property 'missing' not found in class 'Derived'
+_luau_print (11, 10): string
+
+_luau_print (12, 10): number
+
+'''
+nonstrict = ""
+runtime = '''
+Warning: unrecognized flag 'LuauExportValueTypecheck'.
+./analysis/classes/class_object_reads_inherited_methods_cross_module/init.luau:17: this class does not have a key named 'missing'
+stacktrace:
+./analysis/classes/class_object_reads_inherited_methods_cross_module/init.luau:17
+base	1
+'''

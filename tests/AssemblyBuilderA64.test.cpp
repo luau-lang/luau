@@ -7,6 +7,8 @@
 
 #include <string.h>
 
+LUAU_FASTFLAG(LuauCodegenA64AlignTValue)
+
 using namespace Luau::CodeGen;
 using namespace Luau::CodeGen::A64;
 
@@ -359,11 +361,13 @@ TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "StackOps")
 
 TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "Constants")
 {
+    ScopedFastFlag luauCodegenA64AlignTValue{FFlag::LuauCodegenA64AlignTValue, true};
+
     // clang-format off
     CHECK(check(
         [](AssemblyBuilderA64& build) {
             char arr[12] = "hello world";
-            build.adr(x0, arr, 12);
+            build.adr(x0, arr, 12, 4);
             build.adr(x0, uint64_t(0x1234567887654321));
             build.adr(x0, 1.0);
         },
@@ -375,6 +379,23 @@ TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "Constants")
             0x21, 0x43, 0x65, 0x87, 0x78, 0x56, 0x34, 0x12,
             0x00, 0x00, 0x00, 0x00, // 4b padding to align double
             'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd', 0x0,
+        }));
+
+
+    CHECK(check(
+        [](AssemblyBuilderA64& build) {
+            float x = 1.0f;
+            build.adr(x0, &x, sizeof(x), 4);
+            double y = 1.0f;
+            build.adr(x0, &y, sizeof(y), 8);
+        },
+        {
+            0x10ffffe0, 0x10ffff60
+        },
+        {
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f,
+            0x00, 0x00, 0x00, 0x00, // 4b padding to align to the requested 8b
+            0x00, 0x00, 0x80, 0x3f
         }));
     // clang-format on
 }

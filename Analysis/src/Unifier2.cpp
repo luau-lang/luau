@@ -24,8 +24,6 @@ LUAU_FASTINT(LuauTypeInferRecursionLimit)
 
 LUAU_DYNAMIC_FASTINTVARIABLE(LuauUnifierRecursionLimit, 100)
 
-LUAU_FASTFLAGVARIABLE(LuauEarlyExitUnifierInstantiation)
-
 namespace Luau
 {
 
@@ -310,7 +308,7 @@ TID Unifier2::instantiateWithBoundTypes(TID ty)
     // If `genericSubstitutions` and `genericPackSubstitutions` are both empty,
     // then we don't need to do any instantiation for `ty`, we can return it
     // immediately.
-    if (FFlag::LuauEarlyExitUnifierInstantiation && genericSubstitutions.empty() && genericPackSubstitutions.empty())
+    if (genericSubstitutions.empty() && genericPackSubstitutions.empty())
         return ty;
 
     Replacer r{arena, NotNull{&genericSubstitutions}, NotNull{&genericPackSubstitutions}};

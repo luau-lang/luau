@@ -808,7 +808,7 @@ TEST_CASE("GeneratedCodeExecutionA64")
     build.setLabel(skip);
 
     uint8_t one = 1;
-    build.adr(x2, &one, 1);
+    build.adr(x2, &one, 1, 4);
     build.ldrb(w2, x2);
     build.sub(x1, x1, x2);
 

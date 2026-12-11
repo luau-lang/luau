@@ -6,13 +6,13 @@
 #include "Luau/IrUtils.h"
 #include "Luau/LoweringStats.h"
 
+#include "CodeGenUtils.h"
 #include "EmitCommonA64.h"
 #include "NativeState.h"
 
 #include "lstate.h"
 #include "lgc.h"
 
-LUAU_FASTFLAG(LuauCodegenMetatableCache)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
@@ -1929,53 +1929,37 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         build.tst(temp2, 1 << intOp(OP_B(inst)));             // can't use tbz/tbnz because their jump offsets are too short
         build.b(ConditionA64::NotEqual, labelOp(OP_C(inst))); // Equal = Zero after tst; tmcache caches *absence* of metamethods
 
-        if (FFlag::LuauCodegenMetatableCache)
-        {
-            inst.regA64 = regs.allocReg(KindA64::x, index);
+        inst.regA64 = regs.allocReg(KindA64::x, index);
 
-            Label uncached, skip;
-            build.ldrb(temp2, mem(temp1, offsetof(LuaTable, readonly)));
-            build.tst(temp2, 2);
-            build.b(ConditionA64::Equal, uncached);
-            build.ldr(inst.regA64, mem(temp1, offsetof(LuaTable, array)));
-            build.sub(inst.regA64, inst.regA64, uint16_t((1 + intOp(OP_B(inst))) * sizeof(TValue)));
-            build.b(skip);
-            build.setLabel(uncached);
+        Label uncached, skip;
+        build.ldrb(temp2, mem(temp1, offsetof(LuaTable, readonly)));
+        build.tst(temp2, 2);
+        build.b(ConditionA64::Equal, uncached);
+        build.ldr(inst.regA64, mem(temp1, offsetof(LuaTable, array)));
+        build.sub(inst.regA64, inst.regA64, uint16_t((1 + intOp(OP_B(inst))) * sizeof(TValue)));
+        build.b(skip);
+        build.setLabel(uncached);
 
-            // we have reserved the result register, so we can free it now so it is not recorded in the spill sequence
-            regs.freeReg(inst.regA64);
+        // we have reserved the result register, so we can free it now so it is not recorded in the spill sequence
+        regs.freeReg(inst.regA64);
 
-            size_t spills = regs.spill(index, {temp1}, /* keepLazyLocations */ true);
+        size_t spills = regs.spill(index, {temp1}, /* keepLazyLocations */ true);
 
-            build.mov(x0, temp1);
-            build.mov(w1, intOp(OP_B(inst)));
-            build.ldr(x2, mem(rGlobalState, offsetof(global_State, tmname) + intOp(OP_B(inst)) * sizeof(TString*)));
-            build.ldr(x3, mem(rNativeContext, offsetof(NativeContext, luaT_gettm)));
-            build.blr(x3);
+        build.mov(x0, temp1);
+        build.mov(w1, intOp(OP_B(inst)));
+        build.ldr(x2, mem(rGlobalState, offsetof(global_State, tmname) + intOp(OP_B(inst)) * sizeof(TString*)));
+        build.ldr(x3, mem(rNativeContext, offsetof(NativeContext, luaT_gettm)));
+        build.blr(x3);
 
-            if (inst.regA64 != x0)
-                build.mov(inst.regA64, x0);
+        if (inst.regA64 != x0)
+            build.mov(inst.regA64, x0);
 
-            inst.regA64 = regs.takeReg(inst.regA64, index);
+        inst.regA64 = regs.takeReg(inst.regA64, index);
 
-            regs.restore(spills); // need to restore before skip so that registers are in a consistent state
+        regs.restore(spills); // need to restore before skip so that registers are in a consistent state
 
-            build.cbz(inst.regA64, labelOp(OP_C(inst))); // no tag method
-            build.setLabel(skip);
-        }
-        else
-        {
-            regs.spill(index, {temp1});
-            build.mov(x0, temp1);
-            build.mov(w1, intOp(OP_B(inst)));
-            build.ldr(x2, mem(rGlobalState, offsetof(global_State, tmname) + intOp(OP_B(inst)) * sizeof(TString*)));
-            build.ldr(x3, mem(rNativeContext, offsetof(NativeContext, luaT_gettm)));
-            build.blr(x3);
-
-            build.cbz(x0, labelOp(OP_C(inst))); // no tag method
-
-            inst.regA64 = regs.takeReg(x0, index);
-        }
+        build.cbz(inst.regA64, labelOp(OP_C(inst))); // no tag method
+        build.setLabel(skip);
         break;
     }
     case IrCmd::NEW_USERDATA:
@@ -2090,7 +2074,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 RegisterA64 temp = regs.allocTemp(KindA64::x);
 
                 uint32_t vec[4] = {asU32, asU32, asU32, 0};
-                build.adr(temp, vec, sizeof(vec));
+                build.adr(temp, vec, sizeof(vec), 4);
                 build.ldr(inst.regA64, temp);
             }
         }
@@ -2339,7 +2323,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             TValue n = {};
             setnvalue(&n, uintOp(OP_C(inst)));
-            build.adr(x2, &n, sizeof(n));
+            build.adr(x2, &n, sizeof(n), 8);
         }
         else
             CODEGEN_ASSERT(!"Unsupported instruction form");
@@ -2361,7 +2345,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             TValue n = {};
             setnvalue(&n, uintOp(OP_C(inst)));
-            build.adr(x2, &n, sizeof(n));
+            build.adr(x2, &n, sizeof(n), 8);
         }
         else
             CODEGEN_ASSERT(!"Unsupported instruction form");
@@ -3817,6 +3801,114 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         inst.regA64 = regs.takeReg(d0, index);
         break;
     }
+    case IrCmd::CALL_ATOMIC_NOGC_NUM:
+    {
+        RegisterA64 arg = regOp(OP_B(inst));
+        regs.spill(index, {arg});
+        build.add(x2, arg, uint16_t(offsetof(Udata, data)));
+        build.mov(x0, rState);
+        build.adr(x1, uint64_t(int64Op(OP_D(inst))));
+        build.ldr(x1, x1);
+        build.adr(x3, uint64_t(int64Op(OP_A(inst))));
+        build.ldr(x3, x3);
+        build.blr(x3);
+        inst.regA64 = regs.takeReg(d0, index);
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_NOGC_INT:
+    {
+        RegisterA64 arg = regOp(OP_B(inst));
+        regs.spill(index, {arg});
+        build.add(x2, arg, uint16_t(offsetof(Udata, data)));
+        build.mov(x0, rState);
+        build.adr(x1, uint64_t(int64Op(OP_D(inst))));
+        build.ldr(x1, x1);
+        build.adr(x3, uint64_t(int64Op(OP_A(inst))));
+        build.ldr(x3, x3);
+        build.blr(x3);
+        inst.regA64 = regs.takeReg(w0, index);
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_GC:
+    {
+        RegisterA64 self = regOp(OP_B(inst));
+        regs.spill(index, {self});
+        build.add(x3, self, uint16_t(offsetof(Udata, data)));
+        build.mov(x0, rState);
+        build.adr(x1, uint64_t(int64Op(OP_A(inst))));
+        build.ldr(x1, x1);
+        build.adr(x2, uint64_t(int64Op(OP_D(inst))));
+        build.ldr(x2, x2);
+        build.mov(x4, uint16_t(vmRegOp(OP_C(inst))));
+        build.adr(x5, uint64_t(reinterpret_cast<int64_t>(&callAtomicGc)));
+        build.ldr(x5, x5);
+        build.blr(x5);
+        build.ldr(rBase, mem(rState, offsetof(lua_State, base))); // the callee may have reallocated the stack
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_GC_GATED:
+    {
+        RegisterA64 self = regOp(OP_B(inst));
+        regs.spill(index, {self});
+        build.add(x3, self, uint16_t(offsetof(Udata, data)));
+        build.mov(x0, rState);
+        build.adr(x1, uint64_t(int64Op(OP_A(inst))));
+        build.ldr(x1, x1);
+        build.adr(x2, uint64_t(int64Op(OP_D(inst))));
+        build.ldr(x2, x2);
+        build.mov(x4, uint16_t(vmRegOp(OP_C(inst))));
+        build.adr(x5, uint64_t(reinterpret_cast<int64_t>(&callAtomicGcGated)));
+        build.ldr(x5, x5);
+        build.blr(x5);
+        build.ldr(rBase, mem(rState, offsetof(lua_State, base))); // the callee may have reallocated the stack
+        inst.regA64 = regs.takeReg(w0, index);
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_NOGC_VEC:
+    {
+        CODEGEN_ASSERT(LUA_VECTOR_DOUBLE == 0);
+        RegisterA64 self = regOp(OP_B(inst));
+        regs.spill(index, {self});
+        build.add(x2, self, uint16_t(offsetof(Udata, data)));
+        build.add(x3, rBase, uint16_t(vmRegOp(OP_C(inst)) * sizeof(TValue)));
+        build.mov(x0, rState);
+        build.adr(x1, uint64_t(int64Op(OP_D(inst))));
+        build.ldr(x1, x1);
+        build.adr(x4, uint64_t(int64Op(OP_A(inst))));
+        build.ldr(x4, x4);
+        build.blr(x4);
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_NOGC_BOXED:
+    {
+        // Ordered so neither source is clobbered
+        RegisterA64 self = regOp(OP_B(inst));
+        RegisterA64 out = regOp(OP_C(inst));
+        regs.spill(index, {self, out});
+        if (self == x3 && out == x2)
+        {
+            build.add(x4, x2, uint16_t(offsetof(Udata, data)));
+            build.add(x2, x3, uint16_t(offsetof(Udata, data)));
+            build.mov(x3, x4);
+        }
+        else if (out == x2)
+        {
+            build.add(x3, out, uint16_t(offsetof(Udata, data)));
+            build.add(x2, self, uint16_t(offsetof(Udata, data)));
+        }
+        else
+        {
+            build.add(x2, self, uint16_t(offsetof(Udata, data)));
+            build.add(x3, out, uint16_t(offsetof(Udata, data)));
+        }
+        build.mov(x0, rState);
+        build.adr(x1, uint64_t(int64Op(OP_D(inst))));
+        build.ldr(x1, x1);
+        build.adr(x4, uint64_t(int64Op(OP_A(inst))));
+        build.ldr(x4, x4);
+        build.blr(x4);
+        break;
+    }
     case IrCmd::GET_TYPE:
     {
         inst.regA64 = regs.allocReg(KindA64::x, index);
@@ -4118,7 +4210,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     regs.freeTempRegs();
 
     // Free register if there is no user of the result
-    if (FFlag::LuauCodegenCmpAnySideEffecting && inst.lastUse == 0 && hasResult(inst.cmd))
+    if (inst.lastUse == 0 && hasResult(inst.cmd))
     {
         regs.freeReg(inst.regA64);
         inst.regA64 = noreg;

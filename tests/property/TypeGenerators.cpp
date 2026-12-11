@@ -63,19 +63,21 @@ TypePackId TypeGenerationContext::arbitraryPack(size_t fuel)
 TypeId TypeGenerationContext::arbitraryTestableType(size_t fuel)
 {
     // If fuel == 0, only select terminal types.
-    switch (*rc::gen::inRange(0, fuel == 0 ? 5 : 8))
+    switch (*rc::gen::inRange(0, fuel == 0 ? 6 : 9))
     {
         case 0:
             return builtinTypes->nilType;
         case 1:
             return builtinTypes->booleanType;
         case 2:
-            return builtinTypes->stringType;
+            return builtinTypes->numberType;
         case 3:
-            return arena->addType(SingletonType{BooleanSingleton{*rc::gen::arbitrary<bool>()}});
+            return builtinTypes->stringType;
         case 4:
-            return arena->addType(SingletonType{StringSingleton{arbitraryString()}});
+            return arena->addType(SingletonType{BooleanSingleton{*rc::gen::arbitrary<bool>()}});
         case 5:
+            return arena->addType(SingletonType{StringSingleton{arbitraryString()}});
+        case 6:
         {
             UnionType utv;
             size_t optionCount = *rc::gen::inRange(2, 5);
@@ -84,7 +86,7 @@ TypeId TypeGenerationContext::arbitraryTestableType(size_t fuel)
                 utv.options.push_back(arbitraryTestableType(fuel - 1));
             return arena->addType(std::move(utv));
         }
-        case 6:
+        case 7:
         {
             IntersectionType itv;
             size_t optionCount = *rc::gen::inRange(2, 5);
@@ -93,7 +95,7 @@ TypeId TypeGenerationContext::arbitraryTestableType(size_t fuel)
                 itv.parts.push_back(arbitraryTestableType(fuel - 1));
             return arena->addType(std::move(itv));
         }
-        case 7:
+        case 8:
             return arena->addType(NegationType{arbitraryTestableType(fuel - 1)});
         default:
             LUAU_UNREACHABLE();
@@ -259,6 +261,45 @@ rc::Gen<TypeId> ArbitraryType::arbitraryTestableType(size_t fuel) const
     return rc::gen::exec([arena = arena, builtinTypes = builtinTypes, fuel] {
         TypeGenerationContext context{arena, builtinTypes};
         return context.arbitraryTestableType(fuel);
+    });
+}
+
+rc::Gen<TypeId> ArbitraryType::arbitraryGenericFunction() const
+{
+    return rc::gen::exec([arena = arena, concreteType = arbitraryTestableType(1)] {
+        std::vector<TypeId> generics;
+        const int genericCount = *rc::gen::inRange(1, 5).as("generic count");
+        generics.reserve(genericCount);
+        for (int i = 0; i < genericCount; ++i)
+            generics.push_back(arena->addType(GenericType{}));
+
+        auto leafType = rc::gen::oneOf(rc::gen::elementOf(generics), concreteType);
+        auto signatureType = [arena, leafType] {
+            TypeId leaf = *leafType.as("signature type");
+            if (*rc::gen::inRange(0, 3) == 2)
+            {
+                TypePackId args = arena->addTypePack({leaf});
+                TypePackId returns = arena->addTypePack({*leafType.as("callback return type")});
+                return arena->addType(FunctionType{args, returns});
+            }
+            return leaf;
+        };
+
+        // Put every binder in the argument pack so no trial specializes only unused binders.
+        std::vector<TypeId> args = generics;
+        std::vector<TypeId> returns;
+        const int extraArgs = *rc::gen::inRange(0, 4).as("extra argument count");
+        const int returnCount = *rc::gen::inRange(0, 4).as("return count");
+        for (int i = 0; i < extraArgs; ++i)
+            args.push_back(signatureType());
+
+        returns.reserve(returnCount);
+        for (int i = 0; i < returnCount; ++i)
+            returns.push_back(signatureType());
+
+        TypePackId argTypes = arena->addTypePack(std::move(args));
+        TypePackId retTypes = arena->addTypePack(std::move(returns));
+        return arena->addType(FunctionType{std::move(generics), {}, argTypes, retTypes});
     });
 }
 

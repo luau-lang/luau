@@ -11,7 +11,7 @@
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(DebugLuauBufferVectorLibrary)
+LUAU_FASTFLAG(LuauBufferVectorLibrary)
 LUAU_FASTFLAG(LuauEZAddBuiltins)
 LUAU_FASTFLAG(LuauNarrowSelectSignature)
 
@@ -531,7 +531,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "buffer_is_a_type")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "buffer_vector_functions_have_vector_types")
 {
-    ScopedFastFlag bufferVectorLibrary{FFlag::DebugLuauBufferVectorLibrary, true};
+    ScopedFastFlag bufferVectorLibrary{FFlag::LuauBufferVectorLibrary, true};
 
     CheckResult result = check(R"(
         local b = buffer.create(24)

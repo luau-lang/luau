@@ -13,7 +13,6 @@
 
 #include <string.h>
 
-LUAU_FASTFLAG(LuauCodegenMarkUsed)
 LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
@@ -239,12 +238,9 @@ void IrBuilder::buildFunctionIr(Proto* proto)
     // Now that all has been generated, compute use counts
     updateUseCounts(function);
 
-    if (FFlag::LuauCodegenCmpAnySideEffecting)
-    {
-        // Check that no instructions with a result have been generated without a use
-        for (IrInst& inst : function.instructions)
-            CODEGEN_ASSERT(inst.useCount != 0 || !hasResult(inst.cmd));
-    }
+    // Check that no instructions with a result have been generated without a use
+    for (IrInst& inst : function.instructions)
+        CODEGEN_ASSERT(inst.useCount != 0 || !hasResult(inst.cmd));
 }
 
 void IrBuilder::rebuildBytecodeBasicBlocks(Proto* proto)
@@ -854,7 +850,7 @@ void IrBuilder::clone(std::vector<uint32_t> sourceIdxs, bool removeCurrentTermin
 
             // Skip pseudo instructions to make clone more compact, but validate that they have no users
             // Also keep instructions marking register liveness
-            if (isPseudo(clone.cmd) && (!FFlag::LuauCodegenMarkUsed || (clone.cmd != IrCmd::MARK_DEAD && clone.cmd != IrCmd::MARK_USED)))
+            if (isPseudo(clone.cmd) && (clone.cmd != IrCmd::MARK_DEAD && clone.cmd != IrCmd::MARK_USED))
             {
                 CODEGEN_ASSERT(clone.useCount == 0);
                 continue;

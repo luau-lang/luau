@@ -18,7 +18,6 @@
 #include <string.h>
 
 LUAU_FASTFLAGVARIABLE(DebugLuauUserDefinedClassesRuntime)
-LUAU_FASTFLAGVARIABLE(LuauPromoteProto)
 LUAU_FASTFLAG(LuauRuntimeFeedback)
 
 // Disable c99-designator to avoid the warning in computed goto dispatch table
@@ -152,9 +151,6 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
     goto dispatchContinue
 #endif
 
-// Does VM support native execution via ExecutionCallbacks? We mostly assume it does but keep the define to make it easy to quantify the cost.
-#define VM_HAS_NATIVE 1
-
 LUAU_NOINLINE void luau_callhook(lua_State* L, lua_Hook hook, void* userdata)
 {
     ptrdiff_t base = savestack(L, L->base);
@@ -284,7 +280,6 @@ static void luau_execute(lua_State* L)
     LUAU_ASSERT(L->isactive);
     LUAU_ASSERT(!isblack(obj2gco(L))); // we don't use luaC_threadbarrier because active threads never turn black
 
-#if VM_HAS_NATIVE
 #if !(defined(_MSC_VER) && _MSC_VER < 1930)
     if ((L->ci->flags & LUA_CALLINFO_NATIVE) && !SingleStep)
     {
@@ -297,7 +292,6 @@ static void luau_execute(lua_State* L)
 #endif
 
 reentry:
-#endif
 
     LUAU_ASSERT(isLua(L->ci));
     LUAU_ASSERT(L->ci->p != nullptr);
@@ -1317,7 +1311,6 @@ reentry:
                 LUAU_ASSERT(cip->p != nullptr);
                 Proto* nextproto = cip->p;
 
-#if VM_HAS_NATIVE
                 if (LUAU_UNLIKELY((cip->flags & LUA_CALLINFO_NATIVE) && !SingleStep))
                 {
                     if (L->global->ecb.enter(L, nextproto) == 1)
@@ -1325,7 +1318,6 @@ reentry:
                     else
                         goto exit;
                 }
-#endif
 
                 // reentry
                 pc = cip->savedpc;
@@ -2894,15 +2886,10 @@ reentry:
                 ci->flags |= LUA_CALLINFO_NATIVE;
                 ci->savedpc = p->code;
 
-#if VM_HAS_NATIVE
                 if (L->global->ecb.enter(L, p) == 1)
                     goto reentry;
                 else
                     goto exit;
-#else
-                LUAU_ASSERT(!"Opcode is only valid when VM_HAS_NATIVE is defined");
-                LUAU_UNREACHABLE();
-#endif
             }
 
             VM_CASE(LOP_GETVARARGS)
@@ -3993,7 +3980,6 @@ void luau_execute(lua_State* L)
         luau_execute<true>(L);
     else
     {
-#if VM_HAS_NATIVE
 #if defined(_MSC_VER) && _MSC_VER < 1930
         // Work-around for MSVC 2019 unwind data miscompilation
         if (L->ci->flags & LUA_CALLINFO_NATIVE)
@@ -4004,7 +3990,6 @@ void luau_execute(lua_State* L)
             if (L->global->ecb.enter(L, p) == 0)
                 return;
         }
-#endif
 #endif
         luau_execute<false>(L);
     }
@@ -4083,10 +4068,8 @@ int luau_precall(lua_State* L, StkId func, int nresults)
 
         ci->savedpc = p->code;
 
-#if VM_HAS_NATIVE
         if (p->exectarget != 0 && p->execdata)
             ci->flags = LUA_CALLINFO_NATIVE;
-#endif
 
         return PCRLUA;
     }

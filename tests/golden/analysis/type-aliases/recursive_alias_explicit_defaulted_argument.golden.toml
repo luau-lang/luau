@@ -1,0 +1,21 @@
+[flags-on]
+strict = '''
+./analysis/type-aliases/recursive_alias_explicit_defaulted_argument.luau(1,25): TypeError: Recursive type being used with different parameters.
+'''
+nonstrict = ""
+runtime = '''
+./analysis/type-aliases/recursive_alias_explicit_defaulted_argument.luau:3: attempt to index nil with 'x'
+stacktrace:
+./analysis/type-aliases/recursive_alias_explicit_defaulted_argument.luau:3
+'''
+
+[flags-off]
+strict = '''
+./analysis/type-aliases/recursive_alias_explicit_defaulted_argument.luau(1,25): TypeError: Recursive type being used with different parameters.
+'''
+nonstrict = ""
+runtime = '''
+./analysis/type-aliases/recursive_alias_explicit_defaulted_argument.luau:3: attempt to index nil with 'x'
+stacktrace:
+./analysis/type-aliases/recursive_alias_explicit_defaulted_argument.luau:3
+'''

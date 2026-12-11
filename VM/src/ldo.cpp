@@ -18,7 +18,6 @@
 
 #include <string.h>
 
-LUAU_FASTFLAGVARIABLE(LuauPcallErrorContinuationReentry)
 LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
 
 // keep max stack allocation request under 1GB
@@ -696,7 +695,7 @@ static void resume_handle(lua_State* L, void* ud)
 
     int n = cl->c.cont(L, status);
 
-    if (FFlag::LuauPcallErrorContinuationReentry && L->status == SCHEDULED_REENTRY)
+    if (L->status == SCHEDULED_REENTRY)
     {
         // continuation scheduled a reentry into a nested call
         resume_continue(L, /* basecioffset */ 0);

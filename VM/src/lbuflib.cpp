@@ -8,7 +8,7 @@
 #include <endian.h>
 #endif
 
-LUAU_FASTFLAGVARIABLE(DebugLuauBufferVectorLibrary)
+LUAU_FASTFLAGVARIABLE(LuauBufferVectorLibrary)
 
 #include <string.h>
 
@@ -442,7 +442,7 @@ int luaopen_buffer(lua_State* L)
     luaL_register(L, LUA_BUFFERLIBNAME, bufferlib);
 
     // register into the buffer table left on the stack by the call above
-    if (FFlag::DebugLuauBufferVectorLibrary)
+    if (FFlag::LuauBufferVectorLibrary)
         luaL_register(L, NULL, buffervectorlib);
 
     return 1;

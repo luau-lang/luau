@@ -998,6 +998,54 @@ enum class IrCmd : uint8_t
     // C: double/int (optional, 2nd argument)
     INVOKE_LIBM,
 
+    // Atomic C++ calls for embedder-specialized userdata reads: the callee never runs Luau code or yields, and may raise only
+    // after a SET_SAVEDPC. A is the callee and D its bound `ctx` argument. CALL_ATOMIC_NOGC_* callees also never allocate,
+    // never touch the Luau stack and write only their output operand; through `L` they may only update per-thread embedder state.
+    // B and C hold userdata objects, callees receive their data pointers.
+
+    // `double callee(lua_State* L, void* ctx, void* self)`
+    // A: int64 callee
+    // B: pointer (self)
+    // D: int64 ctx
+    CALL_ATOMIC_NOGC_NUM,
+
+    // `int callee(lua_State* L, void* ctx, void* self)`
+    // A: int64 callee
+    // B: pointer (self)
+    // D: int64 ctx
+    CALL_ATOMIC_NOGC_INT,
+
+    // `void callee(lua_State* L, void* ctx, void* self, int resultReg)`: pushes the result and moves it into register C.
+    // The callee has LUA_MINSTACK free stack slots.
+    // A: int64 callee
+    // B: pointer (self)
+    // C: Rn (result)
+    // D: int64 ctx
+    CALL_ATOMIC_GC,
+
+    // Like CALL_ATOMIC_GC, but `int callee(...)` returns 0 without writing C to decline.
+    // C is treated as always written, so a VM exit at the same pc must precede it.
+    // A: int64 callee
+    // B: pointer (self)
+    // C: Rn (result)
+    // D: int64 ctx
+    CALL_ATOMIC_GC_GATED,
+
+    // `void callee(lua_State* L, void* ctx, void* self, float* out)`: writes vector components into register C, but not the tag.
+    // Requires LUA_VECTOR_DOUBLE == 0.
+    // A: int64 callee
+    // B: pointer (self)
+    // C: Rn (result)
+    // D: int64 ctx
+    CALL_ATOMIC_NOGC_VEC,
+
+    // `void callee(lua_State* L, void* ctx, void* self, void* out)`: constructs the value into the data of userdata C.
+    // A: int64 callee
+    // B: pointer (self)
+    // C: pointer (destination userdata)
+    // D: int64 ctx
+    CALL_ATOMIC_NOGC_BOXED,
+
     // Returns the string name of a type based on tag, alternative for type(x)
     // A: tag
     GET_TYPE,
