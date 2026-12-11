@@ -19,7 +19,7 @@ TEST_CASE_FIXTURE(SubtypingPropertyFixture, "testable types")
                 {
                     RC_ASSERT(
                         primitive->type == PrimitiveType::NilType || primitive->type == PrimitiveType::Boolean ||
-                        primitive->type == PrimitiveType::String
+                        primitive->type == PrimitiveType::String || primitive->type == PrimitiveType::Number
                     );
                 }
                 else if (const auto* singleton = get<SingletonType>(ty))

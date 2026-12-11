@@ -10,8 +10,8 @@
 #include <math.h>
 
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
-LUAU_FASTFLAGVARIABLE(LuauCompileTableFoldFix)
 LUAU_FASTFLAGVARIABLE(LuauCompileConstantRecordFix)
+LUAU_FASTFLAGVARIABLE(LuauCompileTableFoldConditionLocals)
 
 namespace Luau
 {
@@ -653,7 +653,7 @@ struct TableMutationTracker : AstVisitor
         }
     }
 
-    void markEscapedTableIndex(AstExpr* expr, bool isLvalue_DEPRECATED)
+    void markEscapedTableIndex(AstExpr* expr)
     {
         if (AstExprIndexName* idx = expr->as<AstExprIndexName>())
         {
@@ -662,9 +662,6 @@ struct TableMutationTracker : AstVisitor
         else if (AstExprIndexExpr* idx = expr->as<AstExprIndexExpr>())
         {
             markEscaped(idx->expr);
-
-            if (!FFlag::LuauCompileTableFoldFix && isLvalue_DEPRECATED)
-                markEscaped(idx->index);
         }
     }
 
@@ -698,7 +695,7 @@ struct TableMutationTracker : AstVisitor
 
         // Table indexed in a self call escapes through 'self'
         if (node->self)
-            markEscapedTableIndex(node->func, false);
+            markEscapedTableIndex(node->func);
 
         return true;
     }
@@ -719,16 +716,14 @@ struct TableMutationTracker : AstVisitor
 
     bool visit(AstExprBinary* node) override
     {
-        if (FFlag::LuauCompileTableFoldFix)
-            markEscapedBinaryOp(node->left, node->right, node->op);
+        markEscapedBinaryOp(node->left, node->right, node->op);
 
         return true;
     }
 
     bool visit(AstExprIndexExpr* node) override
     {
-        if (FFlag::LuauCompileTableFoldFix)
-            markEscaped(node->index);
+        markEscaped(node->index);
 
         return true;
     }
@@ -742,6 +737,30 @@ struct TableMutationTracker : AstVisitor
         return true;
     }
 
+    bool visit(AstStatIf* node) override
+    {
+        if (FFlag::LuauCompileTableFoldConditionLocals && node->conditionLocal)
+            markEscaped(node->condition);
+
+        return true;
+    }
+
+    bool visit(AstStatWhile* node) override
+    {
+        if (FFlag::LuauCompileTableFoldConditionLocals && node->conditionLocal)
+            markEscaped(node->condition);
+
+        return true;
+    }
+
+    bool visit(AstExprIfElse* node) override
+    {
+        if (FFlag::LuauCompileTableFoldConditionLocals && node->conditionLocal)
+            markEscaped(node->condition);
+
+        return true;
+    }
+
     bool visit(AstStatAssign* node) override
     {
         // RHS values that are table locals are being aliased
@@ -750,7 +769,7 @@ struct TableMutationTracker : AstVisitor
 
         // LHS index expressions mutate the table being indexed
         for (AstExpr* lhs : node->vars)
-            markEscapedTableIndex(lhs, true);
+            markEscapedTableIndex(lhs);
 
         return true;
     }
@@ -758,10 +777,9 @@ struct TableMutationTracker : AstVisitor
     bool visit(AstStatCompoundAssign* node) override
     {
         // LHS index expressions mutate the table
-        markEscapedTableIndex(node->var, true);
+        markEscapedTableIndex(node->var);
 
-        if (FFlag::LuauCompileTableFoldFix)
-            markEscapedBinaryOp(node->var, node->value, node->op);
+        markEscapedBinaryOp(node->var, node->value, node->op);
 
         return true;
     }
@@ -769,7 +787,7 @@ struct TableMutationTracker : AstVisitor
     bool visit(AstStatFunction* node) override
     {
         // Adding a method on a table mutates it
-        markEscapedTableIndex(node->name, true);
+        markEscapedTableIndex(node->name);
         return true;
     }
 

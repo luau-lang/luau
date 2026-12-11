@@ -26,10 +26,10 @@ LUAU_FASTINTVARIABLE(LuauSubtypingIterationLimit, 20000)
 LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAGVARIABLE(LuauSubtypingSkipUnreadReasoning)
 LUAU_FASTFLAGVARIABLE(LuauOnlyCheckWidthSubtypingForReadOnlyProperty)
-LUAU_FASTFLAGVARIABLE(LuauOneBitAssumedConstraintTracking)
+LUAU_FASTFLAGVARIABLE(LuauReworkSubtypingSubstitutions2)
 LUAU_FASTFLAGVARIABLE(LuauErrorSuppressionForIndexers)
+LUAU_FASTFLAGVARIABLE(LuauSubtypingSharedIterationCount)
 LUAU_FASTFLAG(LuauErrorSuppressionIncludedInGenerics)
-
 
 namespace Luau
 {
@@ -233,12 +233,7 @@ SubtypingResult& SubtypingResult::andAlso(SubtypingResult other)
     isCacheable &= other.isCacheable;
     errors.insert(errors.end(), other.errors.begin(), other.errors.end());
     genericBoundsMismatches.insert(genericBoundsMismatches.end(), other.genericBoundsMismatches.begin(), other.genericBoundsMismatches.end());
-    if (FFlag::LuauOneBitAssumedConstraintTracking)
-        assumingConstraints |= other.assumingConstraints;
-    else
-        assumedConstraints_DEPRECATED.insert(
-            assumedConstraints_DEPRECATED.end(), other.assumedConstraints_DEPRECATED.begin(), other.assumedConstraints_DEPRECATED.end()
-        );
+    assumingConstraints |= other.assumingConstraints;
 
     return *this;
 }
@@ -254,10 +249,7 @@ SubtypingResult& SubtypingResult::orElse(SubtypingResult other)
         if (other.isSubtype)
         {
             reasoning.clear();
-            if (FFlag::LuauOneBitAssumedConstraintTracking)
-                assumingConstraints = other.assumingConstraints;
-            else
-                assumedConstraints_DEPRECATED = std::move(other.assumedConstraints_DEPRECATED);
+            assumingConstraints = other.assumingConstraints;
         }
         else
         {
@@ -267,13 +259,7 @@ SubtypingResult& SubtypingResult::orElse(SubtypingResult other)
     }
     else if (other.isSubtype)
     {
-        if (FFlag::LuauOneBitAssumedConstraintTracking)
-            assumingConstraints = assumingConstraints && other.assumingConstraints;
-        else
-            // If the other result has assumed constraints, we drop ours (given
-            // we represent a failed subtype) and then take the constraints of
-            // the other check.
-            assumedConstraints_DEPRECATED = std::move(other.assumedConstraints_DEPRECATED);
+        assumingConstraints = assumingConstraints && other.assumingConstraints;
     }
 
     isSubtype |= other.isSubtype;
@@ -418,12 +404,9 @@ std::string explainPropertyModifierViolation(const Path& subPath)
     return reason;
 }
 
-SubtypingResult& SubtypingResult::withAssumedConstraint(ConstraintV constraint)
+SubtypingResult& SubtypingResult::withAssumedConstraint(ConstraintV)
 {
-    if (FFlag::LuauOneBitAssumedConstraintTracking)
-        assumingConstraints = true;
-    else
-        assumedConstraints_DEPRECATED.push_back(std::move(constraint));
+    assumingConstraints = true;
     return *this;
 }
 
@@ -469,7 +452,7 @@ struct ApplyMappedGenerics : Substitution
 
     TypeId clean(TypeId ty) override
     {
-        const auto& [lowerBound, upperBound] = env->getMappedTypeBounds(ty, NotNull{iceReporter});
+        const auto& [lowerBound, upperBound, _fresh, _instantiated] = env->getMappedTypeBounds(ty, NotNull{iceReporter});
 
         if (upperBound.empty() && lowerBound.empty())
         {
@@ -512,7 +495,9 @@ struct ApplyMappedGenerics : Substitution
 
     TypePackId clean(TypePackId tp) override
     {
-        const MappedGenericEnvironment::LookupResult result = env->lookupGenericPack(tp);
+        const MappedGenericEnvironment::LookupResult result =
+            FFlag::LuauReworkSubtypingSubstitutions2 ? env->getPackBounds(tp) : env->DEPRECATED_lookupGenericPack(tp);
+
         if (const TypePackId* mappedGen = get_if<TypePackId>(&result))
             return *mappedGen;
         // Clean is only called when isDirty found a pack bound
@@ -530,9 +515,23 @@ struct ApplyMappedGenerics : Substitution
             for (TypeId g : f->generics)
             {
                 g = follow(g);
-                if (const std::vector<SubtypingEnvironment::GenericBounds>* bounds = env->mappedGenerics.find(g); bounds && !bounds->empty())
-                    // We don't want to mutate the generics of a function that's being subtyped
-                    return true;
+                if (FFlag::LuauReworkSubtypingSubstitutions2)
+                {
+                    if (env->isBound(g))
+                    {
+                        // We don't want to mutate the generics of a function that's being subtyped
+                        return true;
+                    }
+                }
+                else
+                {
+                    if (const std::vector<SubtypingEnvironment::GenericBounds>* bounds = env->DEPRECATED_mappedGenerics.find(g);
+                        bounds && !bounds->empty())
+                    {
+                        // We don't want to mutate the generics of a function that's being subtyped
+                        return true;
+                    }
+                }
             }
         }
 
@@ -543,6 +542,445 @@ struct ApplyMappedGenerics : Substitution
         return ty->persistent;
     }
 };
+
+SubtypingEnvironment::SubtypingEnvironment()
+    : frames{MappingFrame{}}
+{
+}
+
+MappingFrame& SubtypingEnvironment::currentFrame()
+{
+    return frames.back();
+}
+
+const MappingFrame& SubtypingEnvironment::currentFrame() const
+{
+    return frames.back();
+}
+
+void SubtypingEnvironment::pushFrame(const TypeIds& types, const std::vector<TypePackId>& packs, bool instantiated)
+{
+    MappingFrame& newFrame = frames.emplace_back();
+
+    for (TypeId ty : types)
+    {
+        newFrame.types.try_insert(ty, GenericBounds{{}, {}, /*fresh*/ true, instantiated});
+        mappedTypes.insert(ty);
+    }
+
+    for (TypePackId tp: packs)
+        newFrame.packs.try_insert(tp, PackBinding{std::nullopt, /*fresh*/ true});
+}
+
+void SubtypingEnvironment::popFrame()
+{
+    LUAU_ASSERT(frames.size() > 1);
+    frames.pop_back();
+}
+
+void SubtypingEnvironment::commitFrame()
+{
+    LUAU_ASSERT(frames.size() > 1);
+
+    const MappingFrame& frame = frames.back();
+    MappingFrame& parentFrame = frames[frames.size() - 2];
+
+    // Fresh bindings on the top frame are about to disappear.  Non-fresh entries are overlays atop
+    // a generic that's fresh in an upper frame.  If any non-fresh generics refer to fresh generics,
+    // propagate their constraints upward.
+    auto project = [&](TypeId owner, const GenericBounds& bounds, GenericBounds& parentBounds, TypeIds GenericBounds::* side)
+    {
+        const TypeIds& source = bounds.*side;
+        TypeIds& target = parentBounds.*side;
+        std::vector<TypeId> work(source.begin(), source.end());
+        DenseHashSet<TypeId> seen;
+
+        while (!work.empty())
+        {
+            TypeId ty = work.back();
+            work.pop_back();
+
+            if (ty == owner || !seen.try_insert(ty))
+                continue;
+
+            // `ty` is a fresh generic that appears in the bounds of `owner`.  Propagate its bounds
+            // upward.
+            if (const GenericBounds* local = frame.types.find(ty); local && local->fresh)
+            {
+                const TypeIds& next = local->*side;
+                work.insert(work.end(), next.begin(), next.end());
+            }
+            else
+                target.insert(ty);
+        }
+    };
+
+    for (const auto& [ty, bounds] : frame.types)
+    {
+        if (bounds.fresh)
+            continue;
+
+        GenericBounds& parentBounds = parentFrame.types[ty];
+        project(ty, bounds, parentBounds, &GenericBounds::lowerBound);
+        project(ty, bounds, parentBounds, &GenericBounds::upperBound);
+    }
+
+    // Propagate pack constraints upward.  Packs don't have bounds, so this is much more
+    // straightforward than it is for types.
+    for (const auto& [tp, binding] : frame.packs)
+    {
+        PackBinding& target = parentFrame.packs[tp];
+        target.fresh |= binding.fresh;
+        if (binding.binding)
+            target.binding = binding.binding;
+    }
+
+    // A committed bound or pack can still refer to this clone by ID.
+    for (const auto& [ty, bounds] : frame.types)
+    {
+        if (bounds.fresh && bounds.instantiated)
+            parentFrame.types.try_insert(ty, bounds);
+    }
+}
+
+bool SubtypingEnvironment::hasBindableTypes() const
+{
+    for (const MappingFrame& frame : frames)
+    {
+        if (!frame.types.empty())
+            return true;
+    }
+
+    return false;
+}
+
+bool SubtypingEnvironment::hasBindablePacks() const
+{
+    for (const MappingFrame& frame : frames)
+    {
+        if (!frame.packs.empty())
+            return true;
+    }
+
+    return false;
+}
+
+template <typename F>
+void SubtypingEnvironment::forEachLocalGeneric(F f)
+{
+    for (const auto& [ty, bounds] : currentFrame().types)
+    {
+        if (bounds.fresh)
+            f(ty);
+    }
+}
+
+bool SubtypingEnvironment::isBound(TypeId ty) const
+{
+    for (const MappingFrame& frame : frames)
+    {
+        if (frame.types.contains(ty))
+            return true;
+    }
+
+    return false;
+}
+
+bool SubtypingEnvironment::isBound(TypePackId ty) const
+{
+    for (const MappingFrame& frame : frames)
+    {
+        if (frame.packs.contains(ty))
+            return true;
+    }
+
+    return false;
+}
+
+std::optional<SubtypingEnvironment::GenericBounds> SubtypingEnvironment::getBounds(TypeId ty) const
+{
+    bool hasBounds = false;
+    GenericBounds result;
+
+    for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame)
+    {
+        if (const GenericBounds* frameBounds = frame->types.find(ty))
+        {
+            hasBounds = true;
+            result.upperBound.insert(frameBounds->upperBound.begin(), frameBounds->upperBound.end());
+            result.lowerBound.insert(frameBounds->lowerBound.begin(), frameBounds->lowerBound.end());
+
+            if (frameBounds->fresh)
+                break;
+        }
+    }
+
+    if (hasBounds)
+        return result;
+    else
+        return std::nullopt;
+}
+
+bool SubtypingEnvironment::wasMappedType(TypeId ty) const
+{
+    return mappedTypes.contains(ty);
+}
+
+SubtypingEnvironment::LookupResult SubtypingEnvironment::getPackBounds(TypePackId tp) const
+{
+    tp = follow(tp);
+
+    for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame)
+    {
+        if (const PackBinding* binding = frame->packs.find(tp))
+        {
+            if (binding->binding)
+                return *binding->binding;
+            return Unmapped{};
+        }
+    }
+
+    if (parent)
+        return parent->getPackBounds(tp);
+
+    return NotBindable{};
+}
+
+/**
+ * Copies bounds from one generic to another.
+ *
+ * @param here A GenericType.
+ * @param there Another GenericType
+ * @param boundsToUpdate Either the upper or lower bound of `here`
+ * @param firstBoundsToCheck Either the upper or lower bound of `there`
+ * @param secondBoundsToCheck Either the lower or upper bound of `there`
+ *
+ * This function first attempts to copy types from `firstBoundsToCheck` into `boundsToUpdate`.  It
+ * avoids inserting `here` to prevent cyclic bounds from arising.
+ *
+ * If no types are introduced by the prior step, the function copies types from
+ * `secondBoundsToCheck`.
+ *
+ * If, after that, no types have been copied, `there` is inserted into the bounds.
+ */
+static void maybeUpdateBounds(
+    TypeId here,
+    TypeId there,
+    TypeIds& boundsToUpdate,
+    const TypeIds& firstBoundsToCheck,
+    const TypeIds& secondBoundsToCheck
+)
+{
+    bool boundsChanged = false;
+
+    for (const TypeId t : firstBoundsToCheck)
+    {
+        if (t != here) // We don't want to bound a generic by itself, ie A <: A
+        {
+            boundsToUpdate.insert(t);
+            boundsChanged = true;
+        }
+    }
+
+    if (boundsChanged)
+        return;
+
+    for (const TypeId t : secondBoundsToCheck)
+    {
+        if (t != here)
+        {
+            boundsToUpdate.insert(t);
+            boundsChanged = true;
+        }
+    }
+
+    if (boundsChanged)
+        return;
+
+    if (here != there)
+        boundsToUpdate.insert(there);
+}
+
+void SubtypingEnvironment::bindGeneric(TypeId subTy, TypeId superTy)
+{
+    LUAU_ASSERT(FFlag::LuauReworkSubtypingSubstitutions2);
+
+    subTy = follow(subTy);
+    superTy = follow(superTy);
+    std::optional<SubtypingEnvironment::GenericBounds> originalSubTyBounds;
+
+    auto& frame = currentFrame();
+    if (isBound(subTy))
+    {
+        // Subtlety: operator[] is the thing that creates fresh GenericBounds with fresh=false.
+        GenericBounds* subBounds = &frame.types[subTy];
+        subBounds->upperBound.insert(superTy);
+    }
+
+    if (isBound(superTy))
+    {
+        // Subtlety: operator[] is the thing that creates fresh GenericBounds with fresh=false.
+        GenericBounds* superBounds = &frame.types[superTy];
+        superBounds->lowerBound.insert(subTy);
+    }
+}
+
+bool SubtypingEnvironment::bindPack(TypePackId bindee, TypePackId binder)
+{
+    if (bindee == binder)
+        return true;
+
+    if (!is<GenericTypePack>(bindee))
+    {
+        LUAU_ASSERT(!"bindGeneric should not be called with a non-generic type pack");
+        return false;
+    }
+
+    const LookupResult current = getPackBounds(bindee);
+    if (!isBound(bindee) || !get_if<Unmapped>(&current))
+        return false;
+
+    // Pack aliases remain in the environment after commit, so reject
+    // cycles before installing a new edge.
+    DenseHashSet<TypePackId> seen;
+    TypePackId tp = follow(binder);
+    while (true)
+    {
+        if (tp == bindee || !seen.try_insert(tp))
+            return false;
+
+        if (const TypePack* pack = get<TypePack>(tp); pack && pack->tail)
+            tp = follow(*pack->tail);
+        else if (is<GenericTypePack>(tp))
+        {
+            const LookupResult next = getPackBounds(tp);
+            if (const TypePackId* assignment = get_if<TypePackId>(&next))
+                tp = follow(*assignment);
+            else
+                break;
+        }
+        else
+            break;
+    }
+
+    currentFrame().packs[bindee].binding = binder;
+    return true;
+}
+
+namespace
+{
+
+// Replaces occurrences of the provided generics and packs with clones. We use these pointer
+// identities of these clones to distinguish between different instantiations of the same generic.
+struct FreshenSubtypingGenerics : Substitution
+{
+    const TypeIds& generics;
+    const std::vector<TypePackId>& packs;
+    DenseHashMap<TypeId, TypeId> instances;
+    DenseHashMap<TypePackId, TypePackId> packInstances;
+
+    FreshenSubtypingGenerics(NotNull<TypeArena> arena, const TypeIds& generics, const std::vector<TypePackId>& packs)
+        : Substitution(TxnLog::empty(), arena)
+        , generics(generics)
+        , packs(packs)
+    {
+    }
+
+    bool ignoreChildren(TypeId ty) override
+    {
+        if (is<ExternType>(ty))
+            return true;
+        else if (const auto* fn = get<FunctionType>(ty))
+        {
+            // A recursive reference still denotes the polymorphic function.
+            for (TypeId g : fn->generics)
+            {
+                if (generics.contains(follow(g)))
+                    return true;
+            }
+            for (TypePackId g : fn->genericPacks)
+            {
+                if (isDirty(follow(g)))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    bool isDirty(TypeId ty) override
+    {
+        return generics.contains(ty);
+    }
+
+    bool isDirty(TypePackId tp) override
+    {
+        return std::find(packs.begin(), packs.end(), tp) != packs.end();
+    }
+
+    TypeId clean(TypeId ty) override
+    {
+        if (const TypeId* found = instances.find(ty))
+            return *found;
+        TypeId instance = addType(*get<GenericType>(ty));
+        instances[ty] = instance;
+        return instance;
+    }
+
+    TypePackId clean(TypePackId tp) override
+    {
+        if (const TypePackId* found = packInstances.find(tp))
+            return *found;
+        TypePackId instance = addTypePack(*get<GenericTypePack>(tp));
+        packInstances[tp] = instance;
+        return instance;
+    }
+};
+
+struct FramePusher
+{
+    FramePusher(SubtypingEnvironment* env, const TypeIds& types, const std::vector<TypePackId>& packs, bool instantiated = false)
+        : env(env)
+    {
+        env->pushFrame(types, packs, instantiated);
+    }
+
+    FramePusher(const FramePusher&) = delete;
+    FramePusher& operator=(const FramePusher&) = delete;
+
+    ~FramePusher()
+    {
+        env->popFrame();
+    }
+
+private:
+    NotNull<SubtypingEnvironment> env;
+};
+
+struct SeenSetCacheSnapshot
+{
+    explicit SeenSetCacheSnapshot(SubtypingEnvironment& env)
+        : cache(env.seenSetCache)
+    {
+        std::swap(cache, saved);
+    }
+
+    SeenSetCacheSnapshot(const SeenSetCacheSnapshot&) = delete;
+    SeenSetCacheSnapshot& operator=(const SeenSetCacheSnapshot&) = delete;
+    SeenSetCacheSnapshot(SeenSetCacheSnapshot&&) = delete;
+    SeenSetCacheSnapshot& operator=(SeenSetCacheSnapshot&&) = delete;
+
+    ~SeenSetCacheSnapshot()
+    {
+        std::swap(cache, saved);
+    }
+
+private:
+    SubtypingEnvironment::SeenSetCache& cache;
+    SubtypingEnvironment::SeenSetCache saved;
+};
+
+}
 
 std::optional<TypeId> SubtypingEnvironment::applyMappedGenerics(
     NotNull<BuiltinTypes> builtinTypes,
@@ -580,8 +1018,16 @@ const SubtypingResult* SubtypingEnvironment::tryFindSubtypingResult(std::pair<Ty
 bool SubtypingEnvironment::containsMappedType(TypeId ty) const
 {
     ty = follow(ty);
-    if (const auto bounds = mappedGenerics.find(ty); bounds && !bounds->empty())
-        return true;
+    if (FFlag::LuauReworkSubtypingSubstitutions2)
+    {
+        if (isBound(ty))
+            return true;
+    }
+    else
+    {
+        if (const auto bounds = DEPRECATED_mappedGenerics.find(ty); bounds && !bounds->empty())
+            return true;
+    }
 
     if (parent)
         return parent->containsMappedType(ty);
@@ -591,8 +1037,16 @@ bool SubtypingEnvironment::containsMappedType(TypeId ty) const
 
 bool SubtypingEnvironment::containsMappedPack(TypePackId tp) const
 {
-    if (const MappedGenericEnvironment::LookupResult lookupResult = mappedGenericPacks.lookupGenericPack(tp); get_if<TypePackId>(&lookupResult))
-        return true;
+    if (FFlag::LuauReworkSubtypingSubstitutions2)
+    {
+        if (const LookupResult lookupResult = getPackBounds(tp); get_if<TypePackId>(&lookupResult))
+            return true;
+    }
+    else
+    {
+        if (const MappedGenericEnvironment::LookupResult lookupResult = DEPRECATED_mappedGenericPacks.lookupGenericPack(tp); get_if<TypePackId>(&lookupResult))
+            return true;
+    }
 
     if (parent)
         return parent->containsMappedPack(tp);
@@ -600,12 +1054,20 @@ bool SubtypingEnvironment::containsMappedPack(TypePackId tp) const
     return false;
 }
 
-SubtypingEnvironment::GenericBounds& SubtypingEnvironment::getMappedTypeBounds(TypeId ty, NotNull<InternalErrorReporter> iceReporter)
+SubtypingEnvironment::GenericBounds SubtypingEnvironment::getMappedTypeBounds(TypeId ty, NotNull<InternalErrorReporter> iceReporter) const
 {
     ty = follow(ty);
-    std::vector<GenericBounds>* bounds = mappedGenerics.find(ty);
-    if (bounds && !bounds->empty())
-        return bounds->back();
+    if (FFlag::LuauReworkSubtypingSubstitutions2)
+    {
+        if (const std::optional<GenericBounds> bounds = getBounds(ty))
+            return *bounds;
+    }
+    else
+    {
+        const std::vector<GenericBounds>* bounds = DEPRECATED_mappedGenerics.find(ty);
+        if (bounds && !bounds->empty())
+            return bounds->back();
+    }
 
     if (parent)
         return parent->getMappedTypeBounds(ty, iceReporter);
@@ -614,13 +1076,15 @@ SubtypingEnvironment::GenericBounds& SubtypingEnvironment::getMappedTypeBounds(T
     iceReporter->ice("Trying to access bounds for a type with no in-scope bounds");
 }
 
-MappedGenericEnvironment::LookupResult SubtypingEnvironment::lookupGenericPack(TypePackId tp) const
+MappedGenericEnvironment::LookupResult SubtypingEnvironment::DEPRECATED_lookupGenericPack(TypePackId tp) const
 {
-    MappedGenericEnvironment::LookupResult result = mappedGenericPacks.lookupGenericPack(tp);
+    LUAU_ASSERT(!FFlag::LuauReworkSubtypingSubstitutions2);
+
+    MappedGenericEnvironment::LookupResult result = DEPRECATED_mappedGenericPacks.lookupGenericPack(tp);
     if (get_if<TypePackId>(&result))
         return result;
     else if (parent)
-        return parent->lookupGenericPack(tp);
+        return parent->DEPRECATED_lookupGenericPack(tp);
     else
         return result;
 }
@@ -643,6 +1107,10 @@ Subtyping::Subtyping(
 SubtypingResult Subtyping::isSubtype(TypeId subTy, TypeId superTy, NotNull<Scope> scope)
 {
     SubtypingEnvironment env;
+    int iterationCount = 0;
+
+    if (FFlag::LuauSubtypingSharedIterationCount)
+        env.iterationCount = &iterationCount;
 
     SubtypingResult result = isCovariantWith(env, subTy, superTy, scope);
 
@@ -654,8 +1122,11 @@ SubtypingResult Subtyping::isSubtype(TypeId subTy, TypeId superTy, NotNull<Scope
         return result;
     }
 
-    for (const auto& [_, bounds] : env.mappedGenerics)
-        LUAU_ASSERT(bounds.empty());
+    if (!FFlag::LuauReworkSubtypingSubstitutions2)
+    {
+        for (const auto& [_, bounds] : env.DEPRECATED_mappedGenerics)
+            LUAU_ASSERT(bounds.empty());
+    }
 
     /* TODO: We presently don't store subtype test results in the persistent
      * cache if the left-side type is a generic function.
@@ -685,32 +1156,49 @@ SubtypingResult Subtyping::isSubtype(
     TypePackId subTp,
     TypePackId superTp,
     NotNull<Scope> scope,
-    const std::vector<TypeId>& bindableGenerics,
+    const std::vector<TypeId>& bindableGenerics, // FIXME?  Change this argument type to TypeIds
     const std::vector<TypePackId>& bindableGenericPacks
 )
 {
     SubtypingEnvironment env;
-    for (TypeId g : bindableGenerics)
-        env.mappedGenerics[follow(g)] = {SubtypingEnvironment::GenericBounds{}};
+    int iterationCount = 0;
+    if (FFlag::LuauSubtypingSharedIterationCount)
+        env.iterationCount = &iterationCount;
 
-    env.mappedGenericPacks.pushFrame(bindableGenericPacks);
-
-    SubtypingResult result = isCovariantWith(env, subTp, superTp, scope);
-
-    for (TypeId bg : bindableGenerics)
+    SubtypingResult result;
+    if (FFlag::LuauReworkSubtypingSubstitutions2)
     {
-        bg = follow(bg);
+        FramePusher fp{&env, TypeIds(bindableGenerics.begin(), bindableGenerics.end()), bindableGenericPacks};
 
-        LUAU_ASSERT(env.mappedGenerics.contains(bg));
+        result = isCovariantWith(env, subTp, superTp, scope);
 
-        if (const std::vector<SubtypingEnvironment::GenericBounds>* bounds = env.mappedGenerics.find(bg))
+        if (result.isSubtype && !result.normalizationTooComplex)
+            result.andAlso(finalizeFrame(env, scope));
+    }
+    else
+    {
+        for (TypeId g : bindableGenerics)
+            env.DEPRECATED_mappedGenerics[follow(g)] = {SubtypingEnvironment::GenericBounds{}};
+
+        env.DEPRECATED_mappedGenericPacks.pushFrame(bindableGenericPacks);
+
+        result = isCovariantWith(env, subTp, superTp, scope);
+
+        for (TypeId bg : bindableGenerics)
         {
-            // Bounds should have exactly one entry
-            LUAU_ASSERT(bounds->size() == 1);
-            if (bounds->empty())
-                continue;
-            if (const GenericType* gen = get<GenericType>(bg))
-                result.andAlso(checkGenericBounds(bounds->back(), env, scope, gen->name));
+            bg = follow(bg);
+
+            LUAU_ASSERT(env.DEPRECATED_mappedGenerics.contains(bg));
+
+            if (const std::vector<SubtypingEnvironment::GenericBounds>* bounds = env.DEPRECATED_mappedGenerics.find(bg))
+            {
+                // Bounds should have exactly one entry
+                LUAU_ASSERT(bounds->size() == 1);
+                if (bounds->empty())
+                    continue;
+                if (const GenericType* gen = get<GenericType>(bg))
+                    result.andAlso(checkGenericBounds(bounds->back(), env, scope, gen->name));
+            }
         }
     }
 
@@ -724,10 +1212,22 @@ static bool hasMappedGenericBounds(const SubtypingEnvironment& env, TypeId subTy
         if (!is<GenericType>(ty))
             return false;
 
-        const std::vector<SubtypingEnvironment::GenericBounds>* bounds = env.mappedGenerics.find(ty);
+        return env.isBound(ty);
+    };
+
+    const auto DEPRECATED_hasBounds = [&](TypeId ty)
+    {
+        if (!is<GenericType>(ty))
+            return false;
+
+        const std::vector<SubtypingEnvironment::GenericBounds>* bounds = env.DEPRECATED_mappedGenerics.find(ty);
         return bounds && !bounds->empty();
     };
-    return hasBounds(subTy) || hasBounds(superTy);
+
+    if (FFlag::LuauReworkSubtypingSubstitutions2)
+        return hasBounds(subTy) || hasBounds(superTy);
+    else
+        return DEPRECATED_hasBounds(subTy) || DEPRECATED_hasBounds(superTy);
 }
 
 SubtypingResult Subtyping::cache(SubtypingEnvironment& env, SubtypingResult result, TypeId subTy, TypeId superTy)
@@ -746,9 +1246,20 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
     if (!nerl.isOk(DFInt::LuauSubtypingRecursionLimit))
         return SubtypingResult{false, true};
 
-    env.iterationCount++;
-    if (FInt::LuauSubtypingIterationLimit > 0 && env.iterationCount >= FInt::LuauSubtypingIterationLimit)
-        return SubtypingResult{false, true};
+    if (FFlag::LuauSubtypingSharedIterationCount)
+    {
+        LUAU_ASSERT(env.iterationCount);
+        *env.iterationCount += 1;
+        if (FInt::LuauSubtypingIterationLimit > 0 && *env.iterationCount >= FInt::LuauSubtypingIterationLimit)
+            return SubtypingResult{false, true};
+    }
+    else
+    {
+        env.iterationCount_DEPRECATED++;
+        if (FInt::LuauSubtypingIterationLimit > 0 && env.iterationCount_DEPRECATED >= FInt::LuauSubtypingIterationLimit)
+            return SubtypingResult{false, true};
+    }
+
 
     subTy = follow(subTy);
     superTy = follow(superTy);
@@ -822,10 +1333,7 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
         // Any two free types are potentially subtypes of one another because
         // both of them could be narrowed to never.
         result = {true};
-        if (FFlag::LuauOneBitAssumedConstraintTracking)
-            result.assumingConstraints = true;
-        else
-            result.assumedConstraints_DEPRECATED.emplace_back(SubtypeConstraint{subTy, superTy});
+        result.assumingConstraints = true;
     }
     else if (auto superFree = get<FreeType>(superTy))
     {
@@ -843,10 +1351,7 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
 
         if (result.isSubtype)
         {
-            if (FFlag::LuauOneBitAssumedConstraintTracking)
-                result.assumingConstraints = true;
-            else
-                result.assumedConstraints_DEPRECATED.emplace_back(SubtypeConstraint{subTy, superTy});
+            result.assumingConstraints = true;
         }
     }
     else if (auto subFree = get<FreeType>(subTy))
@@ -871,10 +1376,7 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
         if (isCovariantWith(env, subFree->lowerBound, superTy, scope).isSubtype)
         {
             result = {true};
-            if (FFlag::LuauOneBitAssumedConstraintTracking)
-                result.assumingConstraints = true;
-            else
-                result.assumedConstraints_DEPRECATED.emplace_back(SubtypeConstraint{subTy, superTy});
+            result.assumingConstraints = true;
         }
         else
             result = {false};
@@ -882,10 +1384,7 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
     else if ((is<BlockedType>(subTy) || is<BlockedType>(superTy)))
     {
         result = {true};
-        if (FFlag::LuauOneBitAssumedConstraintTracking)
-            result.assumingConstraints = true;
-        else
-            result.assumedConstraints_DEPRECATED.emplace_back(SubtypeConstraint{subTy, superTy});
+        result.assumingConstraints = true;
     }
     // TODO: These branches are entirely incorrect. We should never consider
     // generic types to "always" be a sub type or super type of another type
@@ -959,17 +1458,35 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
     }
     else if (get<GenericType>(subTy) || get<GenericType>(superTy))
     {
-        if (const auto subBounds = env.mappedGenerics.find(subTy); subBounds && !subBounds->empty())
+        if (FFlag::LuauReworkSubtypingSubstitutions2)
         {
-            bool ok = bindGeneric(env, subTy, superTy);
-            result.isSubtype = ok;
-            result.isCacheable = false;
+            if (env.isBound(subTy))
+            {
+                bool ok = bindGeneric(env, subTy, superTy);
+                result.isSubtype = ok;
+                result.isCacheable = false;
+            }
+            if (env.isBound(superTy))
+            {
+                bool ok = bindGeneric(env, subTy, superTy);
+                result.isSubtype = ok;
+                result.isCacheable = false;
+            }
         }
-        else if (const auto superBounds = env.mappedGenerics.find(superTy); superBounds && !superBounds->empty())
+        else
         {
-            bool ok = bindGeneric(env, subTy, superTy);
-            result.isSubtype = ok;
-            result.isCacheable = false;
+            if (const auto subBounds = env.DEPRECATED_mappedGenerics.find(subTy); subBounds && !subBounds->empty())
+            {
+                bool ok = bindGeneric(env, subTy, superTy);
+                result.isSubtype = ok;
+                result.isCacheable = false;
+            }
+            else if (const auto superBounds = env.DEPRECATED_mappedGenerics.find(superTy); superBounds && !superBounds->empty())
+            {
+                bool ok = bindGeneric(env, subTy, superTy);
+                result.isSubtype = ok;
+                result.isCacheable = false;
+            }
         }
     }
     else if (auto p = get2<UnionType, UnionType>(subTy, superTy))
@@ -1041,10 +1558,7 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
             //  {| ... |} <: { [A]: B ... }
             //
             // Then add an assumed constraint stating such.
-            if (FFlag::LuauOneBitAssumedConstraintTracking)
-                result.assumingConstraints = true;
-            else
-                result.assumedConstraints_DEPRECATED.emplace_back(SubtypeConstraint{subTy, superTy});
+            result.assumingConstraints = true;
         }
     }
     else if (auto p = get2<MetatableType, MetatableType>(subTy, superTy))
@@ -1285,7 +1799,8 @@ Subtyping::EarlyExit Subtyping::isSubTailCovariantWith(
     }
     else if (get<GenericTypePack>(subTail))
     {
-        MappedGenericEnvironment::LookupResult lookupResult = env.lookupGenericPack(subTail);
+        MappedGenericEnvironment::LookupResult lookupResult =
+            FFlag::LuauReworkSubtypingSubstitutions2 ? env.getPackBounds(subTail) : env.DEPRECATED_lookupGenericPack(subTail);
         SubtypingResult result;
         if (get_if<MappedGenericEnvironment::NotBindable>(&lookupResult))
             result = SubtypingResult{false, /* normalizationTooComplex */ false, /* isCacheable */ false}
@@ -1312,7 +1827,10 @@ Subtyping::EarlyExit Subtyping::isSubTailCovariantWith(
             else
             {
                 LUAU_ASSERT(get_if<MappedGenericEnvironment::Unmapped>(&lookupResult));
-                bool ok = env.mappedGenericPacks.bindGeneric(subTail, superTailPack);
+
+                const bool ok = FFlag::LuauReworkSubtypingSubstitutions2 ? env.bindPack(subTail, superTailPack)
+                                                                        : env.DEPRECATED_mappedGenericPacks.bindGeneric(subTail, superTailPack);
+
                 result = SubtypingResult{ok, /* normalizationTooComplex */ false, /* isCacheable */ false}
                              .withSubComponent(TypePath::PackField::Tail)
                              .withSuperComponent(TypePath::PackSlice{superHeadStartIndex});
@@ -1365,7 +1883,8 @@ Subtyping::EarlyExit Subtyping::isCovariantWithSuperTail(
     }
     else if (get<GenericTypePack>(superTail))
     {
-        MappedGenericEnvironment::LookupResult lookupResult = env.lookupGenericPack(superTail);
+        MappedGenericEnvironment::LookupResult lookupResult =
+            FFlag::LuauReworkSubtypingSubstitutions2 ? env.getPackBounds(superTail) : env.DEPRECATED_lookupGenericPack(superTail);
         SubtypingResult result;
         if (get_if<MappedGenericEnvironment::NotBindable>(&lookupResult))
             result = SubtypingResult{false, /* normalizationTooComplex */ false, /* isCacheable */ false}
@@ -1391,7 +1910,8 @@ Subtyping::EarlyExit Subtyping::isCovariantWithSuperTail(
             else
             {
                 LUAU_ASSERT(get_if<MappedGenericEnvironment::Unmapped>(&lookupResult));
-                bool ok = env.mappedGenericPacks.bindGeneric(superTail, subTailPack);
+                bool ok = FFlag::LuauReworkSubtypingSubstitutions2 ? env.bindPack(superTail, subTailPack)
+                                                                : env.DEPRECATED_mappedGenericPacks.bindGeneric(superTail, subTailPack);
                 result = SubtypingResult{ok, /* normalizationTooComplex */ false, /* isCacheable */ false}
                              .withSubComponent(TypePath::PackSlice{subHeadStartIndex})
                              .withSuperComponent(TypePath::PackField::Tail);
@@ -1448,8 +1968,10 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
     const GenericTypePack* super
 )
 {
-    MappedGenericEnvironment::LookupResult subLookupResult = env.lookupGenericPack(subTp);
-    MappedGenericEnvironment::LookupResult superLookupResult = env.lookupGenericPack(superTp);
+    MappedGenericEnvironment::LookupResult subLookupResult =
+        FFlag::LuauReworkSubtypingSubstitutions2 ? env.getPackBounds(subTp) : env.DEPRECATED_lookupGenericPack(subTp);
+    MappedGenericEnvironment::LookupResult superLookupResult =
+        FFlag::LuauReworkSubtypingSubstitutions2 ? env.getPackBounds(superTp) : env.DEPRECATED_lookupGenericPack(superTp);
 
     // match (subLookup, superLookupResult) {
     //     (TypePackId, _) => do covariant test
@@ -1464,9 +1986,11 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
             .withSubPath(Path({TypePath::PackField::Tail, TypePath::GenericPackMapping{*currMapping}}))
             .withSuperComponent(TypePath::PackField::Tail);
     }
-    else if (get_if<MappedGenericEnvironment::Unmapped>(&subLookupResult))
+    else if (get_if<MappedGenericEnvironment::Unmapped>(&subLookupResult) &&
+             !(FFlag::LuauReworkSubtypingSubstitutions2 && get_if<TypePackId>(&superLookupResult)))
     {
-        bool ok = env.mappedGenericPacks.bindGeneric(subTp, superTp);
+        const bool ok =
+            FFlag::LuauReworkSubtypingSubstitutions2 ? env.bindPack(subTp, superTp) : env.DEPRECATED_mappedGenericPacks.bindGeneric(subTp, superTp);
         return SubtypingResult{ok, /* normalizationTooComplex */ false, /* isCacheable */ false}.withBothComponent(TypePath::PackField::Tail);
     }
     else if (const TypePackId* currMapping = get_if<TypePackId>(&superLookupResult))
@@ -1477,7 +2001,8 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
     }
     else if (get_if<MappedGenericEnvironment::Unmapped>(&superLookupResult))
     {
-        bool ok = env.mappedGenericPacks.bindGeneric(superTp, subTp);
+        bool ok =
+            FFlag::LuauReworkSubtypingSubstitutions2 ? env.bindPack(superTp, subTp) : env.DEPRECATED_mappedGenericPacks.bindGeneric(superTp, subTp);
         return SubtypingResult{ok, /* normalizationTooComplex */ false, /* isCacheable */ false}.withBothComponent(TypePath::PackField::Tail);
     }
     else
@@ -1499,7 +2024,8 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
     const GenericTypePack* super
 )
 {
-    MappedGenericEnvironment::LookupResult lookupResult = env.lookupGenericPack(superTp);
+    MappedGenericEnvironment::LookupResult lookupResult =
+        FFlag::LuauReworkSubtypingSubstitutions2 ? env.getPackBounds(superTp) : env.DEPRECATED_lookupGenericPack(superTp);
     if (const TypePackId* currMapping = get_if<TypePackId>(&lookupResult))
     {
         return isCovariantWith(env, subTp, *currMapping, scope)
@@ -1508,7 +2034,8 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
     }
     else if (get_if<MappedGenericEnvironment::Unmapped>(&lookupResult))
     {
-        bool ok = env.mappedGenericPacks.bindGeneric(superTp, subTp);
+        bool ok =
+            FFlag::LuauReworkSubtypingSubstitutions2 ? env.bindPack(superTp, subTp) : env.DEPRECATED_mappedGenericPacks.bindGeneric(superTp, subTp);
         return SubtypingResult{ok, /* normalizationTooComplex */ false, /* isCacheable */ false}.withBothComponent(TypePath::PackField::Tail);
     }
     else
@@ -1538,7 +2065,8 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
     }
     else
     {
-        MappedGenericEnvironment::LookupResult lookupResult = env.lookupGenericPack(subTp);
+        MappedGenericEnvironment::LookupResult lookupResult =
+            FFlag::LuauReworkSubtypingSubstitutions2 ? env.getPackBounds(subTp) : env.DEPRECATED_lookupGenericPack(subTp);
         if (const TypePackId* currMapping = get_if<TypePackId>(&lookupResult))
         {
             return isCovariantWith(env, *currMapping, superTp, scope)
@@ -1547,7 +2075,8 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
         }
         else if (get_if<MappedGenericEnvironment::Unmapped>(&lookupResult))
         {
-            bool ok = env.mappedGenericPacks.bindGeneric(subTp, superTp);
+            bool ok = FFlag::LuauReworkSubtypingSubstitutions2 ? env.bindPack(subTp, superTp)
+                                                              : env.DEPRECATED_mappedGenericPacks.bindGeneric(subTp, superTp);
             return SubtypingResult{ok, /* normalizationTooComplex */ false, /* isCacheable */ false}.withBothComponent(TypePath::PackField::Tail);
         }
         else
@@ -1566,13 +2095,15 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
     Nothing
 )
 {
-    MappedGenericEnvironment::LookupResult lookupResult = env.lookupGenericPack(subTp);
+    MappedGenericEnvironment::LookupResult lookupResult =
+        FFlag::LuauReworkSubtypingSubstitutions2 ? env.getPackBounds(subTp) : env.DEPRECATED_lookupGenericPack(subTp);
     if (const TypePackId* currMapping = get_if<TypePackId>(&lookupResult))
         return isCovariantWith(env, *currMapping, builtinTypes->emptyTypePack, scope)
             .withSubPath(Path({TypePath::PackField::Tail, TypePath::GenericPackMapping{*currMapping}}));
     else if (get_if<MappedGenericEnvironment::Unmapped>(&lookupResult))
     {
-        bool ok = env.mappedGenericPacks.bindGeneric(subTp, builtinTypes->emptyTypePack);
+        bool ok = FFlag::LuauReworkSubtypingSubstitutions2 ? env.bindPack(subTp, builtinTypes->emptyTypePack)
+                                                          : env.DEPRECATED_mappedGenericPacks.bindGeneric(subTp, builtinTypes->emptyTypePack);
         return SubtypingResult{ok, /* normalizationTooComplex */ false, /* isCacheable */ false}.withSubComponent(TypePath::PackField::Tail);
     }
     else
@@ -1590,13 +2121,15 @@ SubtypingResult Subtyping::isTailCovariantWithTail(
     const GenericTypePack* super
 )
 {
-    MappedGenericEnvironment::LookupResult lookupResult = env.lookupGenericPack(superTp);
+    MappedGenericEnvironment::LookupResult lookupResult =
+        FFlag::LuauReworkSubtypingSubstitutions2 ? env.getPackBounds(superTp) : env.DEPRECATED_lookupGenericPack(superTp);
     if (const TypePackId* currMapping = get_if<TypePackId>(&lookupResult))
         return isCovariantWith(env, builtinTypes->emptyTypePack, *currMapping, scope)
             .withSuperPath(Path({TypePath::PackField::Tail, TypePath::GenericPackMapping{*currMapping}}));
     else if (get_if<MappedGenericEnvironment::Unmapped>(&lookupResult))
     {
-        bool ok = env.mappedGenericPacks.bindGeneric(superTp, builtinTypes->emptyTypePack);
+        bool ok = FFlag::LuauReworkSubtypingSubstitutions2 ? env.bindPack(superTp, builtinTypes->emptyTypePack)
+                                                          : env.DEPRECATED_mappedGenericPacks.bindGeneric(superTp, builtinTypes->emptyTypePack);
         return SubtypingResult{ok, /* normalizationTooComplex */ false, /* isCacheable */ false}.withSuperComponent(TypePath::PackField::Tail);
     }
     else
@@ -1728,7 +2261,19 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
     size_t index = 0;
     for (TypeId ty : superUnion)
     {
-        SubtypingResult next = isCovariantWith(env, subTy, ty, scope);
+        SubtypingResult next;
+        if (FFlag::LuauReworkSubtypingSubstitutions2)
+        {
+            FramePusher frame{&env, {}, {}};
+            // Union tests are provisional, so we don't want them to poison the SeenSetCache.
+            // Unconditionally roll it back after each arm.
+            SeenSetCacheSnapshot cache{env};
+            next = isCovariantWith(env, subTy, ty, scope);
+            if (next.isSubtype && !next.normalizationTooComplex)
+                env.commitFrame();
+        }
+        else
+            next = isCovariantWith(env, subTy, ty, scope);
 
         if (next.normalizationTooComplex)
             return SubtypingResult{false, /* normalizationTooComplex */ true};
@@ -1836,12 +2381,36 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, const Inte
     std::unique_ptr<SubtypingResult> result = std::make_unique<SubtypingResult>();
     result->isSubtype = false;
     size_t i = 0;
-    for (TypeId ty : subIntersection)
-    {
-        result->orElse(isCovariantWith(env, ty, superTy, scope).withSubComponent(TypePath::Index{i++, TypePath::Index::Variant::Intersection}));
 
-        if (result->normalizationTooComplex)
-            return SubtypingResult{false, /* normalizationTooComplex */ true};
+    if (FFlag::LuauReworkSubtypingSubstitutions2)
+    {
+        SubtypingResult next;
+        for (TypeId ty : subIntersection)
+        {
+            FramePusher frame{&env, {}, {}};
+            SeenSetCacheSnapshot cache{env};
+            next = isCovariantWith(env, ty, superTy, scope);
+            if (next.isSubtype && !next.normalizationTooComplex)
+                env.commitFrame();
+
+            if (next.normalizationTooComplex)
+                return SubtypingResult{false, /*normalizationTooComplex*/ true};
+
+            if (next.isSubtype)
+                return next;
+
+            result->orElse(next.withSubComponent(TypePath::Index{i++, TypePath::Index::Variant::Intersection}));
+        }
+    }
+    else
+    {
+        for (TypeId ty : subIntersection)
+        {
+            result->orElse(isCovariantWith(env, ty, superTy, scope).withSubComponent(TypePath::Index{i++, TypePath::Index::Variant::Intersection}));
+
+            if (result->normalizationTooComplex)
+                return SubtypingResult{false, /* normalizationTooComplex */ true};
+        }
     }
 
     return *result;
@@ -2452,7 +3021,121 @@ SubtypingResult Subtyping::isCovariantWith(
     NotNull<Scope> scope
 )
 {
+    if (!FFlag::LuauReworkSubtypingSubstitutions2)
+        return isCovariantWith_DEPRECATED(env, subFunction, superFunction, scope);
+
     SubtypingResult result;
+    std::optional<FramePusher> framePusher;
+    TypePackId subArgs = subFunction->argTypes;
+    TypePackId subReturns = subFunction->retTypes;
+
+    TypeIds generics;
+    std::vector<TypePackId> packs;
+    for (TypeId g : subFunction->generics)
+    {
+        g = follow(g);
+        if (is<GenericType>(g))
+            generics.insert(g);
+    }
+    for (TypePackId g : subFunction->genericPacks)
+    {
+        g = follow(g);
+        if (is<GenericTypePack>(g))
+            packs.push_back(g);
+    }
+
+    const bool hasBindableThings = env.hasBindableTypes() || env.hasBindablePacks();
+    const bool freshenTypes = !generics.empty() && hasBindableThings;
+    const bool freshenPacks = !packs.empty() && hasBindableThings;
+    if (freshenTypes || freshenPacks)
+    {
+        const TypeIds noGenerics;
+        FreshenSubtypingGenerics freshen{arena, freshenTypes ? generics : noGenerics, packs};
+        const auto args = freshen.substitute(subArgs);
+        const auto returns = freshen.substitute(subReturns);
+        if (!args || !returns)
+            return SubtypingResult{false, /* normalizationTooComplex */ true, /* isCacheable */ false};
+
+        subArgs = *args;
+        subReturns = *returns;
+        if (freshenTypes)
+        {
+            generics.clear();
+            for (const auto& [_, instance] : freshen.instances)
+                generics.insert(instance);
+        }
+        packs.clear();
+        for (const auto& [_, instance] : freshen.packInstances)
+            packs.push_back(instance);
+    }
+
+    if (!generics.empty() || !packs.empty())
+        framePusher.emplace(&env, generics, packs, freshenTypes);
+
+    {
+        result.orElse(
+            isContravariantWith(env, subArgs, superFunction->argTypes, scope).withBothComponent(TypePath::PackField::Arguments)
+        );
+
+        // If subtyping failed in the argument packs, we should check if there's a hidden variadic tail and try ignoring it.
+        // This might cause subtyping correctly because the sub type here may not have a hidden variadic tail or equivalent.
+        if (!result.isSubtype)
+        {
+            auto [arguments, tail] = flatten(superFunction->argTypes);
+
+            if (auto variadic = get<VariadicTypePack>(tail); variadic && variadic->hidden)
+            {
+                result.orElse(isContravariantWith(env, subArgs, arena->addTypePack(TypePack{arguments}), scope)
+                                  .withBothComponent(TypePath::PackField::Arguments));
+            }
+        }
+    }
+
+    result.andAlso(isCovariantWith(env, subReturns, superFunction->retTypes, scope).withBothComponent(TypePath::PackField::Returns));
+
+    if (*subFunction->argTypes == *superFunction->argTypes && *subFunction->retTypes == *superFunction->retTypes)
+    {
+        // It's fine to upcast a function with generics to a function without, for example:
+        //
+        //  local f: ({number}) -> number = (nil :: <T>({T}) -> T)
+        //
+        // ... or even ...
+        //
+        //  local f: () -> () = (nil :: <T>() -> ())
+        //
+        // Intuitively: a generic function should always be a subtype of its instantiations.
+        if (superFunction->generics.size() != subFunction->generics.size() && !superFunction->generics.empty())
+            result.andAlso({false}).withError(
+                TypeError{scope->location, GenericTypeCountMismatch{superFunction->generics.size(), subFunction->generics.size()}}
+            );
+
+        if (superFunction->genericPacks.size() != subFunction->genericPacks.size() && !superFunction->genericPacks.empty())
+            result.andAlso({false}).withError(
+                TypeError{scope->location, GenericTypePackCountMismatch{superFunction->genericPacks.size(), subFunction->genericPacks.size()}}
+            );
+    }
+
+    if (framePusher.has_value() && result.isSubtype && !result.normalizationTooComplex)
+    {
+        result.andAlso(finalizeFrame(env, scope));
+        if (result.isSubtype && !result.normalizationTooComplex)
+            env.commitFrame();
+    }
+
+    return result;
+}
+
+SubtypingResult Subtyping::isCovariantWith_DEPRECATED(
+    SubtypingEnvironment& env,
+    const FunctionType* subFunction,
+    const FunctionType* superFunction,
+    NotNull<Scope> scope
+)
+{
+    LUAU_ASSERT(!FFlag::LuauReworkSubtypingSubstitutions2);
+
+    SubtypingResult result;
+    std::optional<FramePusher> framePusher;
 
     if (!subFunction->generics.empty())
     {
@@ -2461,11 +3144,11 @@ SubtypingResult Subtyping::isCovariantWith(
             g = follow(g);
             if (get<GenericType>(g))
             {
-                if (auto bounds = env.mappedGenerics.find(g))
+                if (auto bounds = env.DEPRECATED_mappedGenerics.find(g))
                     // g may shadow an existing generic, so push a fresh set of bounds
                     bounds->emplace_back();
                 else
-                    env.mappedGenerics[g] = {SubtypingEnvironment::GenericBounds{}};
+                    env.DEPRECATED_mappedGenerics[g] = {SubtypingEnvironment::GenericBounds{}};
             }
         }
     }
@@ -2482,7 +3165,7 @@ SubtypingResult Subtyping::isCovariantWith(
                 packs.emplace_back(g);
         }
 
-        env.mappedGenericPacks.pushFrame(packs);
+        env.DEPRECATED_mappedGenericPacks.pushFrame(packs);
     }
 
     {
@@ -2535,7 +3218,7 @@ SubtypingResult Subtyping::isCovariantWith(
             g = follow(g);
             if (const GenericType* gen = get<GenericType>(g))
             {
-                auto bounds = env.mappedGenerics.find(g);
+                auto bounds = env.DEPRECATED_mappedGenerics.find(g);
                 LUAU_ASSERT(bounds && !bounds->empty());
                 // Check the bounds are valid
                 result.andAlso(checkGenericBounds(bounds->back(), env, scope, gen->name));
@@ -2547,7 +3230,7 @@ SubtypingResult Subtyping::isCovariantWith(
 
     if (!subFunction->genericPacks.empty())
     {
-        env.mappedGenericPacks.popFrame();
+        env.DEPRECATED_mappedGenericPacks.popFrame();
         // This result isn't cacheable, because we may need it to populate the generic pack mapping environment again later
         result.isCacheable = false;
     }
@@ -2931,23 +3614,29 @@ SubtypingResult Subtyping::isCovariantWith(
 
 bool Subtyping::bindGeneric(SubtypingEnvironment& env, TypeId subTy, TypeId superTy) const
 {
+    if (FFlag::LuauReworkSubtypingSubstitutions2)
+    {
+        env.bindGeneric(subTy, superTy);
+        return true;
+    }
+
     subTy = follow(subTy);
     superTy = follow(superTy);
     std::optional<SubtypingEnvironment::GenericBounds> originalSubTyBounds = std::nullopt;
 
-    if (const auto subBounds = env.mappedGenerics.find(subTy); subBounds && !subBounds->empty())
+    if (const auto subBounds = env.DEPRECATED_mappedGenerics.find(subTy); subBounds && !subBounds->empty())
     {
         LUAU_ASSERT(get<GenericType>(subTy));
 
         originalSubTyBounds = SubtypingEnvironment::GenericBounds{subBounds->back()};
 
-        auto& [lowerSubBounds, upperSubBounds] = subBounds->back();
+        auto& [lowerSubBounds, upperSubBounds, _fresh, _instantiated] = subBounds->back();
 
-        if (const auto superBounds = env.mappedGenerics.find(superTy); superBounds && !superBounds->empty())
+        if (const auto superBounds = env.DEPRECATED_mappedGenerics.find(superTy); superBounds && !superBounds->empty())
         {
             LUAU_ASSERT(get<GenericType>(superTy));
 
-            const auto& [lowerSuperBounds, upperSuperBounds] = superBounds->back();
+            const auto& [lowerSuperBounds, upperSuperBounds, _fresh, _instantiated] = superBounds->back();
 
             maybeUpdateBounds(subTy, superTy, upperSubBounds, lowerSuperBounds, upperSuperBounds);
         }
@@ -2955,17 +3644,17 @@ bool Subtyping::bindGeneric(SubtypingEnvironment& env, TypeId subTy, TypeId supe
             upperSubBounds.insert(superTy);
     }
 
-    if (const auto superBounds = env.mappedGenerics.find(superTy); superBounds && !superBounds->empty())
+    if (const auto superBounds = env.DEPRECATED_mappedGenerics.find(superTy); superBounds && !superBounds->empty())
     {
         LUAU_ASSERT(get<GenericType>(superTy));
 
-        auto& [lowerSuperBounds, upperSuperBounds] = superBounds->back();
+        auto& [lowerSuperBounds, upperSuperBounds, _fresh, _instantiated] = superBounds->back();
 
         if (originalSubTyBounds)
         {
             LUAU_ASSERT(get<GenericType>(subTy));
 
-            const auto& [originalLowerSubBound, originalUpperSubBound] = *originalSubTyBounds;
+            const auto& [originalLowerSubBound, originalUpperSubBound, _fresh, _instantiated] = *originalSubTyBounds;
 
             maybeUpdateBounds(superTy, subTy, lowerSuperBounds, originalUpperSubBound, originalLowerSubBound);
         }
@@ -3054,6 +3743,75 @@ SubtypingResult Subtyping::trySemanticSubtyping(
 }
 
 
+SubtypingResult Subtyping::finalizeFrame(SubtypingEnvironment& env, NotNull<Scope> scope)
+{
+    SubtypingResult result{true};
+    using TypePair = std::pair<TypeId, TypeId>;
+    DenseHashSet<TypePair, TypePairHash> seen;
+    struct PendingBoundRelation
+    {
+        TypeId generic;
+        TypeId lower;
+        TypeId upper;
+    };
+    std::vector<PendingBoundRelation> work;
+
+    while (true)
+    {
+        work.clear();
+
+        // 1) Collect lower-upper pairs that need relating
+        env.forEachLocalGeneric([&](TypeId generic)
+        {
+            const auto bounds = env.getBounds(generic);
+            LUAU_ASSERT(bounds);
+            for (TypeId lower : bounds->lowerBound)
+            {
+                for (TypeId upper : bounds->upperBound)
+                {
+                    if (lower != upper && seen.try_insert({lower, upper}))
+                        work.push_back({generic, lower, upper});
+                }
+            }
+        });
+
+        if (work.empty())
+            break;
+
+        // 2) Relate
+        for (const auto& [generic, lower, upper] : work)
+        {
+            auto relation = isCovariantWith(env, lower, upper, scope);
+            // These paths are relative to the bounds, not the original signature.
+            relation.reasoning.clear();
+            if (!relation.isSubtype && !relation.normalizationTooComplex)
+            {
+                const auto bounds = env.getBounds(generic);
+                const auto gen = get<GenericType>(generic);
+                if (bounds && gen)
+                    relation.genericBoundsMismatches.emplace_back(gen->name, bounds->lowerBound, bounds->upperBound);
+            }
+            result.andAlso(std::move(relation));
+            if (!result.isSubtype || result.normalizationTooComplex)
+                return result;
+        }
+
+        // Relating the bounds can add new ones, so keep going until they stabilize.
+    }
+
+    env.forEachLocalGeneric([&](TypeId generic)
+    {
+        if (const auto* gen = get<GenericType>(generic))
+        {
+            const auto bounds = env.getBounds(generic);
+            LUAU_ASSERT(bounds);
+            result.andAlso(checkGenericBounds(*bounds, env, scope, gen->name));
+        }
+    });
+
+    return result;
+}
+
 SubtypingResult Subtyping::checkGenericBounds(
     const SubtypingEnvironment::GenericBounds& bounds,
     SubtypingEnvironment& env,
@@ -3063,14 +3821,22 @@ SubtypingResult Subtyping::checkGenericBounds(
 {
     SubtypingResult result{true};
 
-    const auto& [lb, ub] = bounds;
+    const auto& [lb, ub, _fresh, _instantiated] = bounds;
 
     UnionBuilder aggregateLowerBound{arena, builtinTypes};
     aggregateLowerBound.reserve(lb.size());
     for (TypeId t : lb)
     {
-        if (const auto mappedBounds = env.mappedGenerics.find(t); mappedBounds && mappedBounds->empty())
-            continue;
+        if (FFlag::LuauReworkSubtypingSubstitutions2)
+        {
+            if (env.wasMappedType(t) && !env.isBound(t))
+                continue;
+        }
+        else
+        {
+            if (const auto mappedBounds = env.DEPRECATED_mappedGenerics.find(t); mappedBounds && mappedBounds->empty())
+                continue;
+        }
         aggregateLowerBound.add(t);
     }
     TypeId lowerBound = aggregateLowerBound.build();
@@ -3079,8 +3845,16 @@ SubtypingResult Subtyping::checkGenericBounds(
     aggregateUpperBound.reserve(ub.size());
     for (TypeId t : ub)
     {
-        if (const auto mappedBounds = env.mappedGenerics.find(t); mappedBounds && mappedBounds->empty())
-            continue;
+        if (FFlag::LuauReworkSubtypingSubstitutions2)
+        {
+            if (env.wasMappedType(t) && !env.isBound(t))
+                continue;
+        }
+        else
+        {
+            if (const auto mappedBounds = env.DEPRECATED_mappedGenerics.find(t); mappedBounds && mappedBounds->empty())
+                continue;
+        }
         aggregateUpperBound.add(t);
     }
     TypeId upperBound = aggregateUpperBound.build();
@@ -3117,6 +3891,8 @@ SubtypingResult Subtyping::checkGenericBounds(
 
     SubtypingEnvironment boundsEnv;
     boundsEnv.parent = &env;
+    if (FFlag::LuauSubtypingSharedIterationCount)
+        boundsEnv.iterationCount = env.iterationCount;
     SubtypingResult boundsResult = isCovariantWith(boundsEnv, lowerBound, upperBound, scope);
     boundsResult.reasoning.clear();
 
@@ -3144,42 +3920,6 @@ SubtypingResult Subtyping::checkGenericBounds(
     result.andAlso(boundsResult);
 
     return result;
-}
-
-void Subtyping::maybeUpdateBounds(
-    TypeId here,
-    TypeId there,
-    TypeIds& boundsToUpdate,
-    const TypeIds& firstBoundsToCheck,
-    const TypeIds& secondBoundsToCheck
-)
-{
-    bool boundsChanged = false;
-
-    if (!firstBoundsToCheck.empty())
-    {
-        for (const TypeId t : firstBoundsToCheck)
-        {
-            if (t != here) // We don't want to bound a generic by itself, ie A <: A
-            {
-                boundsToUpdate.insert(t);
-                boundsChanged = true;
-            }
-        }
-    }
-    if (!boundsChanged && !secondBoundsToCheck.empty())
-    {
-        for (const TypeId t : secondBoundsToCheck)
-        {
-            if (t != here)
-            {
-                boundsToUpdate.insert(t);
-                boundsChanged = true;
-            }
-        }
-    }
-    if (!boundsChanged && here != there)
-        boundsToUpdate.insert(there);
 }
 
 } // namespace Luau

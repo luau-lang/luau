@@ -16,12 +16,11 @@
 #include <memory>
 #include <string_view>
 
-LUAU_FASTFLAG(LuauCodegenMarkUsed)
-LUAU_FASTFLAG(DebugLuauBufferVectorFastcalls)
+LUAU_FASTFLAG(LuauBufferVectorFastcalls)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
-LUAU_FASTFLAG(LuauCodegenUserdataDirect)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAG(LuauCodegenMaterializingInvalidation)
 
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
@@ -2825,8 +2824,6 @@ TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp5")
     ensureVectorFloat();
     ensureVectorSize3();
 
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -4122,6 +4119,81 @@ bb_bytecode_1:
   RETURN R1, 1i
 )"
     );
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "CallAtomicNoGcNumValueNumbered")
+{
+    ensureVectorFloat();
+
+    // This test requires runtime component to be present
+    if (!Luau::CodeGen::isSupported())
+        return;
+
+    assemblyOptions.compilationOptions.hooks.userdataAccessBytecodeType = [](uint8_t, const char*, size_t) -> uint8_t
+    {
+        return LBC_TYPE_NUMBER;
+    };
+    assemblyOptions.compilationOptions.hooks.userdataAccess =
+        [](Luau::CodeGen::IrBuilder& build, uint8_t, const char*, size_t, int resultReg, int sourceReg, int, int) -> bool
+    {
+        using namespace Luau::CodeGen;
+        IrOp udata = build.inst(IrCmd::LOAD_POINTER, build.vmReg(sourceReg));
+        IrOp value = build.inst(IrCmd::CALL_ATOMIC_NOGC_NUM, build.constInt64(0x1234), udata, build.undef(), build.constInt64(0x5678));
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(resultReg), value);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TNUMBER));
+        return true;
+    };
+
+    std::string ir = getCodegenAssembly(R"(
+local function foo(a: mat3)
+    return a.Row1 + a.Row1
+end
+)");
+
+    CHECK(ir.find("CALL_ATOMIC_NOGC_NUM") != std::string::npos);
+    CHECK(ir.find("FALLBACK_GETTABLEKS") == std::string::npos);
+    CHECK_EQ(ir.find("CALL_ATOMIC_NOGC_NUM"), ir.rfind("CALL_ATOMIC_NOGC_NUM"));
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "CallAtomicNoGcNumNotSunkIntoExitSync")
+{
+    ensureVectorFloat();
+
+    // This test requires runtime component to be present
+    if (!Luau::CodeGen::isSupported())
+        return;
+
+    assemblyOptions.compilationOptions.hooks.userdataAccessBytecodeType = [](uint8_t, const char*, size_t) -> uint8_t
+    {
+        return LBC_TYPE_NUMBER;
+    };
+    assemblyOptions.compilationOptions.hooks.userdataAccess =
+        [](Luau::CodeGen::IrBuilder& build, uint8_t, const char*, size_t, int resultReg, int sourceReg, int, int) -> bool
+    {
+        using namespace Luau::CodeGen;
+        IrOp udata = build.inst(IrCmd::LOAD_POINTER, build.vmReg(sourceReg));
+        IrOp value = build.inst(IrCmd::CALL_ATOMIC_NOGC_NUM, build.constInt64(0x1234), udata, build.undef(), build.constInt64(0x5678));
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(resultReg), value);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TNUMBER));
+        return true;
+    };
+
+    // The read must not be sunk into b's guard exit, where its receiver may be collected
+    std::string ir = getCodegenAssembly(R"(
+local function foo(a: mat3, b: vec2)
+    local x = a.Row1
+    local y = -b
+    x = 1
+    return x, y
+end
+)");
+
+    size_t call = ir.find("CALL_ATOMIC_NOGC_NUM");
+    REQUIRE(call != std::string::npos);
+    CHECK_EQ(call, ir.rfind("CALL_ATOMIC_NOGC_NUM"));
+    size_t guard = ir.find("CHECK_USERDATA_TAG", ir.find("LOAD_POINTER R1"));
+    REQUIRE(guard != std::string::npos);
+    CHECK_LT(call, guard);
 }
 
 TEST_CASE_FIXTURE(LoweringFixture, "CustomUserdataPropertyAccess2")
@@ -5570,8 +5642,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferSanityPositive")
 {
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(zero: number, b1: buffer, b2: buffer)
@@ -5630,8 +5700,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferSanityNegative")
 {
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(one: number, b1: buffer, b2: buffer)
@@ -6072,7 +6140,7 @@ TEST_CASE_FIXTURE(LoweringFixture, "BufferVectorFastcalls")
 {
     ensureVectorFloat();
 
-    ScopedFastFlag bufferVectorFastcalls{FFlag::DebugLuauBufferVectorFastcalls, true};
+    ScopedFastFlag bufferVectorFastcalls{FFlag::LuauBufferVectorFastcalls, true};
 
     const std::string assembly = getCodegenAssembly(R"(
 local function read2(buf: buffer, offset: number)
@@ -6100,8 +6168,6 @@ end
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferEffects")
 {
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -7170,6 +7236,28 @@ do end
 end
 end
 do end
+)"
+        )
+            .size() > 0
+    );
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest31")
+{
+    ScopedFastFlag luauCodegenMaterializingInvalidation{FFlag::LuauCodegenMaterializingInvalidation, true};
+
+    assemblyOptions.includeOutlinedCode = true;
+    assemblyOptions.includeRegSpills = true;
+
+    assemblyOptions.compilationOptions.flags = Luau::CodeGen::CodeGen_ColdFunctions;
+
+    // No assertions should be hit
+    CHECK(
+        getCodegenAssembly(
+            R"(
+_ = not not not _,not (_ + {})
+_ = not not not not not not not not not not _,not not not not not not not not not not _
+_ = # l0
 )"
         )
             .size() > 0
@@ -8693,8 +8781,6 @@ bb_fallback_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UserdataDirectNamecall")
 {
-    ScopedFastFlag luauCodegenUserdataDirect{FFlag::LuauCodegenUserdataDirect, true};
-
     if (!Luau::CodeGen::isSupported())
         return;
 

@@ -17,7 +17,6 @@
 #include "Luau/ModuleResolver.h"
 #include "Luau/OverloadResolver.h"
 #include "Luau/RecursionCounter.h"
-#include "Luau/ScopedSeenSet.h"
 #include "Luau/Simplify.h"
 #include "Luau/TableLiteralInference.h"
 #include "Luau/TimeTrace.h"
@@ -46,10 +45,10 @@ LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
 LUAU_FASTFLAGVARIABLE(LuauTraverseScopeToFunction)
 LUAU_FLAGVERSION(LuauTraverseScopeToFunction, 2)
 LUAU_FASTFLAGVARIABLE(LuauIterableMetatableSelfReference)
+LUAU_FASTFLAGVARIABLE(LuauSaturateMissingPackWithSharedEmptyPack)
 LUAU_FASTFLAGVARIABLE(LuauEqualityConstraintBinds)
-LUAU_FASTFLAGVARIABLE(LuauNonreentrantLookupTableProp)
-LUAU_FASTFLAG(LuauOneBitAssumedConstraintTracking)
 LUAU_FASTFLAGVARIABLE(LuauAssignIndexHandlesUnions)
+LUAU_FASTFLAGVARIABLE(LuauInfiniteTypeFinderSaturatesArguments)
 
 namespace Luau
 {
@@ -224,7 +223,10 @@ std::pair<std::vector<TypeId>, std::vector<TypePackId>> saturateArguments(
     // value of the empty packs.
     if (extraTypes.empty() && saturatedPackArguments.size() + 1 == fn.typePackParams.size())
     {
-        saturatedPackArguments.push_back(arena->addTypePack({}));
+        if (FFlag::LuauSaturateMissingPackWithSharedEmptyPack)
+            saturatedPackArguments.push_back(builtinTypes->emptyTypePack);
+        else
+            saturatedPackArguments.push_back(arena->addTypePack({}));
     }
 
     // We need to have _something_ when we substitute the generic saturatedTypeArguments,
@@ -367,29 +369,88 @@ struct InfiniteTypeFinder : IterativeTypeVisitor
         if (follow(tf->type) != follow(signature.fn.type))
             return true;
 
-        // We want to check that the arguments to this pending expansion
-        // type are exactly the generic arguments provided.
-        for (size_t i = 0; i < std::min(petv.typeArguments.size(), tf->typeParams.size()); ++i)
+        if (FFlag::LuauInfiniteTypeFinderSaturatesArguments)
         {
-            auto pendingTypeArg = follow(petv.typeArguments[i]);
-            auto tfTypeParam = follow(tf->typeParams[i].ty);
-            if (is<ErrorType>(pendingTypeArg) || is<ErrorType>(tfTypeParam))
-                continue;
+            auto [typeArguments, packArguments] = saturateArguments(solver->arena, solver->builtinTypes, *tf, petv.typeArguments, petv.packArguments);
 
-            if (pendingTypeArg != tfTypeParam)
+            for (size_t i = 0; i < std::min(typeArguments.size(), tf->typeParams.size()); ++i)
             {
+                TypeId arg = follow(typeArguments[i]);
+                TypeId param = follow(tf->typeParams[i].ty);
+                
+                // If either the argument or the parameter are the error type, let it slide.
+                if (is<ErrorType>(arg) || is<ErrorType>(param))
+                    continue;
+
+                // If the argument is *pointer identical* to the parameter, we're not infinite.
+                if (arg == param)
+                    continue;
+
+                auto defaultParam = tf->typeParams[i].defaultValue;
+
+                // Also alow for the argument to be pointer identical to the default parameter, so one can
+                // write:
+                //
+                //  type HeterogenousList<A, B = A> = { x: HeterogenousList<A>?, b: B }
+                //
+                // ... here `HeterogenousList<A>` is equivalent to
+                // `HeterogenousList<A, B>`, so we let it slide.
+                if (defaultParam && follow(*defaultParam) == arg)
+                    continue;
+
+                foundInfiniteType = true;
+                return false;
+            }
+
+            for (size_t i = 0; i < std::min(packArguments.size(), tf->typePackParams.size()); ++i)
+            {
+                auto packArgument = follow(packArguments[i]);
+                auto packParam = follow(tf->typePackParams[i].tp);
+
+                if (packArgument == packParam)
+                    continue;
+
+                if (packArgument == solver->builtinTypes->emptyTypePack)
+                    continue;
+
+                auto [head, tail] = flatten(packArgument);
+
+                // If we have been given, functionally, the empty pack, also
+                // accept that.
+                if (head.empty() && !tail)
+                    continue;
+
                 foundInfiniteType = true;
                 return false;
             }
         }
-
-        // Ditto with packs.
-        for (size_t i = 0; i < std::min(petv.packArguments.size(), tf->typePackParams.size()); ++i)
+        else
         {
-            if (petv.packArguments[i] != tf->typePackParams[i].tp)
+
+            // We want to check that the arguments to this pending expansion
+            // type are exactly the generic arguments provided.
+            for (size_t i = 0; i < std::min(petv.typeArguments.size(), tf->typeParams.size()); ++i)
             {
-                foundInfiniteType = true;
-                return false;
+                auto pendingTypeArg = follow(petv.typeArguments[i]);
+                auto tfTypeParam = follow(tf->typeParams[i].ty);
+                if (is<ErrorType>(pendingTypeArg) || is<ErrorType>(tfTypeParam))
+                    continue;
+
+                if (pendingTypeArg != tfTypeParam)
+                {
+                    foundInfiniteType = true;
+                    return false;
+                }
+            }
+
+            // Ditto with packs.
+            for (size_t i = 0; i < std::min(petv.packArguments.size(), tf->typePackParams.size()); ++i)
+            {
+                if (petv.packArguments[i] != tf->typePackParams[i].tp)
+                {
+                    foundInfiniteType = true;
+                    return false;
+                }
             }
         }
 
@@ -1598,7 +1659,7 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
         // For now we never retry as it's prohibitively expensive.
         auto [overload, constraints, _shouldRetry] = res.getUnambiguousOverload();
 
-        LUAU_ASSERT(!FFlag::LuauOneBitAssumedConstraintTracking || constraints.empty());
+        LUAU_ASSERT(constraints.empty());
 
         if (overload)
         {
@@ -1888,12 +1949,15 @@ bool ConstraintSolver::tryDispatch(const HasPropConstraint& c, NotNull<const Con
 
 
     // It doesn't matter whether this type came from an indexer or not.
-    auto [blocked, result, _isIndex] =
-        FFlag::LuauNonreentrantLookupTableProp
-            ? lookupTableProp(constraint, subjectType, c.prop, ValueContext::RValue, c.inConditional, c.suppressSimplification, c.privateField)
-            : lookupTableProp_DEPRECATED(
-                  constraint, subjectType, c.prop, ValueContext::RValue, c.inConditional, c.suppressSimplification, c.privateField
-              );
+    auto [blocked, result, _isIndex] = lookupTableProp(
+        constraint,
+        subjectType,
+        c.prop,
+        ValueContext::RValue,
+        c.inConditional,
+        c.suppressSimplification,
+        c.privateField ? &constraint->location : nullptr
+    );
 
     if (!blocked.empty())
     {
@@ -2170,7 +2234,7 @@ bool ConstraintSolver::tryDispatch(const AssignPropConstraint& c, NotNull<const 
                 return true;
             }
 
-            if (const TypeId* propType = lhsExternType->privateProps.find(propName))
+            if (const TypeId* propType = lookupPrivateProp(lhsExternType, propName, constraint->location))
             {
                 bind(constraint, c.propType, *propType);
                 unify(constraint, rhsType, c.propType);
@@ -2208,9 +2272,7 @@ bool ConstraintSolver::tryDispatch(const AssignPropConstraint& c, NotNull<const 
         auto lhsFreeUpperBound = follow(lhsFree->upperBound);
 
         const auto [blocked, maybeTy, isIndex] =
-            FFlag::LuauNonreentrantLookupTableProp
-                ? lookupTableProp(constraint, lhsType, propName, ValueContext::LValue, /* inConditional */ false, /* suppressSimplification */ false)
-                : lookupTableProp_DEPRECATED(constraint, lhsType, propName, ValueContext::LValue);
+            lookupTableProp(constraint, lhsType, propName, ValueContext::LValue, /* inConditional */ false, /* suppressSimplification */ false);
 
         if (!blocked.empty())
         {
@@ -2246,9 +2308,7 @@ bool ConstraintSolver::tryDispatch(const AssignPropConstraint& c, NotNull<const 
     // Handle the case that lhsType is a table that already has the property or
     // a matching indexer. This also handles unions and intersections.
     const auto [blocked, maybeTy, isIndex] =
-        FFlag::LuauNonreentrantLookupTableProp
-            ? lookupTableProp(constraint, lhsType, propName, ValueContext::LValue, /* inConditional */ false, /* suppressSimplification */ false)
-            : lookupTableProp_DEPRECATED(constraint, lhsType, propName, ValueContext::LValue);
+        lookupTableProp(constraint, lhsType, propName, ValueContext::LValue, /* inConditional */ false, /* suppressSimplification */ false);
 
     if (!blocked.empty())
     {
@@ -3265,340 +3325,6 @@ NotNull<const Constraint> ConstraintSolver::unpackAndAssign(
     return c;
 }
 
-TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
-    NotNull<const Constraint> constraint,
-    TypeId subjectType,
-    const std::string& propName,
-    ValueContext context,
-    bool inConditional,
-    bool suppressSimplification,
-    bool privateField
-)
-{
-    LUAU_ASSERT(!FFlag::LuauNonreentrantLookupTableProp);
-    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !privateField);
-    DenseHashSet<TypeId> seen;
-    return lookupTableProp_DEPRECATED(constraint, subjectType, propName, context, inConditional, suppressSimplification, privateField, seen);
-}
-
-TablePropLookupResult ConstraintSolver::lookupTableProp_DEPRECATED(
-    NotNull<const Constraint> constraint,
-    TypeId subjectType,
-    const std::string& propName,
-    ValueContext context,
-    bool inConditional,
-    bool suppressSimplification,
-    bool privateField,
-    DenseHashSet<TypeId>& seen
-)
-{
-    LUAU_ASSERT(!FFlag::LuauNonreentrantLookupTableProp);
-    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !privateField);
-    if (seen.contains(subjectType))
-        return {};
-
-    ScopedSeenSet<DenseHashSet<TypeId>, TypeId> ss{seen, subjectType};
-
-    subjectType = follow(subjectType);
-
-    if (isBlocked(subjectType))
-        return {{subjectType}, std::nullopt};
-    else if (get<AnyType>(subjectType) || get<NeverType>(subjectType) || get<ErrorType>(subjectType))
-    {
-        return {{}, subjectType};
-    }
-    else if (auto ttv = getMutable<TableType>(subjectType))
-    {
-        if (FFlag::DebugLuauUserDefinedClasses && privateField)
-            return {{}, std::nullopt};
-
-        if (auto prop = ttv->props.find(propName); prop != ttv->props.end())
-        {
-            switch (context)
-            {
-            case ValueContext::RValue:
-                if (auto rt = prop->second.readTy)
-                    return {{}, rt};
-                break;
-            case ValueContext::LValue:
-                if (auto wt = prop->second.writeTy)
-                    return {{}, wt};
-                break;
-            }
-        }
-
-        if (ttv->indexer)
-        {
-            if (isBlocked(ttv->indexer->indexType))
-                return {{ttv->indexer->indexType}, std::nullopt, true};
-
-            // CLI-169235: This is silly but this needs to use the same
-            // logic as `index<_, _>`
-            TypeId fauxLiteral = arena->addType(SingletonType{StringSingleton{propName}});
-            if (fastIsSubtype(fauxLiteral, ttv->indexer->indexType))
-                return {/* blockedTypes */ {}, ttv->indexer->indexResultType, /* isIndex */ true};
-        }
-
-        if (ttv->state == TableState::Free)
-        {
-            TypeId result = freshType(arena, builtinTypes, ttv->scope, Polarity::Mixed);
-            trackInteriorFreeType(ttv->scope, result);
-            switch (context)
-            {
-            case ValueContext::RValue:
-                ttv->props[propName].readTy = result;
-                break;
-            case ValueContext::LValue:
-                if (auto it = ttv->props.find(propName); it != ttv->props.end() && it->second.isReadOnly())
-                {
-                    // We do infer read-only properties, but we do not infer
-                    // separate read and write types.
-                    //
-                    // If we encounter a case where a free table has a read-only
-                    // property that we subsequently sense a write to, we make
-                    // the judgement that the property is read-write and that
-                    // both the read and write types are the same.
-
-                    Property& prop = it->second;
-
-                    prop.writeTy = prop.readTy;
-                    return {{}, *prop.readTy};
-                }
-                else
-                    ttv->props[propName] = Property::rw(result);
-
-                break;
-            }
-            return {{}, result};
-        }
-
-        // If we are in a conditional context, we treat the property as present
-        // and `unknown` because we may be _refining_ a table to include that
-        // property.
-        if (inConditional)
-            return {{}, builtinTypes->unknownType};
-    }
-    else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::LValue)
-    {
-        // TODO __newindex: CLI-199848
-        return lookupTableProp_DEPRECATED(constraint, mt->table, propName, context, inConditional, suppressSimplification, privateField, seen);
-    }
-    else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::RValue)
-    {
-        auto result = lookupTableProp_DEPRECATED(constraint, mt->table, propName, context, inConditional, suppressSimplification, privateField, seen);
-        if (!result.blockedTypes.empty() || result.propType)
-            return result;
-
-        TypeId mtt = follow(mt->metatable);
-
-        if (get<BlockedType>(mtt))
-            return {{mtt}, std::nullopt};
-        else if (auto metatable = get<TableType>(mtt))
-        {
-            auto indexProp = metatable->props.find("__index");
-            if (indexProp == metatable->props.end())
-                return {{}, result.propType};
-
-            // TODO: __index can be an overloaded function.
-
-            // if the property is write-only, then surely we cannot read from it.
-            if (indexProp->second.isWriteOnly())
-                return {{}, builtinTypes->errorType};
-
-            TypeId indexType = follow(*indexProp->second.readTy);
-
-            if (auto ft = get<FunctionType>(indexType))
-            {
-                TypePack rets = extendTypePack(*arena, builtinTypes, ft->retTypes, 1);
-                if (1 == rets.head.size())
-                    return {{}, rets.head[0]};
-                else
-                {
-                    // This should probably be an error: We need the first result of the MT.__index method,
-                    // but it returns 0 values.  See CLI-68672
-                    return {{}, builtinTypes->nilType};
-                }
-            }
-            else
-                return lookupTableProp_DEPRECATED(
-                    constraint, indexType, propName, context, inConditional, suppressSimplification, privateField, seen
-                );
-        }
-        else if (get<MetatableType>(mtt))
-            return lookupTableProp_DEPRECATED(constraint, mtt, propName, context, inConditional, suppressSimplification, privateField, seen);
-    }
-    else if (auto ct = get<ExternType>(subjectType))
-    {
-        if (FFlag::DebugLuauUserDefinedClasses && privateField)
-        {
-            if (const TypeId* propType = lookupPrivateProp(ct, propName))
-                return {{}, *propType, false};
-            return {{}, std::nullopt};
-        }
-
-        if (auto p = lookupExternTypeProp(ct, propName))
-            return {{}, context == ValueContext::RValue ? p->readTy : p->writeTy};
-
-        if (FFlag::DebugLuauUserDefinedClasses)
-        {
-            if (ct->metatable)
-            {
-                if (const TableType* tt = get<TableType>(*ct->metatable))
-                {
-                    // For user-defined classes, the instance metatable holds metamethods (e.g. __add)
-                    // directly in its props rather than under an __index table.
-                    if (auto prop = tt->props.find(propName); prop != tt->props.end())
-                        return {{}, context == ValueContext::RValue ? prop->second.readTy : prop->second.writeTy};
-                }
-            }
-        }
-
-        if (ct->indexer)
-        {
-            return {{}, ct->indexer->indexResultType, /* isIndex = */ true};
-        }
-    }
-    else if (auto pt = get<PrimitiveType>(subjectType); pt && pt->metatable)
-    {
-        const TableType* metatable = get<TableType>(follow(*pt->metatable));
-        LUAU_ASSERT(metatable);
-
-        auto indexProp = metatable->props.find("__index");
-        if (indexProp == metatable->props.end())
-            return {{}, std::nullopt};
-
-        // if the property is write-only, then surely we cannot read from it.
-        if (indexProp->second.isWriteOnly())
-            return {{}, builtinTypes->errorType};
-
-        return lookupTableProp_DEPRECATED(
-            constraint, *indexProp->second.readTy, propName, context, inConditional, suppressSimplification, privateField, seen
-        );
-    }
-    else if (auto ft = get<FreeType>(subjectType))
-    {
-        // If we see a private field access, we just bind to the top object type and give up
-        if (FFlag::DebugLuauUserDefinedClasses && privateField)
-        {
-            unify(constraint, subjectType, builtinTypes->objectType);
-            return {{}, std::nullopt};
-        }
-
-        const TypeId upperBound = follow(ft->upperBound);
-
-        if (get<TableType>(upperBound) || get<PrimitiveType>(upperBound))
-        {
-            TablePropLookupResult res =
-                lookupTableProp_DEPRECATED(constraint, upperBound, propName, context, inConditional, suppressSimplification, privateField, seen);
-            // Here, res.propType is empty if res is a sealed table or a primitive that lacks the property.
-            // When this happens, we still want to add to the upper bound of the type.
-            if (res.propType)
-                return res;
-        }
-
-        NotNull<Scope> scope{ft->scope};
-
-        const TypeId newUpperBound = arena->addType(TableType{TableState::Free, TypeLevel{}, scope});
-
-        trackInteriorFreeType(constraint->scope, newUpperBound);
-
-        TableType* tt = getMutable<TableType>(newUpperBound);
-        LUAU_ASSERT(tt);
-        TypeId propType = freshType(arena, builtinTypes, scope, Polarity::Mixed);
-        trackInteriorFreeType(scope, propType);
-
-        switch (context)
-        {
-        case ValueContext::RValue:
-            tt->props[propName] = Property::readonly(propType);
-            break;
-        case ValueContext::LValue:
-            tt->props[propName] = Property::rw(propType);
-            break;
-        }
-
-        unify(constraint, subjectType, newUpperBound);
-
-        return {{}, propType};
-    }
-    else if (auto utv = get<UnionType>(subjectType))
-    {
-        std::vector<TypeId> blocked;
-        std::set<TypeId> options;
-
-        for (TypeId ty : utv)
-        {
-            auto result = lookupTableProp_DEPRECATED(constraint, ty, propName, context, inConditional, suppressSimplification, privateField, seen);
-            blocked.insert(blocked.end(), result.blockedTypes.begin(), result.blockedTypes.end());
-            if (result.propType)
-                options.insert(*result.propType);
-        }
-
-        if (!blocked.empty())
-            return {std::move(blocked), std::nullopt};
-
-        if (options.empty())
-            return {{}, std::nullopt};
-        else if (options.size() == 1)
-            return {{}, *begin(options)};
-        else if (options.size() == 2 && !suppressSimplification)
-        {
-            TypeId one = *begin(options);
-            TypeId two = *(++begin(options));
-
-            // if we're in an lvalue context, we need the _common_ type here.
-            if (context == ValueContext::LValue)
-                return {{}, simplifyIntersection(constraint->scope, constraint->location, one, two)};
-
-            return {{}, simplifyUnion(constraint->scope, constraint->location, one, two)};
-        }
-        // if we're in an lvalue context, we need the _common_ type here.
-        else if (context == ValueContext::LValue)
-            return {{}, arena->addType(IntersectionType{std::vector<TypeId>(begin(options), end(options))})};
-        else
-            return {{}, arena->addType(UnionType{std::vector<TypeId>(begin(options), end(options))})};
-    }
-    else if (auto itv = get<IntersectionType>(subjectType))
-    {
-        std::vector<TypeId> blocked;
-        std::set<TypeId> options;
-
-        for (TypeId ty : itv)
-        {
-            auto result = lookupTableProp_DEPRECATED(constraint, ty, propName, context, inConditional, suppressSimplification, privateField, seen);
-            blocked.insert(blocked.end(), result.blockedTypes.begin(), result.blockedTypes.end());
-            if (result.propType)
-                options.insert(*result.propType);
-        }
-
-        if (!blocked.empty())
-            return {std::move(blocked), std::nullopt};
-
-        if (options.empty())
-            return {{}, std::nullopt};
-        else if (options.size() == 1)
-            return {{}, *begin(options)};
-        else if (options.size() == 2 && !suppressSimplification)
-        {
-            TypeId one = *begin(options);
-            TypeId two = *(++begin(options));
-            return {{}, simplifyIntersection(constraint->scope, constraint->location, one, two)};
-        }
-        else
-            return {{}, arena->addType(IntersectionType{std::vector<TypeId>(begin(options), end(options))})};
-    }
-    else if (auto pt = get<PrimitiveType>(subjectType))
-    {
-        // if we are in a conditional context, we treat the property as present
-        // and `unknown` because we may be _refining_ a table to include that
-        // property.
-        if (inConditional && pt->type == PrimitiveType::Table)
-            return {{}, builtinTypes->unknownType};
-    }
-
-    return {{}, std::nullopt};
-}
-
 TablePropLookupResult ConstraintSolver::lookupTableProp(
     NotNull<const Constraint> constraint,
     TypeId subjectType,
@@ -3606,17 +3332,15 @@ TablePropLookupResult ConstraintSolver::lookupTableProp(
     ValueContext context,
     bool inConditional,
     bool suppressSimplification,
-    bool privateField
+    const Location* location
 )
 {
-    LUAU_ASSERT(FFlag::LuauNonreentrantLookupTableProp);
-    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !privateField);
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !location);
     DenseHashMap<TypeId, std::optional<std::pair<TypeId, bool>>> cache;
     TypeIds blockedTypes;
 
-    if (auto result = lookupTablePropHelper(
-            constraint, subjectType, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
-        ))
+    if (auto result =
+            lookupTablePropHelper(constraint, subjectType, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location))
     {
         return {blockedTypes.take(), result->first, result->second};
     }
@@ -3634,11 +3358,10 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
     DenseHashMap<TypeId, std::optional<std::pair<TypeId, bool>>>& cache,
     bool inConditional,
     bool suppressSimplification,
-    bool privateField
+    const Location* location
 )
 {
-    LUAU_ASSERT(FFlag::LuauNonreentrantLookupTableProp);
-    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !privateField);
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || location == nullptr);
 
     subjectType = follow(subjectType);
 
@@ -3660,7 +3383,7 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
         }
         else if (auto ttv = getMutable<TableType>(subjectType))
         {
-            if (FFlag::DebugLuauUserDefinedClasses && privateField)
+            if (FFlag::DebugLuauUserDefinedClasses && location != nullptr)
                 return std::nullopt;
 
             if (auto prop = ttv->props.find(propName); prop != ttv->props.end())
@@ -3736,14 +3459,13 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
         {
             // TODO __newindex: CLI-199848
             return lookupTablePropHelper(
-                constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
             );
         }
         else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::RValue)
         {
-            auto result = lookupTablePropHelper(
-                constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
-            );
+            auto result =
+                lookupTablePropHelper(constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location);
             if (result || !blockedTypes.empty())
                 return result;
 
@@ -3782,21 +3504,21 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
                 }
                 else
                     return lookupTablePropHelper(
-                        constraint, indexType, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                        constraint, indexType, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
                     );
             }
             else if (get<MetatableType>(mtt))
             {
                 return lookupTablePropHelper(
-                    constraint, mtt, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                    constraint, mtt, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
                 );
             }
         }
         else if (auto ct = get<ExternType>(subjectType))
         {
-            if (FFlag::DebugLuauUserDefinedClasses && privateField)
+            if (FFlag::DebugLuauUserDefinedClasses && location != nullptr)
             {
-                if (const TypeId* propType = lookupPrivateProp(ct, propName))
+                if (const TypeId* propType = lookupPrivateProp(ct, propName, *location))
                     return {{*propType, false}};
                 return std::nullopt;
             }
@@ -3865,13 +3587,13 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
                 return {{builtinTypes->errorType, false}};
 
             return lookupTablePropHelper(
-                constraint, *indexProp->second.readTy, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                constraint, *indexProp->second.readTy, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
             );
         }
         else if (auto ft = get<FreeType>(subjectType))
         {
             // If we see a private field access, we just bind to the top object type and give up
-            if (FFlag::DebugLuauUserDefinedClasses && privateField)
+            if (FFlag::DebugLuauUserDefinedClasses && location != nullptr)
             {
                 unify(constraint, subjectType, builtinTypes->objectType);
                 return std::nullopt;
@@ -3884,7 +3606,7 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
                 // Here, res is empty if res is a sealed table or a primitive that lacks the property.
                 // When this happens, we still want to add to the upper bound of the type.
                 if (auto res = lookupTablePropHelper(
-                        constraint, upperBound, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                        constraint, upperBound, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
                     ))
                     return res;
             }
@@ -3925,7 +3647,7 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
                 for (TypeId ty : utv)
                 {
                     if (auto res = lookupTablePropHelper(
-                            constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                            constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
                         ))
                     {
                         options.insert(res->first);
@@ -3960,7 +3682,7 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
                 for (TypeId ty : utv)
                 {
                     if (auto res = lookupTablePropHelper(
-                            constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                            constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
                         ))
                     {
                         options.insert(res->first);
@@ -3991,7 +3713,7 @@ std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
             for (TypeId ty : itv)
             {
                 if (auto res = lookupTablePropHelper(
-                        constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, privateField
+                        constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
                     ))
                 {
 

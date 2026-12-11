@@ -26,9 +26,6 @@ LUAU_FASTINTVARIABLE(LuauCodeGenReuseSlotLimit, 64)
 LUAU_FASTINTVARIABLE(LuauCodeGenReuseUdataTagLimit, 64)
 LUAU_FASTINTVARIABLE(LuauCodeGenLiveSlotReuseLimit, 8)
 LUAU_FASTFLAGVARIABLE(DebugLuauAbortingChecks)
-LUAU_FASTFLAGVARIABLE(LuauCodegenForwardSplitStore)
-LUAU_FASTFLAGVARIABLE(LuauCodegenMarkUsed)
-LUAU_FASTFLAG(LuauCodegenUserdataDirect)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
@@ -1856,10 +1853,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
 
                 if (state.tryGetTag(source) == value)
                 {
-                    if (FFlag::LuauCodegenMarkUsed)
-                        state.killStore(block, inst);
-                    else
-                        kill(function, inst);
+                    state.killStore(block, inst);
                 }
                 else
                 {
@@ -1893,10 +1887,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 {
                     if (*prevIdx == OP_B(inst).index)
                     {
-                        if (FFlag::LuauCodegenMarkUsed)
-                            state.killStore(block, inst);
-                        else
-                            kill(function, inst);
+                        state.killStore(block, inst);
                         break;
                     }
                 }
@@ -1914,16 +1905,9 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             if (OP_B(inst).kind == IrOpKind::Constant)
             {
                 if (state.tryGetValue(OP_A(inst)) == OP_B(inst))
-                {
-                    if (FFlag::LuauCodegenMarkUsed)
-                        state.killStore(block, inst);
-                    else
-                        kill(function, inst);
-                }
+                    state.killStore(block, inst);
                 else
-                {
                     state.saveValue(OP_A(inst), OP_B(inst));
-                }
             }
             else
             {
@@ -1931,10 +1915,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 {
                     if (*prevIdx == OP_B(inst).index)
                     {
-                        if (FFlag::LuauCodegenMarkUsed)
-                            state.killStore(block, inst);
-                        else
-                            kill(function, inst);
+                        state.killStore(block, inst);
                         break;
                     }
                 }
@@ -1955,10 +1936,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             {
                 if (state.tryGetValue(OP_A(inst)) == OP_B(inst))
                 {
-                    if (FFlag::LuauCodegenMarkUsed)
-                        state.killStore(block, inst);
-                    else
-                        kill(function, inst);
+                    state.killStore(block, inst);
                 }
                 else
                 {
@@ -1971,10 +1949,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 {
                     if (*prevIdx == OP_B(inst).index)
                     {
-                        if (FFlag::LuauCodegenMarkUsed)
-                            state.killStore(block, inst);
-                        else
-                            kill(function, inst);
+                        state.killStore(block, inst);
                         break;
                     }
                 }
@@ -2009,10 +1984,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                     {
                         if (*prevIdx == OP_B(inst).index)
                         {
-                            if (FFlag::LuauCodegenMarkUsed)
-                                state.killStore(block, inst);
-                            else
-                                kill(function, inst);
+                            state.killStore(block, inst);
                             break;
                         }
                     }
@@ -2103,8 +2075,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             if (OP_C(inst).kind == IrOpKind::Constant)
                 state.saveValue(OP_A(inst), OP_C(inst));
 
-            if (FFlag::LuauCodegenForwardSplitStore)
-                state.forwardVmRegSplitStoreToLoad(inst);
+            state.forwardVmRegSplitStoreToLoad(inst);
         }
         else
         {
@@ -2831,7 +2802,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 if (rhs.cmd == IrCmd::LOAD_POINTER && OP_A(rhs).kind == IrOpKind::VmConst)
                 {
                     TValue name = function.proto->k[vmConstOp(OP_A(rhs))];
-                    CODEGEN_ASSERT(name.tt == LUA_TSTRING);
+                    CODEGEN_ASSERT(ttype(&name) == LUA_TSTRING);
                     std::string_view nameStr{svalue(&name), tsvalue(&name)->len};
 
                     if (int tag = tryGetTagForTypename(nameStr, lhs.cmd == IrCmd::GET_TYPEOF); tag != 0xff)
@@ -2865,7 +2836,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 if (rhs.cmd == IrCmd::LOAD_POINTER && OP_A(rhs).kind == IrOpKind::VmConst)
                 {
                     TValue name = function.proto->k[vmConstOp(OP_A(rhs))];
-                    CODEGEN_ASSERT(name.tt == LUA_TSTRING);
+                    CODEGEN_ASSERT(ttype(&name) == LUA_TSTRING);
                     std::string_view nameStr{svalue(&name), tsvalue(&name)->len};
 
                     if (int tag = tryGetTagForTypename(nameStr, lhs.cmd == IrCmd::GET_TYPEOF); tag != 0xff)
@@ -3248,35 +3219,45 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
 
     case IrCmd::INVOKE_LIBM:
+    case IrCmd::CALL_ATOMIC_NOGC_NUM:
+    case IrCmd::CALL_ATOMIC_NOGC_INT:
         state.substituteOrRecord(inst, index);
+        break;
+
+    case IrCmd::CALL_ATOMIC_GC:
+    case IrCmd::CALL_ATOMIC_GC_GATED:
+        state.invalidate(OP_C(inst));
+        state.invalidateHeapTableData();
+        break;
+
+    case IrCmd::CALL_ATOMIC_NOGC_VEC:
+        state.invalidate(OP_C(inst));
+        break;
+
+    case IrCmd::CALL_ATOMIC_NOGC_BOXED:
+        // Only writes the freshly allocated userdata
         break;
 
     case IrCmd::MARK_USED:
     {
-        if (FFlag::LuauCodegenMarkUsed)
-        {
-            int startReg = vmRegOp(OP_A(inst));
-            int count = function.intOp(OP_B(inst));
+        int startReg = vmRegOp(OP_A(inst));
+        int count = function.intOp(OP_B(inst));
 
-            int end = count == -1 ? state.maxReg : std::min(startReg + count - 1, state.maxReg);
+        int end = count == -1 ? state.maxReg : std::min(startReg + count - 1, state.maxReg);
 
-            for (int i = startReg; i <= end; i++)
-                state.markedDead.reset(i);
-        }
+        for (int i = startReg; i <= end; i++)
+            state.markedDead.reset(i);
         break;
     }
     case IrCmd::MARK_DEAD:
     {
-        if (FFlag::LuauCodegenMarkUsed)
-        {
-            int startReg = vmRegOp(OP_A(inst));
-            int count = function.intOp(OP_B(inst));
+        int startReg = vmRegOp(OP_A(inst));
+        int count = function.intOp(OP_B(inst));
 
-            int end = count == -1 ? state.maxReg : std::min(startReg + count - 1, state.maxReg);
+        int end = count == -1 ? state.maxReg : std::min(startReg + count - 1, state.maxReg);
 
-            for (int i = startReg; i <= end; i++)
-                state.markedDead.set(i);
-        }
+        for (int i = startReg; i <= end; i++)
+            state.markedDead.set(i);
         break;
     }
 
@@ -3728,7 +3709,7 @@ static bool includeBlockInLinearPath(IrFunction& function, const IrBlock& block)
         if (inst.cmd == IrCmd::INVOKE_FASTPCALL)
             return false;
 
-        if (FFlag::LuauCodegenUserdataDirect && inst.cmd == IrCmd::INVOKE_NAMECALL)
+        if (inst.cmd == IrCmd::INVOKE_NAMECALL)
             return false;
     }
 

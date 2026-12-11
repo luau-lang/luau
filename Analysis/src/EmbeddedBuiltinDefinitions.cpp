@@ -5,10 +5,10 @@
 #include <string>
 #include <string_view>
 
-LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
-LUAU_FASTFLAG(DebugLuauBufferVectorLibrary)
+LUAU_FASTFLAG(LuauBufferVectorLibrary)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAGVARIABLE(LuauEZAddBuiltins)
+LUAU_FASTFLAGVARIABLE(LuauNarrowSelectSignature)
 
 namespace Luau
 {
@@ -467,13 +467,13 @@ std::string getBuiltinDefinitionSource()
         result += kBuiltinDefinitionDebugSrc;
         result += kBuiltinDefinitionUtf8Src;
         result += kBuiltinDefinitionBufferSrcPrefix;
-        if (FFlag::DebugLuauBufferVectorLibrary)
+        if (FFlag::LuauBufferVectorLibrary)
             result += kBuiltinDefinitionBufferVectorSrc;
         result += kBuiltinDefinitionBufferSrcSuffix;
 
         result += kBuiltinDefinitionVectorSrc;
 
-        if (FFlag::DebugLuauUserDefinedClasses && FFlag::LuauAllowGlobalDeclarationToBeCalledClass)
+        if (FFlag::DebugLuauUserDefinedClasses)
         {
             result += kBuiltinDefinitionClassSrc;
         }
@@ -604,7 +604,12 @@ static void buildBaseDefinitions(TypeDefBuilder& builder)
     builder.declareFunction(
         "xpcall", {"E", "A...", "R1...", "R2..."}, {{"f", "(A...) -> R1..."}, {"err", "(E) -> R2..."}, {"...", "A..."}}, "(boolean, R1...)"
     );
-    builder.declareFunction("select", {"A..."}, {{"i", "string | number"}, {"...", "A..."}}, "...any");
+    builder.declareFunction(
+        "select",
+        {"A..."},
+        {{"i", FFlag::LuauNarrowSelectSignature ? "number | \"#\"" : "string | number"}, {"...", "A..."}},
+        "...any"
+    );
     builder.declareCheckedFunction("newproxy", {{"mt", "boolean?"}}, "any");
     builder.declareFunction("unpack", {"V"}, {{"tab", "{V}"}, {"i", "number?"}, {"j", "number?"}}, "...V");
 }
@@ -786,7 +791,7 @@ static void buildBufferDefinitions(TypeDefBuilder& builder)
     table.registerProp("readu32", "@checked (b: buffer, offset: number) -> number");
     table.registerProp("readf32", "@checked (b: buffer, offset: number) -> number");
     table.registerProp("readf64", "@checked (b: buffer, offset: number) -> number");
-    if (FFlag::DebugLuauBufferVectorLibrary)
+    if (FFlag::LuauBufferVectorLibrary)
     {
         table.registerProp("readvectorf32x2", "@checked (b: buffer, offset: number) -> vector");
         table.registerProp("readvectorf32x3", "@checked (b: buffer, offset: number) -> vector");
@@ -840,7 +845,7 @@ end
 
 static void buildClassDefinitions(TypeDefBuilder& builder)
 {
-    if (FFlag::DebugLuauUserDefinedClasses && FFlag::LuauAllowGlobalDeclarationToBeCalledClass)
+    if (FFlag::DebugLuauUserDefinedClasses)
     {
         TableLikeDefinition table = builder.declareTablePartial("class");
         table.registerProp("isinstance", "@checked (o: unknown, c: class) -> boolean");

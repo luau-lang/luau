@@ -1,0 +1,29 @@
+[flags-on]
+strict = '''
+./analysis/classes/index_class_object_reads_inherited_methods.luau(28,27): TypeError: Property '"baseField"' does not exist on type 'Derived'
+_luau_print (24, 12): () -> boolean
+
+_luau_print (25, 18): () -> string
+
+_luau_print (26, 17): () -> string
+
+_luau_print (27, 14): index<Derived, "baseField">
+
+'''
+nonstrict = ""
+runtime = ""
+
+[flags-off]
+strict = '''
+./analysis/classes/index_class_object_reads_inherited_methods.luau(28,27): TypeError: Property '"baseField"' does not exist on type 'Derived'
+_luau_print (24, 12): () -> boolean
+
+_luau_print (25, 18): () -> string
+
+_luau_print (26, 17): () -> string
+
+_luau_print (27, 14): index<Derived, "baseField">
+
+'''
+nonstrict = ""
+runtime = ""

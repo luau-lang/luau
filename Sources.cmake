@@ -253,6 +253,7 @@ target_sources(Luau.Analysis PRIVATE
     Analysis/include/Luau/NonStrictTypeChecker.h
     Analysis/include/Luau/Normalize.h
     Analysis/include/Luau/OverloadResolver.h
+    Analysis/include/Luau/OrderedDenseHashMap.h
     Analysis/include/Luau/Polarity.h
     Analysis/include/Luau/Predicate.h
     Analysis/include/Luau/Quantify.h
@@ -537,6 +538,7 @@ if(TARGET Luau.UnitTest)
         tests/NonStrictTypeChecker.test.cpp
         tests/Normalize.test.cpp
         tests/NotNull.test.cpp
+        tests/OrderedDenseHashMap.test.cpp
         tests/OverloadResolver.test.cpp
         tests/Parser.test.cpp
         tests/PrettyPrinter.test.cpp

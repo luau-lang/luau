@@ -1,0 +1,26 @@
+[flags-on]
+strict = '''
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau(3,20): TypeError: Expected this to be 'string', but got 'T<number>'
+'''
+nonstrict = ""
+runtime = '''
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau:3: attempt to index nil with 'm'
+stacktrace:
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau:3
+'''
+
+[flags-off]
+strict = '''
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau(1,30): TypeError: Code is too complex to typecheck! Consider simplifying the code around this area
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau(1,1): TypeError: Type inference failed to complete, you may see some confusing types and type errors.
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau(3,20): TypeError: Expected this to be 'string', but got 'T<number>'
+'''
+nonstrict = '''
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau(1,30): TypeError: Code is too complex to typecheck! Consider simplifying the code around this area
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau(1,1): TypeError: Type inference failed to complete, you may see some confusing types and type errors.
+'''
+runtime = '''
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau:3: attempt to index nil with 'm'
+stacktrace:
+./analysis/type-aliases/recursive_alias_omitting_pack_argument.luau:3
+'''

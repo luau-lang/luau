@@ -20,9 +20,6 @@ LUAU_DYNAMIC_FASTFLAG(DebugLuauReportReturnTypeVariadicWithTypeSuffix)
 LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauNoInline)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
-
-LUAU_FASTFLAG(LuauSingleTypeOptionalPackReturnsAttributeParens)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(LuauTypeGroupInTypeArgumentsLocation)
@@ -2130,8 +2127,6 @@ TEST_CASE_FIXTURE(Fixture, "parse_declarations")
 
 TEST_CASE_FIXTURE(Fixture, "parse_global_declaration_called_class")
 {
-    ScopedFastFlag sff{FFlag::LuauAllowGlobalDeclarationToBeCalledClass, true};
-
     AstStatBlock* stat = parseEx(R"(
         declare class: { x: number }
     )")
@@ -2147,10 +2142,8 @@ TEST_CASE_FIXTURE(Fixture, "parse_global_declaration_called_class")
     CHECK(global->type->is<AstTypeTable>());
 }
 
-TEST_CASE_FIXTURE(Fixture, "parse_class_declarations_unaffected_by_global_flag")
+TEST_CASE_FIXTURE(Fixture, "parse_extern_type_declaration")
 {
-    ScopedFastFlag sff{FFlag::LuauAllowGlobalDeclarationToBeCalledClass, true};
-
     AstStatBlock* stat = parseEx(R"(
         declare extern type Foo with
             prop: number
@@ -2935,8 +2928,6 @@ TEST_CASE_FIXTURE(Fixture, "parse_nested_ast_type_group")
 
 TEST_CASE_FIXTURE(Fixture, "parse_return_type_ast_type_pack_explicit")
 {
-    ScopedFastFlag sff{FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens, true};
-
     AstStatBlock* stat = parse(R"(
         type Foo = () -> (string)
     )");
@@ -4971,8 +4962,6 @@ TEST_CASE_FIXTURE(Fixture, "type_group_with_cst")
 
 TEST_CASE_FIXTURE(Fixture, "type_pack_explicit_with_cst")
 {
-    ScopedFastFlag sff{FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens, true};
-
     ParseOptions parseOptions;
     parseOptions.storeCstData = true;
 
@@ -5079,7 +5068,6 @@ TEST_CASE_FIXTURE(Fixture, "type_group_in_explicit_type_arguments_location_inclu
 
 TEST_CASE_FIXTURE(Fixture, "optional_return_type_pack_with_cst_func_return")
 {
-    ScopedFastFlag sff2{FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens, true};
     ParseOptions parseOptions;
     parseOptions.storeCstData = true;
 

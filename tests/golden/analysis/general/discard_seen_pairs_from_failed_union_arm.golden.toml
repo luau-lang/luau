@@ -1,0 +1,14 @@
+[flags-on]
+strict = ""
+nonstrict = ""
+runtime = ""
+
+[flags-off]
+strict = '''
+./analysis/general/discard_seen_pairs_from_failed_union_arm.luau(18,53): TypeError: Expected this to be
+	'(number) -> ((Input) -> (Input, number)) | ((Input) -> (Rejected, number)) | ((Input) -> (Wrapped, string))'
+but got
+	'<T>(T) -> (Input) -> (Input, T)'
+'''
+nonstrict = ""
+runtime = ""

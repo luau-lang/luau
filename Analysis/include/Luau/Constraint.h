@@ -214,7 +214,7 @@ struct AssignPropConstraint
     // dispatched.
     bool decrementPropCount = false;
 
-    // Is this for an access to a private field of a user deifned class?
+    // Is this for an access to a private field of a user defined class?
     // Used to propagate the type of the private field to lhsType
     // lhsType may be bound to the top object type if this is free
     bool privateField = false;

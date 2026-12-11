@@ -870,4 +870,18 @@ do
     assert(all[3][1] == "cancelled")
 end
 
+do
+    local values = table.create(maxcstack - 1, 2)
+
+    local co = coroutine.create(function(...) return 1, ... end)
+    local s, r = pcall(coroutine.resume, co, table.unpack(values))
+    assert(not s)
+    assert(string.find(r, "too many results to resume"))
+
+    local wrapped = coroutine.wrap(function(...) return 1, 2, ... end)
+    local s, r = pcall(wrapped, table.unpack(values))
+    assert(not s)
+    assert(string.find(r, "too many results to resume"))
+end
+
 return 'OK'

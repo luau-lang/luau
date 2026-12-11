@@ -20,7 +20,6 @@
 #include <string.h>
 
 LUAU_FASTFLAG(LuauGcTraceUdata)
-LUAU_FASTFLAG(LuauLoadExplicitGcDisable)
 LUAU_FASTFLAG(LuauSaltedInterningTable)
 
 /*
@@ -1413,7 +1412,7 @@ int lua_gc(lua_State* L, int what, int data)
     }
     case LUA_GCCOLLECT:
     {
-        if (FFlag::LuauLoadExplicitGcDisable && g->gcdisabled != 0)
+        if (g->gcdisabled != 0)
             break;
 
         luaC_fullgc(L);
@@ -1437,7 +1436,7 @@ int lua_gc(lua_State* L, int what, int data)
     }
     case LUA_GCSTEP:
     {
-        if (FFlag::LuauLoadExplicitGcDisable && g->gcdisabled != 0)
+        if (g->gcdisabled != 0)
             break;
 
         size_t amount = (cast_to(size_t, data) << 10);

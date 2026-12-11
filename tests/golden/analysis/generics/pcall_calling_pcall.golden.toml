@@ -1,0 +1,11 @@
+[flags-on]
+strict = '''
+./analysis/generics/pcall_calling_pcall.luau(1,1): TypeError: Argument count mismatch. Function expects 2 arguments, but only 1 is specified
+'''
+nonstrict = ""
+runtime = ""
+
+[flags-off]
+strict = ""
+nonstrict = ""
+runtime = ""

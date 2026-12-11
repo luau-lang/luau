@@ -7,8 +7,6 @@
 
 #include <optional>
 
-LUAU_FASTFLAG(LuauCodegenCmpAnySideEffecting)
-
 namespace Luau
 {
 namespace CodeGen
@@ -126,10 +124,11 @@ inline bool isPseudo(IrCmd cmd)
 
 inline bool hasSideEffects(IrCmd cmd)
 {
-    if (cmd == IrCmd::INVOKE_FASTCALL)
+    // Return a value but also write VM registers
+    if (cmd == IrCmd::INVOKE_FASTCALL || cmd == IrCmd::CALL_ATOMIC_GC_GATED)
         return true;
 
-    if (FFlag::LuauCodegenCmpAnySideEffecting && cmd == IrCmd::CMP_ANY)
+    if (cmd == IrCmd::CMP_ANY)
         return true;
 
     if (isPseudo(cmd))

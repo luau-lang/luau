@@ -1,0 +1,23 @@
+[flags-on]
+strict = '''
+./analysis/generics/discard_bounds_from_failed_union_arm.luau(13,50): TypeError: Expected this to be
+	'(boolean) -> ((number) -> (number, "ok")) | ((string) -> (string, "bad"))'
+but got
+	'<T>(T) -> (T) -> (T, "ok")'
+'''
+nonstrict = ""
+runtime = ""
+
+[flags-off]
+strict = '''
+./analysis/generics/discard_bounds_from_failed_union_arm.luau(12,50): TypeError: Expected this to be
+	'(number) -> ((number) -> (number, "ok")) | ((string) -> (string, "bad"))'
+but got
+	'<T>(T) -> (T) -> (T, "ok")'
+./analysis/generics/discard_bounds_from_failed_union_arm.luau(13,50): TypeError: Expected this to be
+	'(boolean) -> ((number) -> (number, "ok")) | ((string) -> (string, "bad"))'
+but got
+	'<T>(T) -> (T) -> (T, "ok")'
+'''
+nonstrict = ""
+runtime = ""

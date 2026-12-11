@@ -441,6 +441,14 @@ public:
         queue_size++;
     }
 
+    template <typename Iterator>
+    void push_back(Iterator begin, Iterator end)
+    {
+        reserve(std::distance(begin, end));
+        for (; begin != end; ++begin)
+            push_back(*begin);
+    }
+
     template<typename... Args>
     T& emplace_back(Args&&... args)
     {

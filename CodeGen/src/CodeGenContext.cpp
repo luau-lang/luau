@@ -1487,5 +1487,35 @@ void enableRuntimeCompilation(lua_State* L, const CompilationOptions& options, b
     }
 }
 
+bool promoteFunctionNow(lua_State* L, int idx)
+{
+    if (!lua_isLfunction(L, idx))
+        return false;
+
+    BaseCodeGenContext* codeGenContext = getCodeGenContext(L);
+    if (codeGenContext == nullptr)
+        return false;
+
+    VmCodeGenData& vmData = codeGenContext->getVmData(L->global->mainthread);
+    if (!vmData.runtimeRebuildEnabled)
+        return false;
+
+    // The newest rebuild is the one that runs
+    Proto* proto = clvalue(luaA_toobject(L, idx))->l.p;
+    while (proto->optimized != nullptr)
+        proto = proto->optimized;
+
+    // Same locks as examineFunction, but no hit threshold
+    if (proto->funid != 0 && (proto->execflags & (PEF_DEBUGLOCKED | PEF_EXECLOCKED)) == 0)
+    {
+        vmData.protosToRebuild.insert(proto);
+        commitFunctions(L->global->mainthread);
+    }
+
+    while (proto->optimized != nullptr)
+        proto = proto->optimized;
+    return proto->execdata != nullptr;
+}
+
 } // namespace CodeGen
 } // namespace Luau
