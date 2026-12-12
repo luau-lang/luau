@@ -794,6 +794,9 @@ private:
         if (local->name.value[0] == '_')
             return;
 
+        if (local->isExported)
+            return;
+
         if (info.function)
             emitWarning(
                 *context,

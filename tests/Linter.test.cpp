@@ -11,6 +11,8 @@ LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(LuauDoesCallErrorUnwrapsGroups)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(LuauExportValueSyntax)
+LUAU_FASTFLAG(LuauExportValueTypecheck)
 
 using namespace Luau;
 
@@ -425,6 +427,26 @@ return foo()
     REQUIRE(2 == result.warnings.size());
     CHECK_EQ(result.warnings[0].text, "Function 'bar' is never used; prefix with '_' to silence");
     CHECK_EQ(result.warnings[1].text, "Function 'qux' is never used; prefix with '_' to silence");
+}
+
+TEST_CASE_FIXTURE(Fixture, "ExportedValuesAreNotUnused")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::LuauExportValueTypecheck, true},
+    };
+
+    LintResult result = lint(R"(
+export const exportedConst = 5
+export local exportedLocal = 10
+export function exportedFunction()
+end
+
+local notExported = 1
+)");
+
+    REQUIRE(1 == result.warnings.size());
+    CHECK_EQ(result.warnings[0].text, "Variable 'notExported' is never used; prefix with '_' to silence");
 }
 
 TEST_CASE_FIXTURE(Fixture, "UnreachableCodeBasic")
