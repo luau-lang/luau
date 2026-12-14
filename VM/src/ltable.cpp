@@ -51,6 +51,8 @@ static_assert(TKey{{NULL}, {0}, LUA_TDEADKEY, 0}.tt == LUA_TDEADKEY, "not enough
 static_assert(TKey{{NULL}, {0}, LUA_TNIL, MAXSIZE - 1}.next == MAXSIZE - 1, "not enough bits for next");
 static_assert(TKey{{NULL}, {0}, LUA_TNIL, -(MAXSIZE - 1)}.next == -(MAXSIZE - 1), "not enough bits for next");
 
+static_assert(LUA_TNIL == 0, "luaH_clear expects LUA_TNIL to be 0");
+
 // empty hash data points to dummynode so that we can always dereference it
 const LuaNode luaH_dummynode = {
     {{NULL}, {0}, LUA_TNIL},   // value
@@ -1268,7 +1270,6 @@ void luaH_clear(LuaTable* tt)
     {
         if (tt->sizearray > 0)
         {
-            static_assert(LUA_TNIL == 0, "LUA_TNIL must be 0 for memset");
             memset(tt->array, 0, sizeof(TValue) * tt->sizearray);
         }
     }
@@ -1287,12 +1288,20 @@ void luaH_clear(LuaTable* tt)
     {
         int size = sizenode(tt);
         tt->lastfree = size;
-        for (int i = 0; i < size; ++i)
+
+        if (FFlag::LuauFastTableClear)
         {
-            LuaNode* n = gnode(tt, i);
-            setnilvalue(gkey(n));
-            setnilvalue(gval(n));
-            gnext(n) = 0;
+            memset(tt->node, 0, sizeof(LuaNode) * size);
+        }
+        else
+        {
+            for (int i = 0; i < size; ++i)
+            {
+                LuaNode* n = gnode(tt, i);
+                setnilvalue(gkey(n));
+                setnilvalue(gval(n));
+                gnext(n) = 0;
+            }
         }
     }
 
