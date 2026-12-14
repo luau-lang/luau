@@ -42,6 +42,8 @@
 #define MAXBITS 26
 #define MAXSIZE (1 << MAXBITS)
 
+LUAU_FASTFLAGVARIABLE(LuauFastTableClear)
+
 static_assert(offsetof(LuaNode, val) == 0, "Unexpected Node memory layout, pointer cast in gval2slot is incorrect");
 
 // TKey is bitpacked for memory efficiency so we need to validate bit counts for worst case
@@ -1262,9 +1264,20 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
 void luaH_clear(LuaTable* tt)
 {
     // clear array part
-    for (int i = 0; i < tt->sizearray; ++i)
+    if (FFlag::LuauFastTableClear)
     {
-        setnilvalue(&tt->array[i]);
+        if (tt->sizearray > 0)
+        {
+            static_assert(LUA_TNIL == 0, "LUA_TNIL must be 0 for memset");
+            memset(tt->array, 0, sizeof(TValue) * tt->sizearray);
+        }
+    }
+    else
+    {
+        for (int i = 0; i < tt->sizearray; ++i)
+        {
+            setnilvalue(&tt->array[i]);
+        }
     }
 
     maybesetaboundary(tt, 0);
