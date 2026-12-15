@@ -12,12 +12,10 @@
 
 #include <limits.h>
 
-LUAU_FASTFLAG(LuauCodegenForwardSplitStore)
 LUAU_FASTFLAG(DebugLuauAbortingChecks)
 LUAU_FASTFLAG(LuauCodegenSinkConstantLoads)
-LUAU_FASTFLAG(LuauCodegenCmpAnySideEffecting)
+LUAU_FASTFLAG(LuauCodegenIterativeKill)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
-LUAU_FASTFLAG(LuauCodegenX64ConflictCheck)
 LUAU_FASTFLAG(LuauCodegenExitSyncExpectedTag)
 
 using namespace Luau::CodeGen;
@@ -332,8 +330,6 @@ bb_2:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "FinalX64OptNoInlineAcrossStore")
 {
-    ScopedFastFlag luauCodegenX64ConflictCheck{FFlag::LuauCodegenX64ConflictCheck, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.fallbackBlock(0u);
 
@@ -3435,8 +3431,6 @@ bb_4:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "ForwardSplitStore1")
 {
-    ScopedFastFlag luauCodegenForwardSplitStore{FFlag::LuauCodegenForwardSplitStore, true};
-
     build.beginBlock(build.block(IrBlockKind::Internal));
 
     IrOp number = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
@@ -3460,8 +3454,6 @@ bb_0:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "ForwardSplitStore2")
 {
-    ScopedFastFlag luauCodegenForwardSplitStore{FFlag::LuauCodegenForwardSplitStore, true};
-
     IrOp entry = build.block(IrBlockKind::Internal);
     IrOp fallback = build.fallbackBlock(0);
     IrOp fallback2 = build.fallbackBlock(1);
@@ -7520,8 +7512,6 @@ bb_3:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "DseCmpAnySideEffects")
 {
-    ScopedFastFlag luauCodegenCmpAnySideEffecting{FFlag::LuauCodegenCmpAnySideEffecting, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -8254,6 +8244,78 @@ bb_0:
    RETURN R1, 2i
 
 )");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "kill_large_dead_block_chain")
+{
+    ScopedFastFlag luauCodegenIterativeKill{FFlag::LuauCodegenIterativeKill, true};
+    constexpr uint32_t kBlockCount = 4096;
+
+    for (uint32_t i = 0; i < kBlockCount; i++)
+        build.block(IrBlockKind::Internal);
+
+    for (uint32_t i = 0; i < kBlockCount; i++)
+    {
+        build.beginBlock({IrOpKind::Block, i});
+
+        if (i + 1 < kBlockCount)
+            build.inst(IrCmd::JUMP, {IrOpKind::Block, i + 1});
+        else
+            build.inst(IrCmd::RETURN, build.constUint(0));
+    }
+
+    updateUseCounts(build.function);
+    kill(build.function, build.function.instructions[build.function.blocks[0].finish]);
+
+    CHECK(build.function.blocks[0].kind == IrBlockKind::Internal);
+    CHECK(build.function.blocks[0].start == 0);
+    CHECK(build.function.blocks[0].finish == 0);
+
+    for (uint32_t i = 1; i < kBlockCount; i++)
+    {
+        CAPTURE(i);
+        CHECK(build.function.blocks[i].kind == IrBlockKind::Dead);
+        CHECK(build.function.blocks[i].useCount == 0);
+        CHECK(build.function.blocks[i].start == ~0u);
+        CHECK(build.function.blocks[i].finish == ~0u);
+    }
+
+    for (const IrInst& inst : build.function.instructions)
+    {
+        CHECK(inst.cmd == IrCmd::NOP);
+        CHECK(inst.useCount == 0);
+        CHECK(inst.ops.empty());
+    }
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "kill_large_instruction_chain")
+{
+    ScopedFastFlag luauCodegenIterativeKill{FFlag::LuauCodegenIterativeKill, true};
+    constexpr uint32_t kInstCount = 4096;
+
+    build.beginBlock(build.block(IrBlockKind::Internal));
+    IrOp value = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+
+    for (uint32_t i = 1; i < kInstCount; i++)
+        value = build.inst(IrCmd::ADD_NUM, value, value);
+
+    IrOp ret = build.inst(IrCmd::RETURN, build.constUint(0));
+    updateUseCounts(build.function);
+    addUse(build.function, value);
+    removeUse(build.function, value);
+
+    for (uint32_t i = 0; i < kInstCount; i++)
+    {
+        CAPTURE(i);
+        const IrInst& inst = build.function.instructions[i];
+        CHECK(inst.cmd == IrCmd::NOP);
+        CHECK(inst.useCount == 0);
+        CHECK(inst.ops.empty());
+    }
+
+    CHECK(build.function.instOp(ret).cmd == IrCmd::RETURN);
+    CHECK(build.function.blocks[0].kind == IrBlockKind::Internal);
+    CHECK(build.function.blocks[0].finish == uint32_t(ret.index));
 }
 
 TEST_SUITE_END();

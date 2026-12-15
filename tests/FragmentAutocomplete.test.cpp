@@ -24,13 +24,13 @@ LUAU_FASTINT(LuauParseErrorLimit)
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
 LUAU_FASTFLAG(LuauAutocompleteIfSlurpsCond)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAG(LuauAutocompleteTypesGlobals)
 
 static std::optional<AutocompleteEntryMap> nullCallback(std::string tag, std::optional<const ExternType*> ptr, std::optional<std::string> contents)
 {
@@ -5531,10 +5531,7 @@ end
 
 TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "isinstance_refines_for_autocomplete")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::DebugLuauUserDefinedClasses, true},
-        {FFlag::LuauAllowGlobalDeclarationToBeCalledClass, true},
-    };
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
 
     const std::string source = R"(
 class Point
@@ -5608,6 +5605,154 @@ TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "fragment_ac_on_nonexistent_table
         {
             REQUIRE(frag.result);
             CHECK(frag.result->acResults.entryMap.count("Animator"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "type_function_types_library_members")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteTypesGlobals, true};
+
+    const std::string source = R"(
+type function test(t: type)
+    return types
+end
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return types.@1
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("singleton"), 1);
+            CHECK_EQ(frag.result->acResults.entryMap.count("unionof"), 1);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "type_function_types_library_members_typed_fresh")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteTypesGlobals, true};
+
+    const std::string source = R"(
+type function test(t: type)
+    return
+end
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return types.@1
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("singleton"), 1);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "type_function_types_global")
+{
+    const std::string source = R"(
+type function test(t: type)
+    return
+end
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return typ@1
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("types"), 1);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "types_global_not_suggested_outside_type_function")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteTypesGlobals, true};
+
+    const std::string source = R"(
+type function test(t: type)
+    return types.number
+end
+
+local x =
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return types.number
+end
+
+local x = typ@1
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("types"), 0);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "types_library_members_not_suggested_outside_type_function")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteTypesGlobals, true};
+
+    const std::string source = R"(
+type function test(t: type)
+    return types.number
+end
+
+local x = types
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return types.number
+end
+
+local x = types.@1
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("singleton"), 0);
+            CHECK_EQ(frag.result->acResults.entryMap.count("unionof"), 0);
         }
     );
 }

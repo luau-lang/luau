@@ -139,6 +139,10 @@ void setUserdataRemapper(lua_State* L, void* context, UserdataRemapperCallback c
 // 'userdataTypes' in options has to survive until all VMs using target CodeGenContext are closed
 void enableRuntimeCompilation(lua_State* L, const CompilationOptions& options, bool promoteVmFunctions);
 
+// Promotes the Luau function at 'idx' (not its children), or rebuilds it with the runtime feedback recorded so far.
+// Requires enableRuntimeCompilation. Returns whether the function has native code.
+bool promoteFunctionNow(lua_State* L, int idx);
+
 using ModuleId = std::array<uint8_t, 16>;
 
 // Builds target function and all inner functions

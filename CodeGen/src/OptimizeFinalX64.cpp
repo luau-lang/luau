@@ -6,8 +6,7 @@
 
 #include <utility>
 
-LUAU_FASTFLAGVARIABLE(LuauCodegenX64ConflictCheck)
-LUAU_FLAGVERSION(LuauCodegenX64ConflictCheck, 2)
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 
 // x64 assembly allows memory operands, but IR separates loads from uses
 // To improve final x64 lowering, we try to 'inline' single-use register/constant loads into some of our instructions
@@ -123,12 +122,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& tag = function.instOp(OP_A(inst));
 
                 if (tag.useCount == 1 && tag.cmd == IrCmd::LOAD_TAG && (OP_A(tag).kind == IrOpKind::VmReg || OP_A(tag).kind == IrOpKind::VmConst))
-                {
-                    if (FFlag::LuauCodegenX64ConflictCheck)
-                        replaceIfNoConflicts(function, tag, block, index, OP_A(inst), OP_A(tag));
-                    else
-                        replace(function, OP_A(inst), OP_A(tag));
-                }
+                    replaceIfNoConflicts(function, tag, block, index, OP_A(inst), OP_A(tag));
             }
             break;
         }
@@ -139,12 +133,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& tag = function.instOp(OP_A(inst));
 
                 if (tag.useCount == 1 && tag.cmd == IrCmd::LOAD_TAG && (OP_A(tag).kind == IrOpKind::VmReg || OP_A(tag).kind == IrOpKind::VmConst))
-                {
-                    if (FFlag::LuauCodegenX64ConflictCheck)
-                        replaceIfNoConflicts(function, tag, block, index, OP_A(inst), OP_A(tag));
-                    else
-                        replace(function, OP_A(inst), OP_A(tag));
-                }
+                    replaceIfNoConflicts(function, tag, block, index, OP_A(inst), OP_A(tag));
             }
 
             if (OP_B(inst).kind == IrOpKind::Inst)
@@ -152,12 +141,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& value = function.instOp(OP_B(inst));
 
                 if (value.useCount == 1 && value.cmd == IrCmd::LOAD_INT)
-                {
-                    if (FFlag::LuauCodegenX64ConflictCheck)
-                        replaceIfNoConflicts(function, value, block, index, OP_B(inst), OP_A(value));
-                    else
-                        replace(function, OP_B(inst), OP_A(value));
-                }
+                    replaceIfNoConflicts(function, value, block, index, OP_B(inst), OP_A(value));
             }
             break;
         }
@@ -175,12 +159,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& rhs = function.instOp(OP_B(inst));
 
                 if (rhs.useCount == 1 && rhs.cmd == IrCmd::LOAD_DOUBLE && (OP_A(rhs).kind == IrOpKind::VmReg || OP_A(rhs).kind == IrOpKind::VmConst))
-                {
-                    if (FFlag::LuauCodegenX64ConflictCheck)
-                        replaceIfNoConflicts(function, rhs, block, index, OP_B(inst), OP_A(rhs));
-                    else
-                        replace(function, OP_B(inst), OP_A(rhs));
-                }
+                    replaceIfNoConflicts(function, rhs, block, index, OP_B(inst), OP_A(rhs));
             }
             break;
         }
@@ -192,10 +171,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
 
                 if (tagA.useCount == 1 && tagA.cmd == IrCmd::LOAD_TAG && (OP_A(tagA).kind == IrOpKind::VmReg || OP_A(tagA).kind == IrOpKind::VmConst))
                 {
-                    if (FFlag::LuauCodegenX64ConflictCheck)
-                        replaceIfNoConflicts(function, tagA, block, index, OP_A(inst), OP_A(tagA));
-                    else
-                        replace(function, OP_A(inst), OP_A(tagA));
+                    replaceIfNoConflicts(function, tagA, block, index, OP_A(inst), OP_A(tagA));
                     break;
                 }
             }
@@ -208,10 +184,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 {
                     std::swap(OP_A(inst), OP_B(inst));
 
-                    if (FFlag::LuauCodegenX64ConflictCheck)
-                        replaceIfNoConflicts(function, tagB, block, index, OP_A(inst), OP_A(tagB));
-                    else
-                        replace(function, OP_A(inst), OP_A(tagB));
+                    replaceIfNoConflicts(function, tagB, block, index, OP_A(inst), OP_A(tagB));
                 }
             }
             break;
@@ -223,12 +196,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& num = function.instOp(OP_A(inst));
 
                 if (num.useCount == 1 && num.cmd == IrCmd::LOAD_DOUBLE)
-                {
-                    if (FFlag::LuauCodegenX64ConflictCheck)
-                        replaceIfNoConflicts(function, num, block, index, OP_A(inst), OP_A(num));
-                    else
-                        replace(function, OP_A(inst), OP_A(num));
-                }
+                    replaceIfNoConflicts(function, num, block, index, OP_A(inst), OP_A(num));
             }
             break;
         }
@@ -243,12 +211,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& arg = function.instOp(OP_A(inst));
 
                 if (arg.useCount == 1 && arg.cmd == IrCmd::LOAD_DOUBLE && (OP_A(arg).kind == IrOpKind::VmReg || OP_A(arg).kind == IrOpKind::VmConst))
-                {
-                    if (FFlag::LuauCodegenX64ConflictCheck)
-                        replaceIfNoConflicts(function, arg, block, index, OP_A(inst), OP_A(arg));
-                    else
-                        replace(function, OP_A(inst), OP_A(arg));
-                }
+                    replaceIfNoConflicts(function, arg, block, index, OP_A(inst), OP_A(arg));
             }
             break;
         }

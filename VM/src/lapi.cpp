@@ -10,18 +10,16 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "ldo.h"
+#include "lmem.h"
 #include "ltm.h"
 #include "ludata.h"
 #include "lvm.h"
 #include "lnumutils.h"
 #include "lbuffer.h"
-#include "lvector.h"
 
 #include <string.h>
 
 LUAU_FASTFLAG(LuauGcTraceUdata)
-LUAU_FASTFLAGVARIABLE(LuauCoroutineFinally)
-LUAU_FASTFLAG(LuauLoadExplicitGcDisable)
 LUAU_FASTFLAG(LuauSaltedInterningTable)
 
 /*
@@ -1283,8 +1281,6 @@ int lua_costatus(lua_State* L, lua_State* co)
 
 int lua_hasfinalizers(lua_State* L)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     return L->finalizers ? 1 : 0;
 }
 
@@ -1332,8 +1328,6 @@ static int runfinalizercont(lua_State* L, int status)
 
 void lua_pushfinalizerfunction(lua_State* L, lua_State* co, int toclose)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     api_check(L, L->status == LUA_OK);
     api_check(L, co != nullptr && co != L);
     api_check(L, L->global == co->global);
@@ -1357,8 +1351,6 @@ void lua_pushfinalizerfunction(lua_State* L, lua_State* co, int toclose)
 
 void lua_addfinalizer(lua_State* L, lua_State* co, int idx)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     api_check(L, co != nullptr);
     api_check(L, !lua_isnoneornil(L, idx));
 
@@ -1420,7 +1412,7 @@ int lua_gc(lua_State* L, int what, int data)
     }
     case LUA_GCCOLLECT:
     {
-        if (FFlag::LuauLoadExplicitGcDisable && g->gcdisabled != 0)
+        if (g->gcdisabled != 0)
             break;
 
         luaC_fullgc(L);
@@ -1444,7 +1436,7 @@ int lua_gc(lua_State* L, int what, int data)
     }
     case LUA_GCSTEP:
     {
-        if (FFlag::LuauLoadExplicitGcDisable && g->gcdisabled != 0)
+        if (g->gcdisabled != 0)
             break;
 
         size_t amount = (cast_to(size_t, data) << 10);

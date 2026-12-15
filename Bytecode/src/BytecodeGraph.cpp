@@ -60,8 +60,8 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
 
     // store pointer to bytecode
     int32_t codesize = readVarInt(data, offset);
-    const Instruction* code = reinterpret_cast<const Instruction*>(data + offset);
-
+    std::unique_ptr<Instruction[]> code = std::make_unique<Instruction[]>(codesize);
+    memcpy(code.get(), data + offset, codesize * sizeof(Instruction));
     offset += codesize * sizeof(Instruction);
 
     // read constants
@@ -290,7 +290,7 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
 
     std::vector<uint32_t> insnsPC;
     BytecodeGraphParser<BcVmConst> graphParser(fn);
-    if (!graphParser.rebuildGraph(code, codesize, lines, insnsPC))
+    if (!graphParser.rebuildGraph(code.get(), codesize, lines, insnsPC))
         return {};
 
     for (BcFeedbackSlot& slot : fn.feedbackSlots)

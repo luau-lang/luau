@@ -16,12 +16,11 @@
 #include <memory>
 #include <string_view>
 
-LUAU_FASTFLAG(LuauCodegenMarkUsed)
-LUAU_FASTFLAG(DebugLuauBufferVectorFastcalls)
+LUAU_FASTFLAG(LuauBufferVectorFastcalls)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
-LUAU_FASTFLAG(LuauCodegenUserdataDirect)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAG(LuauCodegenMaterializingInvalidation)
 
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
@@ -2825,8 +2824,6 @@ TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp5")
     ensureVectorFloat();
     ensureVectorSize3();
 
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -4122,6 +4119,81 @@ bb_bytecode_1:
   RETURN R1, 1i
 )"
     );
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "CallAtomicNoGcNumValueNumbered")
+{
+    ensureVectorFloat();
+
+    // This test requires runtime component to be present
+    if (!Luau::CodeGen::isSupported())
+        return;
+
+    assemblyOptions.compilationOptions.hooks.userdataAccessBytecodeType = [](uint8_t, const char*, size_t) -> uint8_t
+    {
+        return LBC_TYPE_NUMBER;
+    };
+    assemblyOptions.compilationOptions.hooks.userdataAccess =
+        [](Luau::CodeGen::IrBuilder& build, uint8_t, const char*, size_t, int resultReg, int sourceReg, int, int) -> bool
+    {
+        using namespace Luau::CodeGen;
+        IrOp udata = build.inst(IrCmd::LOAD_POINTER, build.vmReg(sourceReg));
+        IrOp value = build.inst(IrCmd::CALL_ATOMIC_NOGC_NUM, build.constInt64(0x1234), udata, build.undef(), build.constInt64(0x5678));
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(resultReg), value);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TNUMBER));
+        return true;
+    };
+
+    std::string ir = getCodegenAssembly(R"(
+local function foo(a: mat3)
+    return a.Row1 + a.Row1
+end
+)");
+
+    CHECK(ir.find("CALL_ATOMIC_NOGC_NUM") != std::string::npos);
+    CHECK(ir.find("FALLBACK_GETTABLEKS") == std::string::npos);
+    CHECK_EQ(ir.find("CALL_ATOMIC_NOGC_NUM"), ir.rfind("CALL_ATOMIC_NOGC_NUM"));
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "CallAtomicNoGcNumNotSunkIntoExitSync")
+{
+    ensureVectorFloat();
+
+    // This test requires runtime component to be present
+    if (!Luau::CodeGen::isSupported())
+        return;
+
+    assemblyOptions.compilationOptions.hooks.userdataAccessBytecodeType = [](uint8_t, const char*, size_t) -> uint8_t
+    {
+        return LBC_TYPE_NUMBER;
+    };
+    assemblyOptions.compilationOptions.hooks.userdataAccess =
+        [](Luau::CodeGen::IrBuilder& build, uint8_t, const char*, size_t, int resultReg, int sourceReg, int, int) -> bool
+    {
+        using namespace Luau::CodeGen;
+        IrOp udata = build.inst(IrCmd::LOAD_POINTER, build.vmReg(sourceReg));
+        IrOp value = build.inst(IrCmd::CALL_ATOMIC_NOGC_NUM, build.constInt64(0x1234), udata, build.undef(), build.constInt64(0x5678));
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(resultReg), value);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TNUMBER));
+        return true;
+    };
+
+    // The read must not be sunk into b's guard exit, where its receiver may be collected
+    std::string ir = getCodegenAssembly(R"(
+local function foo(a: mat3, b: vec2)
+    local x = a.Row1
+    local y = -b
+    x = 1
+    return x, y
+end
+)");
+
+    size_t call = ir.find("CALL_ATOMIC_NOGC_NUM");
+    REQUIRE(call != std::string::npos);
+    CHECK_EQ(call, ir.rfind("CALL_ATOMIC_NOGC_NUM"));
+    size_t guard = ir.find("CHECK_USERDATA_TAG", ir.find("LOAD_POINTER R1"));
+    REQUIRE(guard != std::string::npos);
+    CHECK_LT(call, guard);
 }
 
 TEST_CASE_FIXTURE(LoweringFixture, "CustomUserdataPropertyAccess2")
@@ -5570,8 +5642,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferSanityPositive")
 {
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(zero: number, b1: buffer, b2: buffer)
@@ -5630,8 +5700,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferSanityNegative")
 {
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(one: number, b1: buffer, b2: buffer)
@@ -6072,7 +6140,7 @@ TEST_CASE_FIXTURE(LoweringFixture, "BufferVectorFastcalls")
 {
     ensureVectorFloat();
 
-    ScopedFastFlag bufferVectorFastcalls{FFlag::DebugLuauBufferVectorFastcalls, true};
+    ScopedFastFlag bufferVectorFastcalls{FFlag::LuauBufferVectorFastcalls, true};
 
     const std::string assembly = getCodegenAssembly(R"(
 local function read2(buf: buffer, offset: number)
@@ -6100,8 +6168,6 @@ end
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferEffects")
 {
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -7170,6 +7236,28 @@ do end
 end
 end
 do end
+)"
+        )
+            .size() > 0
+    );
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest31")
+{
+    ScopedFastFlag luauCodegenMaterializingInvalidation{FFlag::LuauCodegenMaterializingInvalidation, true};
+
+    assemblyOptions.includeOutlinedCode = true;
+    assemblyOptions.includeRegSpills = true;
+
+    assemblyOptions.compilationOptions.flags = Luau::CodeGen::CodeGen_ColdFunctions;
+
+    // No assertions should be hit
+    CHECK(
+        getCodegenAssembly(
+            R"(
+_ = not not not _,not (_ + {})
+_ = not not not not not not not not not not _,not not not not not not not not not not _
+_ = # l0
 )"
         )
             .size() > 0
@@ -8550,6 +8638,109 @@ bb_fallback_1:
     );
 }
 
+TEST_CASE_FIXTURE(LoweringFixture, "ClassFallbackNewClass")
+{
+    ScopedFastFlag debugLuauUserDefinedClasses{FFlag::DebugLuauUserDefinedClasses, true};
+    ScopedFastFlag debugLuauUserDefinedClassesRuntime{FFlag::DebugLuauUserDefinedClassesRuntime, true};
+
+    assemblyOptions.includeCfgInfo = Luau::CodeGen::IncludeCfgInfo::Yes;
+    assemblyOptions.includeRegFlowInfo = Luau::CodeGen::IncludeRegFlowInfo::Yes;
+
+    // Base class has no superclass register, derived class reads the base class register
+    CHECK_EQ(
+        "\n" + getCodegenAssembly(R"(
+local function foo()
+    local class Animal
+        public species: string
+        function live(self)
+            return 1
+        end
+        private function _hidden(self)
+            return 2
+        end
+    end
+    local class Cat extends Animal
+    end
+    return Cat
+end
+)"),
+        R"(
+; function live($arg0) line 5
+bb_bytecode_0:
+  STORE_DOUBLE R1, 1
+  STORE_TAG R1, tnumber
+  INTERRUPT 1u
+  RETURN R1, 1i
+; function _hidden($arg0) line 8
+bb_bytecode_0:
+  STORE_DOUBLE R1, 2
+  STORE_TAG R1, tnumber
+  INTERRUPT 1u
+  RETURN R1, 1i
+; function foo() line 2
+bb_bytecode_0:
+  FALLBACK_NEWCLASS 0u, R0, undef
+  FALLBACK_DUPCLOSURE 2u, R1, K2 ()
+  FALLBACK_NEWCLASSMEMBER 3u, R0, R1
+  FALLBACK_DUPCLOSURE 5u, R1, K4 ()
+  FALLBACK_NEWCLASSMEMBER 6u, R0, R1
+  FALLBACK_NEWCLASS 8u, R1, R0
+  INTERRUPT 10u
+  RETURN R1, 1i
+)"
+    );
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "ClassFallbackPrivateFields")
+{
+    ScopedFastFlag debugLuauUserDefinedClasses{FFlag::DebugLuauUserDefinedClasses, true};
+    ScopedFastFlag debugLuauUserDefinedClassesRuntime{FFlag::DebugLuauUserDefinedClassesRuntime, true};
+
+    assemblyOptions.includeCfgInfo = Luau::CodeGen::IncludeCfgInfo::Yes;
+    assemblyOptions.includeRegFlowInfo = Luau::CodeGen::IncludeRegFlowInfo::Yes;
+
+    // Covers private field reads and writes, and a private method call which defines both the method and 'self' registers
+    CHECK_EQ(
+        "\n" + getCodegenAssembly(R"(
+class C
+    private _x: number
+    private function _helper(self)
+        return self._x
+    end
+    function set(self, x)
+        self._x = x
+    end
+    function get(self)
+        return self:_helper()
+    end
+end
+)"),
+        R"(
+; function _helper($arg0) line 4
+bb_bytecode_0:
+; in regs: R0
+  FALLBACK_GETPRIVATEFIELD 0u, R1, R0, 0u
+  INTERRUPT 2u
+  RETURN R1, 1i
+; function set($arg0, $arg1) line 7
+bb_bytecode_0:
+; in regs: R0, R1
+  FALLBACK_SETPRIVATEFIELD 0u, R1, R0
+  INTERRUPT 2u
+  RETURN R0, 0i
+; function get($arg0) line 10
+bb_bytecode_0:
+; in regs: R0
+  FALLBACK_GETPRIVATEFIELD 0u, R1, R0, 1u
+  INTERRUPT 2u
+  SET_SAVEDPC 3u
+  CALL R1, 1i, -1i
+  INTERRUPT 3u
+  RETURN R1, -1i
+)"
+    );
+}
+
 TEST_CASE_FIXTURE(LoweringFixture, "RuntimeFeedbackCounters")
 {
     ScopedFastFlag luauCodeGenRuntimeFeedback{FFlag::LuauCodegenRuntimeFeedback, true};
@@ -8590,8 +8781,6 @@ bb_fallback_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UserdataDirectNamecall")
 {
-    ScopedFastFlag luauCodegenUserdataDirect{FFlag::LuauCodegenUserdataDirect, true};
-
     if (!Luau::CodeGen::isSupported())
         return;
 

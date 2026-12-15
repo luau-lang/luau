@@ -6,9 +6,7 @@ strict = '''
 nonstrict = '''
 ./analysis/fuzzer/fuzzer_recursive_union_intersection_occurs_check.luau(2,24): DuplicateCondition: Condition has already been checked on column 8
 '''
-runtime = '''
-Warning: unrecognized flag 'LuauDoNotCrashOnRecursiveSetType'.
-'''
+runtime = ""
 
 [flags-off]
 strict = '''
@@ -18,6 +16,4 @@ strict = '''
 nonstrict = '''
 ./analysis/fuzzer/fuzzer_recursive_union_intersection_occurs_check.luau(2,24): DuplicateCondition: Condition has already been checked on column 8
 '''
-runtime = '''
-Warning: unrecognized flag 'LuauDoNotCrashOnRecursiveSetType'.
-'''
+runtime = ""

@@ -13,18 +13,14 @@
 #include <string.h>
 #include <stdio.h>
 
-LUAU_FASTFLAG(LuauPromoteProto)
 LUAU_FASTFLAGVARIABLE(LuauSkipDebugLocked)
 
 static const char* getfuncname(Closure* cl);
 
 static Proto* getlatestproto(Proto* p)
 {
-    if (FFlag::LuauPromoteProto)
-    {
-        while (p->optimized)
-            p = p->optimized;
-    }
+    while (p->optimized)
+        p = p->optimized;
 
     return p;
 }

@@ -1,8 +1,8 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "Luau/Common.h"
-#include "Luau/Polarity.h"
-#include "Luau/Scope.h"
 #include "Luau/Instantiation2.h"
+#include "Luau/Scope.h"
+#include "Luau/TxnLog.h"
 
 namespace Luau
 {

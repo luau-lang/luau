@@ -1,15 +1,9 @@
 [flags-on]
 strict = ""
 nonstrict = ""
-runtime = '''
-Warning: unrecognized flag 'LuauOneBitAssumedConstraintTracking'.
-Warning: unrecognized flag 'LuauNonreentrantLookupTableProp'.
-'''
+runtime = ""
 
 [flags-off]
 strict = ""
 nonstrict = ""
-runtime = '''
-Warning: unrecognized flag 'LuauOneBitAssumedConstraintTracking'.
-Warning: unrecognized flag 'LuauNonreentrantLookupTableProp'.
-'''
+runtime = ""

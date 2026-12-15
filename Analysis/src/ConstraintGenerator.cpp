@@ -50,6 +50,7 @@ LUAU_FASTFLAG(LuauTraverseScopeToFunction)
 LUAU_FASTFLAGVARIABLE(LuauBanGlobalsInTypeFunctions)
 LUAU_FLAGVERSION(LuauBanGlobalsInTypeFunctions, 3)
 LUAU_FASTFLAGVARIABLE(LuauFillInUninitializedGlobals)
+LUAU_FLAGVERSION(LuauFillInUninitializedGlobals, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalAnalysis)
 LUAU_FLAGVERSION(LuauExperimentalWhileLocalAnalysis, 2)
 
@@ -1104,6 +1105,16 @@ void ConstraintGenerator::prototypeTypeDefinitions(const ScopePtr& scope, AstSta
 
             typeNameLocations[declName] = classDecl->location;
             classDeclsByName[declName] = classDecl;
+
+            // Predeclare the class type so it is available throughout the current scope
+            TypeId initialType = arena->addType(BlockedType{});
+            TypeFun initialFun{initialType};
+            initialFun.definitionLocation = classDecl->location;
+
+            if (classDecl->declModifier == AstStatClass::DeclModifier::Export)
+                scope->exportedTypeBindings[declName] = std::move(initialFun);
+            else
+                scope->privateTypeBindings[declName] = std::move(initialFun);
         }
     }
 
@@ -1248,6 +1259,10 @@ ClassDeclRecord ConstraintGenerator::prototypeClass(const ScopePtr& scope, AstSt
     ExternType::Props props;
     TableType::Props instanceMetatableProps;
     DenseHashMap<AstName, TypeId> memberTypes;
+    DenseHashMap<Name, TypeId> privateStaticProps;
+    DenseHashMap<Name, Location> privateStaticPropLocations;
+    DenseHashMap<Name, TypeId> privateProps;
+    DenseHashMap<Name, Location> privatePropLocations;
 
     bool hasExplicitConstructor = false;
     TypeId constructorTy = nullptr;
@@ -1263,17 +1278,30 @@ ClassDeclRecord ConstraintGenerator::prototypeClass(const ScopePtr& scope, AstSt
                         return;
 
                     auto [propertyType, _] = memberTypes.try_insert(classProp.name, arena->addType(BlockedType{}));
-                    auto& p = props[classProp.name.value];
 
-                    // This needs to be blocked initially: if this type refers
-                    // to a type that contains a typeof or an alias that we have
-                    // yet to define, then we'll ICE or misbehave.
-                    p = Property::rw(propertyType);
-                    p.location = classProp.nameLocation;
+                    switch (classProp.access)
+                    {
+                    case AstClassAccess::Public:
+                    {
+                        auto& p = props[classProp.name.value];
 
-                    // We make the default constructor take read-only args. This is true, in that we do not write to the table you pass for
-                    // constructing an object.
-                    defaultConstructorProps[classProp.name.value] = Property::readonly(propertyType);
+                        // This needs to be blocked initially: if this type refers
+                        // to a type that contains a typeof or an alias that we have
+                        // yet to define, then we'll ICE or misbehave.
+                        p = Property::rw(propertyType);
+                        p.location = classProp.nameLocation;
+
+                        // We make the default constructor take read-only args. This is true, in that we do not write to the table you pass for
+                        // constructing an object.
+                        defaultConstructorProps[classProp.name.value] = Property::readonly(propertyType);
+                    }
+                    break;
+                    case AstClassAccess::Private:
+                        privateProps[classProp.name.value] = propertyType;
+                        privatePropLocations[classProp.name.value] = classProp.nameLocation;
+                        break;
+                    }
+
                 },
                 [&](const AstClassMethod& method)
                 {
@@ -1282,22 +1310,33 @@ ClassDeclRecord ConstraintGenerator::prototypeClass(const ScopePtr& scope, AstSt
 
                     auto [propertyType, _] = memberTypes.try_insert(method.functionName, arena->addType(BlockedType{}));
 
-                    auto prop = Property::readonly(propertyType);
-                    prop.location = method.nameLocation;
-                    staticProps[method.functionName.value] = prop;
-
-                    // The parser will report an error for classes that define disallowed metamethods.
-                    // The RFC also requires that it is a syntax error for methods to have __ in their name whose name is not in the
-                    // validClassMetamethod set.
-                    if (isValidClassMetamethod(method.functionName.value))
-                        instanceMetatableProps[method.functionName.value] = prop;
-                    else
-                        props[method.functionName.value] = prop;
-
-                    if (method.functionName == "__init")
+                    switch (method.access)
                     {
-                        hasExplicitConstructor = true;
-                        constructorTy = arena->addType(BlockedType{});
+                    case AstClassAccess::Public:
+                    {
+                        auto prop = Property::readonly(propertyType);
+                        prop.location = method.nameLocation;
+                        staticProps[method.functionName.value] = prop;
+
+                        // The parser will report an error for classes that define disallowed metamethods.
+                        // The RFC also requires that it is a syntax error for methods to have __ in their name whose name is not in the
+                        // validClassMetamethod set.
+                        if (isValidClassMetamethod(method.functionName.value))
+                            instanceMetatableProps[method.functionName.value] = prop;
+                        else
+                            props[method.functionName.value] = prop;
+
+                        if (method.functionName == "__init")
+                        {
+                            hasExplicitConstructor = true;
+                            constructorTy = arena->addType(BlockedType{});
+                        }
+                    }
+                    break;
+                    case AstClassAccess::Private:
+                        privateStaticProps[method.functionName.value] = propertyType;
+                        privateStaticPropLocations[method.functionName.value] = method.nameLocation;
+                        break;
                     }
                 }
             },
@@ -1313,20 +1352,27 @@ ClassDeclRecord ConstraintGenerator::prototypeClass(const ScopePtr& scope, AstSt
 
     // If the class does not define an explicit constructor, then we know the type of the default constructor at this point.
     // We handle the explicit constructor in ConstraintGenerator::visit(AstStatClass)
+    // We give the class a default constructor even if there are private props, the type checker will report this later anyway
     if (!hasExplicitConstructor)
     {
         TypeId ctorArgTy = arena->addType(TableType{defaultConstructorProps, std::nullopt, TypeLevel{}, scope.get(), TableState::Sealed});
         constructorTy = arena->addType(FunctionType{arena->addTypePack({classObjectTy, ctorArgTy}), arena->addTypePack({classInstanceTy})});
     }
 
-    LUAU_ASSERT(constructorTy);
-    TypeId classMetatable =
-        arena->addType(TableType{{{"__call", Property::readonly(constructorTy)}}, std::nullopt, TypeLevel{}, scope.get(), TableState::Sealed});
+    ExternType* instanceType = getMutable<ExternType>(classInstanceTy);
+    instanceType->privateProps = std::move(privateProps);
+    instanceType->privatePropLocations = std::move(privatePropLocations);
+
+    TypeId classMetatable = arena->addType(
+        TableType{TableType::Props{{"__call", Property::readonly(constructorTy)}}, std::nullopt, TypeLevel{}, scope.get(), TableState::Sealed}
+    );
 
     {
         ExternType* classObject = getMutable<ExternType>(classObjectTy);
         LUAU_ASSERT(classObject);
         classObject->props = std::move(staticProps);
+        classObject->privateProps = std::move(privateStaticProps);
+        classObject->privatePropLocations = std::move(privateStaticPropLocations);
         classObject->parent = builtinTypes->classType;
         classObject->metatable = classMetatable;
         classObject->isOpen = classDecl->open;
@@ -1336,10 +1382,20 @@ ClassDeclRecord ConstraintGenerator::prototypeClass(const ScopePtr& scope, AstSt
     getMutable<ExternType>(classObjectTy)->relation.emplace(Obj{classInstanceTy});
     getMutable<ExternType>(classInstanceTy)->relation.emplace(Klass{classObjectTy});
 
-    if (classDecl->declModifier == AstStatClass::DeclModifier::Export)
-        scope->exportedTypeBindings[className] = TypeFun{{}, {}, classInstanceTy, classDecl->location};
-    else
-        scope->privateTypeBindings[className] = TypeFun{{}, {}, classInstanceTy, classDecl->location};
+    module->astClassInstanceTypes[classDecl] = classInstanceTy;
+
+    // Resolve the placeholder created during type predeclaration to the actual class instance type.
+    auto& typeBindings = classDecl->declModifier == AstStatClass::DeclModifier::Export ? scope->exportedTypeBindings : scope->privateTypeBindings;
+
+    auto it = typeBindings.find(className);
+
+    if (it != typeBindings.end() && it->second.definitionLocation && *it->second.definitionLocation == classDecl->location)
+    {
+        TypeId placeholder = follow(it->second.type);
+
+        if (get<BlockedType>(placeholder))
+            emplaceType<BoundType>(asMutable(placeholder), classInstanceTy);
+    }
 
     return ClassDeclRecord{classObjectTy, classInstanceTy, std::move(memberTypes)};
 }
@@ -2854,9 +2910,20 @@ TypeId ConstraintGenerator::resolveSuperclass(const ScopePtr& scope, AstStatClas
     // * It could be a bare identifier which indicates a class type in the
     //   current scope.
 
-    auto lookupClass = [&scope, this](AstName name)
+    auto lookupClass = [&scope, this, statClass](AstName name)
     {
         auto tf = scope->lookupType(name.value);
+
+        // The current class's type is predeclared, but its superclass
+        // must still resolve against the outer scope.
+        if (name == statClass->getName() && tf.has_value() && tf->definitionLocation && *tf->definitionLocation == statClass->location)
+        {
+            if (scope->parent)
+                tf = scope->parent->lookupType(name.value);
+            else
+                tf = std::nullopt;
+        }
+
         if (!tf.has_value())
         {
             // If there is no type by this name, but there is a value, the
@@ -3225,8 +3292,22 @@ InferencePack ConstraintGenerator::checkExprCall(
 
             auto c = addConstraint(scope, call->location, UnpackConstraint{std::move(unpackedTypes), *argTail});
             getMutable<BlockedType>(mt)->setOwner(c);
-            if (auto b = getMutable<BlockedType>(target); b && b->getOwner() == nullptr)
-                b->setOwner(c);
+
+            if (FFlag::LuauFillInUninitializedGlobals)
+            {
+                if (args.empty())
+                {
+                    if (auto b = getMutable<BlockedType>(target); b && b->getOwner() == nullptr)
+                        b->setOwner(c);
+                    else
+                        LUAU_ASSERT(!"Unexpected owned blocked type when arguments to setmetatable are empty");
+                }
+            }
+            else
+            {
+                if (auto b = getMutable<BlockedType>(target); b && b->getOwner() == nullptr)
+                    b->setOwner(c);
+            }
         }
 
         LUAU_ASSERT(target);
@@ -3563,43 +3644,62 @@ Inference ConstraintGenerator::checkIndexName(
     const RefinementKey* key,
     AstExpr* indexee,
     const std::string& index,
-    Location indexLocation
+    Location indexLocation,
+    bool privateFieldAccess
 )
 {
     TypeId obj = check(scope, indexee).ty;
     TypeId result = nullptr;
 
-    // We optimize away the HasProp constraint in simple cases so that we can
-    // reason about updates to unsealed tables more accurately.
-
-    const TableType* tt = getTableType(obj);
-
-    // This is a little bit iffy but I *believe* it is okay because, if the
-    // local's domain is going to be extended at all, it will be someplace after
-    // the current lexical position within the script.
-    if (!tt)
+    if (!FFlag::DebugLuauUserDefinedClasses || !privateFieldAccess)
     {
-        if (TypeIds* localDomain = localTypes.find(obj); localDomain && 1 == localDomain->size())
-            tt = getTableType(*localDomain->begin());
+        // We optimize away the HasProp constraint in simple cases so that we can
+        // reason about updates to unsealed tables more accurately.
+
+        const TableType* tt = getTableType(obj);
+
+        // This is a little bit iffy but I *believe* it is okay because, if the
+        // local's domain is going to be extended at all, it will be someplace after
+        // the current lexical position within the script.
+        if (!tt)
+        {
+            if (TypeIds* localDomain = localTypes.find(obj); localDomain && 1 == localDomain->size())
+                tt = getTableType(*localDomain->begin());
+        }
+
+        if (tt)
+        {
+            auto it = tt->props.find(index);
+            if (it != tt->props.end() && it->second.readTy.has_value())
+                result = *it->second.readTy;
+        }
     }
 
-    if (tt)
+    if (FFlag::DebugLuauUserDefinedClasses && privateFieldAccess)
     {
-        auto it = tt->props.find(index);
-        if (it != tt->props.end() && it->second.readTy.has_value())
-            result = *it->second.readTy;
+        if (const TypeId* cachedPrivateHasPropResult = privatePropIndexPairsSeen.find({obj, index}))
+            result = *cachedPrivateHasPropResult;
     }
-
-    if (auto cachedHasPropResult = propIndexPairsSeen.find({obj, index}))
+    else if (auto cachedHasPropResult = propIndexPairsSeen.find({obj, index}))
         result = *cachedHasPropResult;
 
     if (!result)
     {
         result = arena->addType(BlockedType{});
 
-        auto c = addConstraint(scope, indexee->location, HasPropConstraint{result, obj, index, inConditional(typeContext)});
+        auto c = addConstraint(
+            scope,
+            indexee->location,
+            HasPropConstraint{
+                result, obj, index, inConditional(typeContext), /* suppressSimplification */ false, /* privateField */ privateFieldAccess
+            }
+        );
         getMutable<BlockedType>(result)->setOwner(c);
-        propIndexPairsSeen[{obj, index}] = result;
+
+        if (FFlag::DebugLuauUserDefinedClasses && privateFieldAccess)
+            privatePropIndexPairsSeen[{obj, index}] = result;
+        else
+            propIndexPairsSeen[{obj, index}] = result;
     }
 
     if (key)
@@ -3633,19 +3733,34 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprIndexName* in
                 return Inference{*it->second.readTy};
         }
 
-        if (auto cachedHasPropResult = propIndexPairsSeen.find({obj, index}))
+        if (FFlag::DebugLuauUserDefinedClasses && indexName->privateAccess)
+        {
+            if (const TypeId* cachedPrivateHasPropResult = privatePropIndexPairsSeen.find({obj, index}))
+                return Inference{*cachedPrivateHasPropResult};
+        }
+        else if (auto cachedHasPropResult = propIndexPairsSeen.find({obj, index}))
             return Inference{*cachedHasPropResult};
 
         TypeId result = arena->addType(BlockedType{});
-        auto c = addConstraint(scope, indexee->location, HasPropConstraint{result, obj, index, inConditional(typeContext)});
+        auto c = addConstraint(
+            scope,
+            indexee->location,
+            HasPropConstraint{
+                result, obj, index, inConditional(typeContext), /* suppressSimplification */ false, /* privateField */ indexName->privateAccess
+            }
+        );
         getMutable<BlockedType>(result)->setOwner(c);
-        propIndexPairsSeen[{obj, index}] = result;
+
+        if (FFlag::DebugLuauUserDefinedClasses && indexName->privateAccess)
+            privatePropIndexPairsSeen[{obj, index}] = result;
+        else
+            propIndexPairsSeen[{obj, index}] = result;
 
         return Inference{result};
     }
 
     const RefinementKey* key = dfg->getRefinementKey(indexName);
-    return checkIndexName(scope, key, indexName->expr, indexName->index.value, indexName->indexLocation);
+    return checkIndexName(scope, key, indexName->expr, indexName->index.value, indexName->indexLocation, indexName->privateAccess);
 }
 
 Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprIndexExpr* indexExpr)
@@ -4210,8 +4325,9 @@ void ConstraintGenerator::visitLValue(const ScopePtr& scope, AstExprIndexName* e
 
     bool incremented = recordPropertyAssignment(lhsTy);
 
-    auto apc =
-        addConstraint(scope, expr->location, AssignPropConstraint{lhsTy, expr->index.value, rhsType, expr->indexLocation, propTy, incremented});
+    auto apc = addConstraint(
+        scope, expr->location, AssignPropConstraint{lhsTy, expr->index.value, rhsType, expr->indexLocation, propTy, incremented, expr->privateAccess}
+    );
     getMutable<BlockedType>(propTy)->setOwner(apc);
 }
 

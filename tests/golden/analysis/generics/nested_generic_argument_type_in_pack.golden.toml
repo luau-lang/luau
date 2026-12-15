@@ -1,0 +1,29 @@
+[flags-on]
+strict = '''
+./analysis/generics/nested_generic_argument_type_in_pack.luau(9,59): TypeError: Expected this to be
+	'(<B>((B) -> number, B) -> number, (number) -> number, string) -> number'
+but got
+	'<A...>((A...) -> number, A...) -> number'
+'''
+nonstrict = ""
+runtime = ""
+
+[flags-off]
+strict = '''
+./analysis/generics/nested_generic_argument_type_in_pack.luau(8,60): TypeError: Expected this to be
+	'(<B>((B) -> number, B) -> number, (number) -> number, number) -> number'
+but got
+	'<A...>((A...) -> number, A...) -> number'; 
+this is because 
+	 * the 1st parameter of the 1st entry of the substituted parameter type pack tail has type `B` and the 1st parameter of the 1st type pack entry of the parameters from the 2nd onward has type `number`, and `B` is not a subtype of `number`
+	 * the 2nd entry of the substituted parameter type pack tail is `B` and the 2nd type pack entry of the parameters from the 2nd onward is `number`, and `B` is not a supertype of `number`
+./analysis/generics/nested_generic_argument_type_in_pack.luau(9,59): TypeError: Expected this to be
+	'(<B>((B) -> number, B) -> number, (number) -> number, string) -> number'
+but got
+	'<A...>((A...) -> number, A...) -> number'; 
+this is because 
+	 * the 1st parameter of the 1st entry of the substituted parameter type pack tail has type `B` and the 1st parameter of the 1st type pack entry of the parameters from the 2nd onward has type `number`, and `B` is not a subtype of `number`
+	 * the 2nd entry of the substituted parameter type pack tail is `B` and the 2nd type pack entry of the parameters from the 2nd onward is `string`, and `B` is not a supertype of `string`
+'''
+nonstrict = ""
+runtime = ""

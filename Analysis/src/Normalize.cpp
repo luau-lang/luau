@@ -22,6 +22,8 @@ LUAU_FASTINTVARIABLE(LuauNormalizerInitialFuel, 3000)
 LUAU_FASTFLAGVARIABLE(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAGVARIABLE(LuauFixNormalizeFunctionIntersections)
 LUAU_FASTFLAGVARIABLE(LuauSupportNegationOfIntersectionType)
+LUAU_FASTFLAGVARIABLE(LuauOrderedDenseHashMapConstFindDedup)
+LUAU_FASTFLAGVARIABLE(LuauNormalizerBuildsUnionsWithUnionBuilder)
 
 namespace Luau
 {
@@ -1066,9 +1068,22 @@ TypeId Normalizer::unionType(TypeId here, TypeId there)
     if (cacheHit != cachedUnions.end())
         return cacheHit->second;
 
-    std::vector<TypeId> parts;
-    parts.insert(parts.end(), tmps.begin(), tmps.end());
-    TypeId result = arena->addType(UnionType{std::move(parts)});
+    TypeId result = nullptr;
+    if (FFlag::LuauNormalizerBuildsUnionsWithUnionBuilder)
+    {
+        UnionBuilder ub{NotNull{arena}, builtinTypes};
+        for (TypeId t: tmps)
+            ub.add(t);
+        result = ub.build();
+    }
+    else
+    {
+        std::vector<TypeId> parts;
+        parts.insert(parts.end(), tmps.begin(), tmps.end());
+
+        result = arena->addType(UnionType{std::move(parts)});
+    }
+
     cachedUnions[cacheTypeIds(std::move(tmps))] = result;
 
     return result;
@@ -1710,22 +1725,23 @@ NormalizationResult Normalizer::unionNormals(NormalizedType& here, const Normali
         return NormalizationResult::True;
     }
 
-    for (auto it = there.tyvars.begin(); it != there.tyvars.end(); it++)
+    for (const auto& [tyvar, interPtr] : there.tyvars)
     {
-        TypeId tyvar = it->first;
-        const NormalizedType& inter = *it->second;
+        const NormalizedType& inter = *interPtr;
         int index = tyvarIndex(tyvar);
         if (index <= ignoreSmallerTyvars)
             continue;
-        auto [emplaced, fresh] = here.tyvars.emplace(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
+        auto [emplaced, fresh] = here.tyvars.try_insert(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
+        // We grab this pointer ahead of time as subsequent calls to `unionNormals` might invalidate `emplaced`.
+        auto newval = emplaced.second.get();
         if (fresh)
         {
-            NormalizationResult res = unionNormals(*emplaced->second, here, index);
+            NormalizationResult res = unionNormals(*newval, here, index);
             if (res != NormalizationResult::True)
                 return res;
         }
 
-        NormalizationResult res = unionNormals(*emplaced->second, inter, index);
+        NormalizationResult res = unionNormals(*newval, inter, index);
         if (res != NormalizationResult::True)
             return res;
     }
@@ -3242,16 +3258,14 @@ NormalizationResult Normalizer::intersectTyvarsWithTy(
 {
     consumeFuel();
 
-    for (auto it = here.begin(); it != here.end();)
+    for (auto& [tyvar, interPtr] : here)
     {
-        NormalizedType& inter = *it->second;
+        NormalizedType& inter = *interPtr;
         NormalizationResult res = intersectNormalWithTy(inter, there, seenTablePropPairs, seenSetTypes);
         if (res != NormalizationResult::True)
             return res;
-        if (isShallowInhabited(inter))
-            ++it;
-        else
-            it = here.erase(it);
+        if (!isShallowInhabited(inter))
+            here.erase(tyvar);
     }
     return NormalizationResult::True;
 }
@@ -3281,10 +3295,11 @@ NormalizationResult Normalizer::intersectNormals(NormalizedType& here, const Nor
         int index = tyvarIndex(tyvar);
         if (ignoreSmallerTyvars < index)
         {
-            auto [found, fresh] = here.tyvars.emplace(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
+            auto [found, fresh] = here.tyvars.try_insert(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
             if (fresh)
             {
-                NormalizationResult res = unionNormals(*found->second, here, index);
+                auto newval = found.second.get();
+                NormalizationResult res = unionNormals(*newval, here, index);
                 if (res != NormalizationResult::True)
                     return res;
             }
@@ -3303,29 +3318,32 @@ NormalizationResult Normalizer::intersectNormals(NormalizedType& here, const Nor
     intersectFunctions(here.functions, there.functions);
     intersectTables(here.tables, there.tables);
 
-    for (auto it = here.tyvars.begin(); it != here.tyvars.end();)
+    for (auto& [tyvar, interPtr] : here.tyvars)
     {
-        TypeId tyvar = it->first;
-        NormalizedType& inter = *it->second;
+        NormalizedType& inter = *interPtr;
         int index = tyvarIndex(tyvar);
         LUAU_ASSERT(ignoreSmallerTyvars < index);
-        auto found = there.tyvars.find(tyvar);
-        if (found == there.tyvars.end())
+
+        if (auto found = there.tyvars.find(tyvar))
+        {
+            NormalizationResult res = intersectNormals(inter, **found, index);
+            if (res != NormalizationResult::True)
+                return res;
+        }
+        else
         {
             NormalizationResult res = intersectNormals(inter, there, index);
             if (res != NormalizationResult::True)
                 return res;
         }
-        else
+
+        if (!isShallowInhabited(inter))
         {
-            NormalizationResult res = intersectNormals(inter, *found->second, index);
-            if (res != NormalizationResult::True)
-                return res;
+            // Erasing `tyvar` leaves our iterator pointing to a value that
+            // is no longer part of the map, but it's OK because we immedately
+            // move to the next element.
+            here.tyvars.erase(tyvar);
         }
-        if (isShallowInhabited(inter))
-            it++;
-        else
-            it = here.tyvars.erase(it);
     }
     return NormalizationResult::True;
 }

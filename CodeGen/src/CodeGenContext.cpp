@@ -26,6 +26,7 @@
 LUAU_FASTINTVARIABLE(LuauCodeGenBlockSize, 4 * 1024 * 1024)
 LUAU_FASTINTVARIABLE(LuauCodeGenMaxTotalSize, 256 * 1024 * 1024)
 LUAU_FASTFLAGVARIABLE(LuauCodegenRuntimeFeedback)
+LUAU_FASTFLAGVARIABLE(LuauCodegenPromoExtras)
 
 namespace Luau
 {
@@ -807,7 +808,8 @@ static void computeFeedback(lua_State* L, const FunctionBuildHistory& history, B
 static void logEventSimple(VmCodeGenData& vmData, Proto* p, const char* message)
 {
     const char* name = p->debugname ? getstr(p->debugname) : "<anonymous>";
-    std::string full = format("%s:%d %s\n", name, p->linedefined, message);
+    std::string full =
+        FFlag::LuauCodegenPromoExtras ? format("%s:%d %s", name, p->linedefined, message) : format("%s:%d %s\n", name, p->linedefined, message);
 
     vmData.options.runtimeBuildLog(vmData.options.runtimeBuildContext, full);
 }
@@ -885,6 +887,9 @@ static void commitFunctions(lua_State* L)
             buildProtos.push_back(proto);
             buildFeedback.emplace_back();
             proto->execcount = 0;
+
+            if (FFlag::LuauCodegenPromoExtras && vmData.options.runtimeBuildLog)
+                logEventSimple(vmData, proto, "promoting to native");
             continue;
         }
 
@@ -961,6 +966,10 @@ static void commitFunctions(lua_State* L)
         vmData.options.runtimeBuildLog(vmData.options.runtimeBuildContext, format("building %d proto(s)", int(buildProtos.size())));
 
     CompilationStats stats{};
+
+    if (FFlag::LuauCodegenPromoExtras)
+        stats.functionsTotal = uint32_t(buildProtos.size());
+
     CompilationResult result = compileProtos({}, L, codeGenContext, buildProtos, vmData.options, &stats, &buildFeedback);
 
     DenseHashSet<uint32_t> failedFunctions;
@@ -1476,6 +1485,36 @@ void enableRuntimeCompilation(lua_State* L, const CompilationOptions& options, b
         vmData.runtimeRebuildEnabled = true;
         vmData.promoteVmFunctions = promoteVmFunctions;
     }
+}
+
+bool promoteFunctionNow(lua_State* L, int idx)
+{
+    if (!lua_isLfunction(L, idx))
+        return false;
+
+    BaseCodeGenContext* codeGenContext = getCodeGenContext(L);
+    if (codeGenContext == nullptr)
+        return false;
+
+    VmCodeGenData& vmData = codeGenContext->getVmData(L->global->mainthread);
+    if (!vmData.runtimeRebuildEnabled)
+        return false;
+
+    // The newest rebuild is the one that runs
+    Proto* proto = clvalue(luaA_toobject(L, idx))->l.p;
+    while (proto->optimized != nullptr)
+        proto = proto->optimized;
+
+    // Same locks as examineFunction, but no hit threshold
+    if (proto->funid != 0 && (proto->execflags & (PEF_DEBUGLOCKED | PEF_EXECLOCKED)) == 0)
+    {
+        vmData.protosToRebuild.insert(proto);
+        commitFunctions(L->global->mainthread);
+    }
+
+    while (proto->optimized != nullptr)
+        proto = proto->optimized;
+    return proto->execdata != nullptr;
 }
 
 } // namespace CodeGen

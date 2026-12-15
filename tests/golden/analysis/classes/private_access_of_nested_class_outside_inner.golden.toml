@@ -1,0 +1,19 @@
+[flags-on]
+strict = '''
+./analysis/classes/private_access_of_nested_class_outside_inner.luau(14,15): TypeError: Attempt to access private property of class 'Beta' outside a method of that class
+'''
+nonstrict = ""
+runtime = '''
+./analysis/classes/private_access_of_nested_class_outside_inner.luau:14: Attempt to access undefined private field
+stacktrace:
+'''
+
+[flags-off]
+strict = '''
+./analysis/classes/private_access_of_nested_class_outside_inner.luau(14,15): TypeError: Attempt to access private property of class 'Beta' outside a method of that class
+'''
+nonstrict = ""
+runtime = '''
+./analysis/classes/private_access_of_nested_class_outside_inner.luau:14: Attempt to access undefined private field
+stacktrace:
+'''

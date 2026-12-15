@@ -15,7 +15,6 @@
 #include <optional>
 
 LUAU_FASTFLAG(LuauTraverseScopeToFunction)
-LUAU_FASTFLAGVARIABLE(LuauDoNotCrashOnRecursiveSetType)
 
 namespace Luau
 {
@@ -61,38 +60,9 @@ struct OccursCheck : IterativeTypeVisitor
 
 bool occursCheck(TypeId needle, TypeId haystack)
 {
-    if (FFlag::LuauDoNotCrashOnRecursiveSetType)
-    {
-        OccursCheck oc{needle};
-        oc.run(haystack);
-        return oc.found;
-    }
-    else
-    {
-        LUAU_ASSERT(get<BlockedType>(needle) || get<PendingExpansionType>(needle));
-        haystack = follow(haystack);
-
-        if (needle == haystack)
-            return true;
-        else if (auto ut = get<UnionType>(haystack))
-        {
-            for (TypeId option : ut)
-            {
-                if (occursCheck(needle, option))
-                    return true;
-            }
-        }
-        else if (auto it = get<IntersectionType>(haystack))
-        {
-            for (TypeId part : it)
-            {
-                if (occursCheck(needle, part))
-                    return true;
-            }
-        }
-
-        return false;
-    }
+    OccursCheck oc{needle};
+    oc.run(haystack);
+    return oc.found;
 }
 
 std::optional<TypeId> findMetatableEntry(

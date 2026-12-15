@@ -1,0 +1,31 @@
+[flags-on]
+strict = '''
+./analysis/classes/class_object_read_through_unresolved_superclass.luau(3,19): TypeError: Unknown global 'nope_not_defined'; consider assigning to it first
+./analysis/classes/class_object_read_through_unresolved_superclass.luau(10,17): TypeError: Property 'missing' not found in class 'Dog'
+_luau_print (11, 12): string
+
+_luau_print (12, 16): any
+
+'''
+nonstrict = ""
+runtime = '''
+./analysis/classes/class_object_read_through_unresolved_superclass.luau:3: attempt to extend a nil value
+stacktrace:
+./analysis/classes/class_object_read_through_unresolved_superclass.luau:3
+'''
+
+[flags-off]
+strict = '''
+./analysis/classes/class_object_read_through_unresolved_superclass.luau(3,19): TypeError: Unknown global 'nope_not_defined'; consider assigning to it first
+./analysis/classes/class_object_read_through_unresolved_superclass.luau(10,17): TypeError: Property 'missing' not found in class 'Dog'
+_luau_print (11, 12): string
+
+_luau_print (12, 16): any
+
+'''
+nonstrict = ""
+runtime = '''
+./analysis/classes/class_object_read_through_unresolved_superclass.luau:3: attempt to extend a nil value
+stacktrace:
+./analysis/classes/class_object_read_through_unresolved_superclass.luau:3
+'''
