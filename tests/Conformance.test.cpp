@@ -70,6 +70,8 @@ LUAU_FASTFLAG(LuauBufferVectorLibrary)
 LUAU_FASTFLAG(LuauBufferVectorFastcalls)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
+LUAU_FASTFLAG(DebugLuauVectorAxisConstants)
+LUAU_FASTFLAG(DebugLuauCompileVectorAxisConstants)
 LUAU_FASTFLAG(LuauGcTraceUdata)
 LUAU_DYNAMIC_FASTFLAG(LuauGcHeapShrinkFix)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
@@ -2156,6 +2158,9 @@ TEST_CASE("Vector")
 
 TEST_CASE("VectorLibrary")
 {
+    ScopedFastFlag debugLuauVectorAxisConstants{FFlag::DebugLuauVectorAxisConstants, true};
+    ScopedFastFlag debugLuauCompileVectorAxisConstants{FFlag::DebugLuauCompileVectorAxisConstants, true};
+
     lua_CompileOptions copts = defaultOptions();
 
     SUBCASE("O0")
