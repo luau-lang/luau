@@ -27,6 +27,7 @@ LUAU_FASTINT(LuauPrimitiveInferenceInTableLimit)
 LUAU_FASTFLAG(LuauTraverseScopeToFunction)
 LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAG(LuauEqualityConstraintBinds)
+LUAU_FASTFLAG(LuauCheckAllAssignmentTargets)
 
 TEST_SUITE_BEGIN("TableTests");
 
@@ -4143,6 +4144,33 @@ TEST_CASE_FIXTURE(Fixture, "write_to_read_only_property")
 
     CHECK("{ read x: number }" == toString(pav->table, {true}));
     CHECK("x" == pav->key);
+    CHECK(PropertyAccessViolation::CannotWrite == pav->context);
+}
+
+TEST_CASE_FIXTURE(Fixture, "write_to_read_only_property_from_multret_assignment")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauCheckAllAssignmentTargets, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(): (number, number)
+            return 2, 3
+        end
+
+        function g(t: {read x: number})
+            local a = 1
+            a, t.x = f()
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+
+    CHECK("Property x of table '{ read x: number }' is read-only" == toString(result.errors[0]));
+
+    PropertyAccessViolation* pav = get<PropertyAccessViolation>(result.errors[0]);
+    REQUIRE(pav);
     CHECK(PropertyAccessViolation::CannotWrite == pav->context);
 }
 
