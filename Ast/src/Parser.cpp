@@ -33,6 +33,7 @@ LUAU_FLAGVERSION(LuauExperimentalIfLocalSyntax, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAGVARIABLE(LuauDeclarationFixCrashOnBadUnicode)
 LUAU_FASTFLAGVARIABLE(LuauTypeGroupInTypeArgumentsLocation)
+LUAU_FASTFLAGVARIABLE(LuauBackTickStringsAreSingletons)
 
 // Clip with DebugLuauReportReturnTypeVariadicWithTypeSuffix
 bool luau_telemetry_parsed_return_type_variadic_with_type_suffix = false;
@@ -5037,8 +5038,13 @@ AstExpr* Parser::parseString()
     switch (lexer.current().type)
     {
     case Lexeme::QuotedString:
-    case Lexeme::InterpStringSimple:
         style = AstExprConstantString::QuoteStyle::QuotedSimple;
+        break;
+    case Lexeme::InterpStringSimple:
+        if (FFlag::LuauBackTickStringsAreSingletons)
+            style = AstExprConstantString::QuoteStyle::QuotedBacktick;
+        else
+            style = AstExprConstantString::QuoteStyle::QuotedSimple;
         break;
     case Lexeme::RawString:
         style = AstExprConstantString::QuoteStyle::QuotedRaw;

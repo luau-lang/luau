@@ -366,10 +366,9 @@ public:
 
     enum class QuoteStyle
     {
-        // A string created using double quotes or an interpolated string,
-        // as in:
+        // A string created using double, as in:
         //
-        //  "foo", `My name is {protagonist}! / And I'm {antagonist}!`
+        //  "foo"
         //
         QuotedSimple,
         // A string created using single quotes, as in:
@@ -388,6 +387,8 @@ public:
         //  { foo = 42 } -- `foo` here is a "constant string"
         //
         Unquoted,
+        // A backtick string with no substitutions, as in `foo`.
+        QuotedBacktick,
     };
 
     AstExprConstantString(const Location& location, const AstArray<char>& value, QuoteStyle quoteStyle);

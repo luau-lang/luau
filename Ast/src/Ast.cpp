@@ -187,7 +187,7 @@ void AstExprConstantString::visit(AstVisitor* visitor)
 
 bool AstExprConstantString::isQuoted() const
 {
-    return quoteStyle == QuoteStyle::QuotedSimple || quoteStyle == QuoteStyle::QuotedRaw;
+    return quoteStyle == QuoteStyle::QuotedSimple || quoteStyle == QuoteStyle::QuotedRaw || quoteStyle == QuoteStyle::QuotedBacktick;
 }
 
 AstExprLocal::AstExprLocal(const Location& location, AstLocal* local, bool upvalue)
