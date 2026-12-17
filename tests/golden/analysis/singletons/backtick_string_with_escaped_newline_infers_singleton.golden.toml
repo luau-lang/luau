@@ -1,0 +1,15 @@
+[flags-on]
+strict = '''
+./analysis/singletons/backtick_string_with_escaped_newline_infers_singleton.luau(3,35): TypeError: Expected this to be
+	'"first second"'
+but got
+	'"first\nsecond"'
+'''
+nonstrict = ""
+
+[flags-off]
+strict = '''
+./analysis/singletons/backtick_string_with_escaped_newline_infers_singleton.luau(2,36): TypeError: Expected this to be '"first\nsecond"', but got 'string'
+./analysis/singletons/backtick_string_with_escaped_newline_infers_singleton.luau(3,35): TypeError: Expected this to be '"first second"', but got 'string'
+'''
+nonstrict = ""

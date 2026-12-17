@@ -1,0 +1,21 @@
+[flags-on]
+strict = '''
+./analysis/singletons/backtick_string_infers_singleton.luau(7,30): TypeError: Expected this to be '"goodbye"', but got '"hello"'
+./analysis/singletons/backtick_string_infers_singleton.luau(8,38): TypeError: Expected this to be '"nonempty"', but got '""'
+./analysis/singletons/backtick_string_infers_singleton.luau(9,34): TypeError: Expected this to be '"hello"', but got 'string'
+./analysis/singletons/backtick_string_infers_singleton.luau(10,36): TypeError: Expected this to be '"goodbye"', but got 'string'
+./analysis/singletons/backtick_string_infers_singleton.luau(11,36): TypeError: Expected this to be '"goodbye"', but got '"hello"'
+'''
+nonstrict = ""
+
+[flags-off]
+strict = '''
+./analysis/singletons/backtick_string_infers_singleton.luau(5,28): TypeError: Expected this to be '"hello"', but got 'string'
+./analysis/singletons/backtick_string_infers_singleton.luau(6,20): TypeError: Expected this to be '""', but got 'string'
+./analysis/singletons/backtick_string_infers_singleton.luau(7,30): TypeError: Expected this to be '"goodbye"', but got 'string'
+./analysis/singletons/backtick_string_infers_singleton.luau(8,38): TypeError: Expected this to be '"nonempty"', but got 'string'
+./analysis/singletons/backtick_string_infers_singleton.luau(9,34): TypeError: Expected this to be '"hello"', but got 'string'
+./analysis/singletons/backtick_string_infers_singleton.luau(10,36): TypeError: Expected this to be '"goodbye"', but got 'string'
+./analysis/singletons/backtick_string_infers_singleton.luau(11,36): TypeError: Expected this to be '"goodbye"', but got '"hello"'
+'''
+nonstrict = ""
