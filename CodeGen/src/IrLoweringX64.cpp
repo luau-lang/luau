@@ -18,7 +18,9 @@
 #include "lgc.h"
 
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAG(LuauCodegenBufferMergeStrict)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
+LUAU_FASTFLAGVARIABLE(LuauCodegenTruthyRestore)
 
 namespace Luau
 {
@@ -1423,6 +1425,9 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // TODO: if we have a single user which is a STORE_INT, we are missing the opportunity to write directly to target
         inst.regX64 = regs.allocRegOrReuse(SizeX64::dword, index, {OP_A(inst), OP_B(inst)});
 
+        // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+        RegisterX64 opB = FFlag::LuauCodegenTruthyRestore && OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : noreg;
+
         Label saveOne, saveZero, exit;
 
         if (OP_A(inst).kind == IrOpKind::Constant)
@@ -1447,7 +1452,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else
         {
-            build.cmp(regOp(OP_B(inst)), 0);
+            build.cmp(FFlag::LuauCodegenTruthyRestore ? opB : regOp(OP_B(inst)), 0);
             build.jcc(ConditionX64::Equal, saveOne);
         }
 
@@ -2333,6 +2338,9 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // Constant tags which don't require boolean value check should've been removed in constant folding
         CODEGEN_ASSERT(OP_A(inst).kind != IrOpKind::Constant || tagOp(OP_A(inst)) == LUA_TBOOLEAN);
 
+        // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+        RegisterX64 opB = FFlag::LuauCodegenTruthyRestore && OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : noreg;
+
         Label skip;
 
         if (OP_A(inst).kind != IrOpKind::Constant)
@@ -2349,7 +2357,11 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // fail to fallback on 'false' boolean value (falsy)
         if (OP_B(inst).kind != IrOpKind::Constant)
         {
-            build.cmp(memRegUintOp(OP_B(inst)), 0);
+            if (FFlag::LuauCodegenTruthyRestore && OP_B(inst).kind == IrOpKind::Inst)
+                build.cmp(opB, 0);
+            else
+                build.cmp(memRegUintOp(OP_B(inst)), 0);
+
             jumpOrAbortOnUndef(ConditionX64::Equal, OP_C(inst), index, next);
         }
         else
@@ -2461,6 +2473,13 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // Determine which registers we will need
         bool hasIntegerCheck = OP_E(inst).kind != IrOpKind::Undef;
         bool needsExtendedBoundsRegs = OP_B(inst).kind == IrOpKind::Inst && !(accessSize == 1 && minOffset == 0);
+        bool needsIntegerConversion = false;
+
+        if (FFlag::LuauCodegenBufferMergeStrict && hasIntegerCheck)
+        {
+            IrInst* base = function.asInstOp(OP_B(inst));
+            needsIntegerConversion = !base || base->cmd != IrCmd::NUM_TO_INT || OP_A(base) != OP_E(inst);
+        }
 
         // For jumps to exit sync blocks to work, we need the same register allocation state at each potential taken branch
         RegisterX64 regA = OP_A(inst).kind == IrOpKind::Inst ? regOp(OP_A(inst)) : noreg;
@@ -2479,17 +2498,36 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             tmp1.alloc(SizeX64::qword);
             tmp2.alloc(SizeX64::dword);
         }
+        else if (FFlag::LuauCodegenBufferMergeStrict && needsIntegerConversion)
+        {
+            tmp1.alloc(SizeX64::dword);
+        }
 
         Label fresh;
 
-        // Check if we are acting not only as a guard for the size, but as a guard that offset represents an exact integer
+        // Check if we are acting not only as a guard for the size, but as a guard that E represents an exact integer
         if (hasIntegerCheck)
         {
-            CODEGEN_ASSERT(getCmdValueKind(function.instOp(OP_B(inst)).cmd) == IrValueKind::Int);
-            CODEGEN_ASSERT(!producesDirtyHighRegisterBits(function.instOp(OP_B(inst)).cmd)); // Ensure that high register bits are cleared
+            if (FFlag::LuauCodegenBufferMergeStrict)
+            {
+                RegisterX64 integer = regB;
 
-            // Convert integer back to double
-            build.vcvtsi2sd(tmpXmm.reg, tmpXmm.reg, regB);
+                if (needsIntegerConversion)
+                {
+                    integer = dwordReg(tmp1.reg);
+                    build.vcvttsd2si(integer, regE);
+                }
+
+                build.vcvtsi2sd(tmpXmm.reg, tmpXmm.reg, integer);
+            }
+            else
+            {
+                CODEGEN_ASSERT(getCmdValueKind(function.instOp(OP_B(inst)).cmd) == IrValueKind::Int);
+                CODEGEN_ASSERT(!producesDirtyHighRegisterBits(function.instOp(OP_B(inst)).cmd)); // Ensure that high register bits are cleared
+
+                // Convert integer back to double
+                build.vcvtsi2sd(tmpXmm.reg, tmpXmm.reg, regB);
+            }
 
             build.vucomisd(tmpXmm.reg, regE); // Sets ZF=1 if equal or NaN, PF=1 on NaN
 
@@ -2570,6 +2608,20 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         ScopedRegX64 tmp{regs, SizeX64::xmmword};
 
         jumpOnNumberCmp(build, tmp.reg, memRegDoubleOp(OP_A(inst)), memRegDoubleOp(OP_B(inst)), getNegatedCondition(cond), fail, false);
+
+        finalizeTargetLabel(OP_D(inst), index, fresh);
+        break;
+    }
+    case IrCmd::CHECK_CMP_FLOAT:
+    {
+        IrCondition cond = conditionOp(OP_C(inst));
+
+        Label fresh;
+        Label& fail = getTargetLabel(OP_D(inst), index, fresh);
+
+        ScopedRegX64 tmp{regs, SizeX64::xmmword};
+
+        jumpOnNumberCmp(build, tmp.reg, memRegFloatOp(OP_A(inst)), memRegFloatOp(OP_B(inst)), getNegatedCondition(cond), fail, true);
 
         finalizeTargetLabel(OP_D(inst), index, fresh);
         break;

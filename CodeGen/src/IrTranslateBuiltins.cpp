@@ -10,6 +10,8 @@
 #include <math.h>
 
 LUAU_FASTFLAGVARIABLE(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAG(LuauNoOverflows)
+LUAU_FASTFLAGVARIABLE(LuauCodegenNoCondFallbacks)
 
 // TODO: when nresults is less than our actual result count, we can skip computing/writing unused results
 
@@ -258,8 +260,6 @@ static BuiltinImplResult translateBuiltinMathClamp(
     if (nparams < 3 || nresults > 1)
         return {BuiltinImplType::None, -1};
 
-    IrOp block = build.block(IrBlockKind::Internal);
-
     CODEGEN_ASSERT(args.kind == IrOpKind::VmReg);
 
     builtinCheckDouble(build, build.vmReg(arg), pcpos);
@@ -269,8 +269,16 @@ static BuiltinImplResult translateBuiltinMathClamp(
     IrOp min = builtinLoadDouble(build, args);
     IrOp max = builtinLoadDouble(build, arg3);
 
-    build.inst(IrCmd::JUMP_CMP_NUM, min, max, build.cond(IrCondition::NotLessEqual), fallback, block);
-    build.beginBlock(block);
+    if (FFlag::LuauCodegenNoCondFallbacks)
+    {
+        build.inst(IrCmd::CHECK_CMP_NUM, min, max, build.cond(IrCondition::LessEqual), fallback);
+    }
+    else
+    {
+        IrOp block = build.block(IrBlockKind::Internal);
+        build.inst(IrCmd::JUMP_CMP_NUM, min, max, build.cond(IrCondition::NotLessEqual), fallback, block);
+        build.beginBlock(block);
+    }
 
     IrOp v = builtinLoadDouble(build, build.vmReg(arg));
     IrOp r = build.inst(IrCmd::MAX_NUM, min, v);
@@ -648,10 +656,16 @@ static BuiltinImplResult translateBuiltinBit32Extract(IrBuilder& build, int npar
         IrOp w = build.inst(IrCmd::NUM_TO_INT, vc);
         IrOp fw = build.inst(IrCmd::ADD_INT, f, w);
 
-        // f >= 0 && w > 0 && f + w <= 32
+        // f >= 0 && w > 0 && unsigned(f) + w <= 32
         build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(0), build.cond(IrCondition::GreaterEqual), build.vmExit(pcpos));
         build.inst(IrCmd::CHECK_CMP_INT, w, build.constInt(0), build.cond(IrCondition::Greater), build.vmExit(pcpos));
-        build.inst(IrCmd::CHECK_CMP_INT, fw, build.constInt(32), build.cond(IrCondition::LessEqual), build.vmExit(pcpos));
+        build.inst(
+            IrCmd::CHECK_CMP_INT,
+            fw,
+            build.constInt(32),
+            build.cond(FFlag::LuauNoOverflows ? IrCondition::UnsignedLessEqual : IrCondition::LessEqual),
+            build.vmExit(pcpos)
+        );
 
         IrOp shift = build.inst(IrCmd::BITLSHIFT_UINT, build.constInt(0xfffffffe), build.inst(IrCmd::SUB_INT, w, build.constInt(1)));
         IrOp m = build.inst(IrCmd::BITNOT_UINT, shift);
@@ -691,8 +705,17 @@ static BuiltinImplResult translateBuiltinBit32ExtractK(IrBuilder& build, int npa
     if (f)
         result = build.inst(IrCmd::BITRSHIFT_UINT, result, build.constInt(f));
 
-    if ((f + w1 + 1) < 32)
-        result = build.inst(IrCmd::BITAND_UINT, result, build.constInt(m));
+    if (FFlag::LuauNoOverflows)
+    {
+        // Cast to unsigned to avoid a signed integer overflow
+        if ((unsigned(f) + w1 + 1) < 32)
+            result = build.inst(IrCmd::BITAND_UINT, result, build.constInt(m));
+    }
+    else
+    {
+        if ((f + w1 + 1) < 32)
+            result = build.inst(IrCmd::BITAND_UINT, result, build.constInt(m));
+    }
 
     IrOp value = build.inst(IrCmd::UINT_TO_NUM, result);
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), value);
@@ -766,10 +789,16 @@ static BuiltinImplResult translateBuiltinBit32Replace(IrBuilder& build, int npar
         IrOp w = build.inst(IrCmd::NUM_TO_INT, vd);
         IrOp fw = build.inst(IrCmd::ADD_INT, f, w);
 
-        // f >= 0 && w > 0 && f + w <= 32
+        // f >= 0 && w > 0 && unsigned(f) + w <= 32
         build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(0), build.cond(IrCondition::GreaterEqual), build.vmExit(pcpos));
         build.inst(IrCmd::CHECK_CMP_INT, w, build.constInt(0), build.cond(IrCondition::Greater), build.vmExit(pcpos));
-        build.inst(IrCmd::CHECK_CMP_INT, fw, build.constInt(32), build.cond(IrCondition::LessEqual), build.vmExit(pcpos));
+        build.inst(
+            IrCmd::CHECK_CMP_INT,
+            fw,
+            build.constInt(32),
+            build.cond(FFlag::LuauNoOverflows ? IrCondition::UnsignedLessEqual : IrCondition::LessEqual),
+            build.vmExit(pcpos)
+        );
 
         IrOp shift1 = build.inst(IrCmd::BITLSHIFT_UINT, build.constInt(0xfffffffe), build.inst(IrCmd::SUB_INT, w, build.constInt(1)));
         IrOp m = build.inst(IrCmd::BITNOT_UINT, shift1);
@@ -1416,10 +1445,6 @@ static BuiltinImplResult translateBuiltinVectorClamp(
     build.loadAndCheckTag(args, LUA_TVECTOR, build.vmExit(pcpos));
     build.loadAndCheckTag(arg3, LUA_TVECTOR, build.vmExit(pcpos));
 
-    IrOp block1 = build.block(IrBlockKind::Internal);
-    IrOp block2 = build.block(IrBlockKind::Internal);
-    IrOp block3 = build.block(IrBlockKind::Internal);
-
     if constexpr (LUA_VECTOR_DOUBLE == 1)
     {
         IrOp valptr = build.inst(IrCmd::LOAD_POINTER, arg1);
@@ -1430,25 +1455,46 @@ static BuiltinImplResult translateBuiltinVectorClamp(
         IrOp xmin = build.inst(IrCmd::BUFFER_READF64, vminptr, build.constInt(0), build.constTag(LUA_TVECTOR));
         IrOp xmax = build.inst(IrCmd::BUFFER_READF64, vmaxptr, build.constInt(0), build.constTag(LUA_TVECTOR));
 
-        build.inst(IrCmd::JUMP_CMP_NUM, xmin, xmax, build.cond(IrCondition::NotLessEqual), fallback, block1);
-
-        build.beginBlock(block1);
+        if (FFlag::LuauCodegenNoCondFallbacks)
+        {
+            build.inst(IrCmd::CHECK_CMP_NUM, xmin, xmax, build.cond(IrCondition::LessEqual), fallback);
+        }
+        else
+        {
+            IrOp block1 = build.block(IrBlockKind::Internal);
+            build.inst(IrCmd::JUMP_CMP_NUM, xmin, xmax, build.cond(IrCondition::NotLessEqual), fallback, block1);
+            build.beginBlock(block1);
+        }
 
         IrOp y = build.inst(IrCmd::BUFFER_READF64, valptr, build.constInt(8), build.constTag(LUA_TVECTOR));
         IrOp ymin = build.inst(IrCmd::BUFFER_READF64, vminptr, build.constInt(8), build.constTag(LUA_TVECTOR));
         IrOp ymax = build.inst(IrCmd::BUFFER_READF64, vmaxptr, build.constInt(8), build.constTag(LUA_TVECTOR));
 
-        build.inst(IrCmd::JUMP_CMP_NUM, ymin, ymax, build.cond(IrCondition::NotLessEqual), fallback, block2);
-
-        build.beginBlock(block2);
+        if (FFlag::LuauCodegenNoCondFallbacks)
+        {
+            build.inst(IrCmd::CHECK_CMP_NUM, ymin, ymax, build.cond(IrCondition::LessEqual), fallback);
+        }
+        else
+        {
+            IrOp block2 = build.block(IrBlockKind::Internal);
+            build.inst(IrCmd::JUMP_CMP_NUM, ymin, ymax, build.cond(IrCondition::NotLessEqual), fallback, block2);
+            build.beginBlock(block2);
+        }
 
         IrOp z = build.inst(IrCmd::BUFFER_READF64, valptr, build.constInt(16), build.constTag(LUA_TVECTOR));
         IrOp zmin = build.inst(IrCmd::BUFFER_READF64, vminptr, build.constInt(16), build.constTag(LUA_TVECTOR));
         IrOp zmax = build.inst(IrCmd::BUFFER_READF64, vmaxptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-        build.inst(IrCmd::JUMP_CMP_NUM, zmin, zmax, build.cond(IrCondition::NotLessEqual), fallback, block3);
-
-        build.beginBlock(block3);
+        if (FFlag::LuauCodegenNoCondFallbacks)
+        {
+            build.inst(IrCmd::CHECK_CMP_NUM, zmin, zmax, build.cond(IrCondition::LessEqual), fallback);
+        }
+        else
+        {
+            IrOp block3 = build.block(IrBlockKind::Internal);
+            build.inst(IrCmd::JUMP_CMP_NUM, zmin, zmax, build.cond(IrCondition::NotLessEqual), fallback, block3);
+            build.beginBlock(block3);
+        }
 
         IrOp xtemp = build.inst(IrCmd::MAX_NUM, xmin, x);
         IrOp xclamped = build.inst(IrCmd::MIN_NUM, xmax, xtemp);
@@ -1467,25 +1513,46 @@ static BuiltinImplResult translateBuiltinVectorClamp(
         IrOp xmin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(0));
         IrOp xmax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(0));
 
-        build.inst(IrCmd::JUMP_CMP_FLOAT, xmin, xmax, build.cond(IrCondition::NotLessEqual), fallback, block1);
-
-        build.beginBlock(block1);
+        if (FFlag::LuauCodegenNoCondFallbacks)
+        {
+            build.inst(IrCmd::CHECK_CMP_FLOAT, xmin, xmax, build.cond(IrCondition::LessEqual), fallback);
+        }
+        else
+        {
+            IrOp block1 = build.block(IrBlockKind::Internal);
+            build.inst(IrCmd::JUMP_CMP_FLOAT, xmin, xmax, build.cond(IrCondition::NotLessEqual), fallback, block1);
+            build.beginBlock(block1);
+        }
 
         IrOp y = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
         IrOp ymin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(4));
         IrOp ymax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(4));
 
-        build.inst(IrCmd::JUMP_CMP_FLOAT, ymin, ymax, build.cond(IrCondition::NotLessEqual), fallback, block2);
-
-        build.beginBlock(block2);
+        if (FFlag::LuauCodegenNoCondFallbacks)
+        {
+            build.inst(IrCmd::CHECK_CMP_FLOAT, ymin, ymax, build.cond(IrCondition::LessEqual), fallback);
+        }
+        else
+        {
+            IrOp block2 = build.block(IrBlockKind::Internal);
+            build.inst(IrCmd::JUMP_CMP_FLOAT, ymin, ymax, build.cond(IrCondition::NotLessEqual), fallback, block2);
+            build.beginBlock(block2);
+        }
 
         IrOp z = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
         IrOp zmin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(8));
         IrOp zmax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(8));
 
-        build.inst(IrCmd::JUMP_CMP_FLOAT, zmin, zmax, build.cond(IrCondition::NotLessEqual), fallback, block3);
-
-        build.beginBlock(block3);
+        if (FFlag::LuauCodegenNoCondFallbacks)
+        {
+            build.inst(IrCmd::CHECK_CMP_FLOAT, zmin, zmax, build.cond(IrCondition::LessEqual), fallback);
+        }
+        else
+        {
+            IrOp block3 = build.block(IrBlockKind::Internal);
+            build.inst(IrCmd::JUMP_CMP_FLOAT, zmin, zmax, build.cond(IrCondition::NotLessEqual), fallback, block3);
+            build.beginBlock(block3);
+        }
 
         IrOp xtemp = build.inst(IrCmd::MAX_FLOAT, xmin, x);
         IrOp xclamped = build.inst(IrCmd::MIN_FLOAT, xmax, xtemp);

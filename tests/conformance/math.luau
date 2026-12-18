@@ -2,6 +2,12 @@
 -- This file is based on Lua 5.x tests -- https://github.com/lua/lua/tree/master/testes
 print("testing numbers and math lib")
 
+local function ecall(fn, ...)
+  local ok, err = pcall(fn, ...)
+  assert(not ok)
+  return err:sub((err:find(": ") or -1) + 2, #err)
+end
+
 do
   local a,b,c = "2", " 3e0 ", " 10  "
   assert(a+b == 5 and -b == -3 and b+"2" == 5 and "10"-c == 0)
@@ -143,7 +149,7 @@ repeat
   i=i+1
 until i > 1000
 f = f .. "}"
-assert(loadstring(f))()
+assert(loadstring(f, nil, false))()
 
 assert(eq(a[300][1], math.sin(300)))
 assert(eq(a[600][1], math.sin(600)))
@@ -342,6 +348,13 @@ assert(math.clamp(noinline(-1), 0, 1) == 0)
 assert(math.clamp(noinline(0.5), 0, 1) == 0.5)
 assert(math.clamp(noinline(2), 0, 1) == 1)
 assert(math.clamp(noinline(4), 0, 0) == 0)
+
+do
+  local function clamp(a: number, b: number)
+    return math.clamp(0, a + 1, b - 1)
+  end
+  assert(ecall(clamp, 1, 1, nil, nil, "min", "max") == "invalid argument #3 to 'clamp' (max must be greater than or equal to min)")
+end
 
 -- round
 assert(math.round(0) == 0)

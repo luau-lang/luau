@@ -13,6 +13,7 @@ LUAU_FASTFLAG(LuauNoInline)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 
 using namespace Luau;
 
@@ -383,6 +384,62 @@ TEST_CASE("while_loop_spaces_around_tokens")
 
     const std::string four = R"( while f(x) do print()    end )";
     CHECK_EQ(four, prettyPrint(four).code);
+}
+
+TEST_CASE("try_catch")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauTryCatchSyntax, true};
+
+    const std::string code = R"(
+try
+    local data = load()
+    result = process(data)
+catch err then
+    print(err)
+end
+)";
+    CHECK_EQ(code, prettyPrint(code).code);
+}
+
+TEST_CASE("try_catch_spaces_around_tokens")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauTryCatchSyntax, true};
+
+    const std::string one = R"( try    f() catch e then g() end )";
+    CHECK_EQ(one, prettyPrint(one).code);
+
+    const std::string two = R"( try f()    catch e then g() end )";
+    CHECK_EQ(two, prettyPrint(two).code);
+
+    const std::string three = R"( try f() catch    e then g() end )";
+    CHECK_EQ(three, prettyPrint(three).code);
+
+    const std::string four = R"( try f() catch e    then g() end )";
+    CHECK_EQ(four, prettyPrint(four).code);
+
+    const std::string five = R"( try f() catch e then g()    end )";
+    CHECK_EQ(five, prettyPrint(five).code);
+}
+
+TEST_CASE("try_catch_nested_and_empty")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauTryCatchSyntax, true};
+
+    const std::string code = R"( try try catch a then end catch b then end )";
+    CHECK_EQ(code, prettyPrint(code).code);
+}
+
+TEST_CASE("try_catch_without_cst")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauTryCatchSyntax, true};
+
+    const std::string code = "try f() catch e then g(e) end";
+    Allocator allocator;
+    AstNameTable names(allocator);
+    ParseResult result = Parser::parse(code.c_str(), code.size(), names, allocator, ParseOptions{});
+    REQUIRE(result.errors.empty());
+
+    CHECK_EQ(code, prettyPrint(*result.root));
 }
 
 TEST_CASE("repeat_until_loop")

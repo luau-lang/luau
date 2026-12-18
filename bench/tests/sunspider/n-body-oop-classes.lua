@@ -176,4 +176,4 @@ function runIteration()
     end
 end
 
-bench.runCode(runIteration, "n-body-oop classes")
+bench.runCode(runIteration, "n-body-oop-classes")

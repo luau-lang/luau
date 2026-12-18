@@ -8,6 +8,7 @@
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAGVARIABLE(LuauInlinerNamecallSelfFromMove)
 LUAU_FASTFLAGVARIABLE(LuauBytecodeLoadbSkip)
+LUAU_FASTFLAGVARIABLE(LuauBytecodeLongJumpParse)
 
 namespace Luau
 {

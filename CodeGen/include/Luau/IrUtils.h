@@ -72,6 +72,7 @@ inline bool isNonTerminatingJump(IrCmd cmd)
     case IrCmd::CHECK_BUFFER_LEN:
     case IrCmd::CHECK_USERDATA_TAG:
     case IrCmd::CHECK_CMP_NUM:
+    case IrCmd::CHECK_CMP_FLOAT:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:
     case IrCmd::CHECK_DIV_INT64:

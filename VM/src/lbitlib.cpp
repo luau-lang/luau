@@ -5,6 +5,8 @@
 #include "lcommon.h"
 #include "lnumutils.h"
 
+LUAU_FASTFLAGVARIABLE(LuauNoOverflows)
+
 #define ALLONES ~0u
 #define NBITS int(8 * sizeof(unsigned))
 
@@ -13,6 +15,9 @@
 
 // builds a number with 'n' ones (1 <= n <= NBITS)
 #define mask(n) (~((ALLONES << 1) << ((n)-1)))
+
+// negates an integer without signed overflow
+#define negate(n) (~unsigned(n) + 1)
 
 typedef unsigned b_uint;
 
@@ -70,12 +75,24 @@ static int b_shift(lua_State* L, b_uint r, int i)
 {
     if (i < 0)
     { // shift right?
-        i = -i;
-        r = trim(r);
-        if (i >= NBITS)
-            r = 0;
+        if (FFlag::LuauNoOverflows)
+        {
+            unsigned shift = negate(i);
+            r = trim(r);
+            if (shift >= NBITS)
+                r = 0;
+            else
+                r >>= shift;
+        }
         else
-            r >>= i;
+        {
+            i = -i;
+            r = trim(r);
+            if (i >= NBITS)
+                r = 0;
+            else
+                r >>= i;
+        }
     }
     else
     { // shift left
@@ -96,7 +113,7 @@ static int b_lshift(lua_State* L)
 
 static int b_rshift(lua_State* L)
 {
-    return b_shift(L, luaL_checkunsigned(L, 1), -luaL_checkinteger(L, 2));
+    return b_shift(L, luaL_checkunsigned(L, 1), FFlag::LuauNoOverflows ? negate(luaL_checkinteger(L, 2)) : -luaL_checkinteger(L, 2));
 }
 
 static int b_arshift(lua_State* L)
@@ -104,7 +121,7 @@ static int b_arshift(lua_State* L)
     b_uint r = luaL_checkunsigned(L, 1);
     int i = luaL_checkinteger(L, 2);
     if (i < 0 || !(r & ((b_uint)1 << (NBITS - 1))))
-        return b_shift(L, r, -i);
+        return b_shift(L, r, FFlag::LuauNoOverflows ? negate(i) : -i);
     else
     { // arithmetic shift for 'negative' number
         if (i >= NBITS)
@@ -134,7 +151,7 @@ static int b_lrot(lua_State* L)
 
 static int b_rrot(lua_State* L)
 {
-    return b_rot(L, -luaL_checkinteger(L, 2));
+    return b_rot(L, FFlag::LuauNoOverflows ? negate(luaL_checkinteger(L, 2)) : -luaL_checkinteger(L, 2));
 }
 
 /*
@@ -149,8 +166,19 @@ static int fieldargs(lua_State* L, int farg, int* width)
     int w = luaL_optinteger(L, farg + 1, 1);
     luaL_argcheck(L, 0 <= f, farg, "field cannot be negative");
     luaL_argcheck(L, 0 < w, farg + 1, "width must be positive");
-    if (f + w > NBITS)
-        luaL_error(L, "trying to access non-existent bits");
+
+    if (FFlag::LuauNoOverflows)
+    {
+        // cast to unsigned to avoid a signed integer overflow
+        if (unsigned(f) + w > NBITS)
+            luaL_error(L, "trying to access non-existent bits");
+    }
+    else
+    {
+        if (f + w > NBITS)
+            luaL_error(L, "trying to access non-existent bits");
+    }
+
     *width = w;
     return f;
 }

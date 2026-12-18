@@ -107,4 +107,4 @@ end
 
 end
 
-bench.runCode(test, "neural")
+bench.runCode(test, "neural-classes")

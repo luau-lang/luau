@@ -11614,4 +11614,4 @@ end
 
 end
 
-bench.runCode(test, "air classes")
+bench.runCode(test, "air-classes")

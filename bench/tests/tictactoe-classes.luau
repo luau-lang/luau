@@ -194,4 +194,4 @@ local function test()
     return t1-t0
 end
 
-bench.runCode(test, "tictactoe with classes")
+bench.runCode(test, "tictactoe-classes")

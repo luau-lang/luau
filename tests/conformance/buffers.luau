@@ -339,6 +339,8 @@ local function boundchecks()
   assert(ecall(function() buffer.copy(b, 30, b, -1, 10) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.copy(b, 30, b, -10, 10) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.copy(b, 30, b, -100000, 10) end) == "buffer access out of bounds")
+  assert(ecall(function() buffer.copy(b, 0, b, -2^31) end) == "buffer access out of bounds")
+  assert(ecall(function() buffer.copy(b, 0, b, -2^31, 1) end) == "buffer access out of bounds")
 
   local b2 = buffer.create(1024)
   assert(ecall(function() buffer.copy(b, -200, b, 200, 200) end) == "buffer access out of bounds")
@@ -694,6 +696,8 @@ local function fill()
   assert(ecall(function() buffer.fill(b, 0, 1, 11) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.fill(b, 5, 1, 6) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.fill(b, 5, 1, -1) end) == "buffer access out of bounds")
+  assert(ecall(function() buffer.fill(b, -2^31, 1) end) == "buffer access out of bounds")
+  assert(ecall(function() buffer.fill(b, -2^31, 1, 1) end) == "buffer access out of bounds")
 
   assert(not native_check or is_native_if_supported())
 end

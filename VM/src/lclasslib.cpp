@@ -6,9 +6,9 @@
 #include "lstate.h"
 
 /**
- * class.isinstance(obj: any, class: class): boolean
+ * class.isa(obj: any, class: class): boolean
  */
-static int class_isinstance(lua_State* L)
+static int class_isa(lua_State* L)
 {
     luaL_checkany(L, 1);
     luaL_checktype(L, 2, LUA_TCLASS);
@@ -45,7 +45,7 @@ static int class_classof(lua_State* L)
 }
 
 static const luaL_Reg classlib[] = {
-    {"isinstance", class_isinstance},
+    {"isa", class_isa},
     {"classof", class_classof},
     {nullptr, nullptr},
 };

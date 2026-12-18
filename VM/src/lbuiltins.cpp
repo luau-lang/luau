@@ -26,6 +26,8 @@
 #endif
 #endif
 
+LUAU_FASTFLAG(LuauNoOverflows)
+
 // luauF functions implement FASTCALL instruction that performs a direct execution of some builtin functions from the VM
 // The rule of thumb is that FASTCALL functions can not call user code, yield, fail, or reallocate stack.
 // If types of the arguments mismatch, luauF_* needs to return -1 and the execution will fall back to the usual call path
@@ -626,7 +628,8 @@ static int luauF_extract(lua_State* L, StkId res, TValue* arg0, int nresults, St
             double a3 = nvalue(args + 1);
             int w = int(a3);
 
-            if (f >= 0 && w > 0 && f + w <= 32)
+            // cast to unsigned to avoid a signed integer overflow
+            if (f >= 0 && w > 0 && (FFlag::LuauNoOverflows ? unsigned(f) + w <= 32 : f + w <= 32))
             {
                 uint32_t m = ~(0xfffffffeu << (w - 1));
                 uint32_t r = (n >> f) & m;
@@ -655,7 +658,17 @@ static int luauF_lrotate(lua_State* L, StkId res, TValue* arg0, int nresults, St
 #ifdef _MSC_VER
         uint32_t r = _rotl(u, s);
 #else
-        uint32_t r = (u << (s & 31)) | (u >> ((32 - s) & 31));
+        uint32_t r;
+
+        if (FFlag::LuauNoOverflows)
+        {
+            unsigned n = unsigned(s) & 31;
+            r = (u << n) | (u >> ((32 - n) & 31));
+        }
+        else
+        {
+            r = (u << (s & 31)) | (u >> ((32 - s) & 31));
+        }
 #endif
 
         setnvalue(res, double(r));
@@ -719,7 +732,8 @@ static int luauF_replace(lua_State* L, StkId res, TValue* arg0, int nresults, St
             double a4 = nvalue(args + 2);
             int w = int(a4);
 
-            if (f >= 0 && w > 0 && f + w <= 32)
+            // cast to unsigned to avoid a signed integer overflow
+            if (f >= 0 && w > 0 && (FFlag::LuauNoOverflows ? unsigned(f) + w <= 32 : f + w <= 32))
             {
                 uint32_t m = ~(0xfffffffeu << (w - 1));
                 uint32_t r = (n & ~(m << f)) | ((v & m) << f);
@@ -748,7 +762,17 @@ static int luauF_rrotate(lua_State* L, StkId res, TValue* arg0, int nresults, St
 #ifdef _MSC_VER
         uint32_t r = _rotr(u, s);
 #else
-        uint32_t r = (u >> (s & 31)) | (u << ((32 - s) & 31));
+        uint32_t r;
+
+        if (FFlag::LuauNoOverflows)
+        {
+            unsigned n = unsigned(s) & 31;
+            r = (u >> n) | (u << ((32 - n) & 31));
+        }
+        else
+        {
+            r = (u >> (s & 31)) | (u << ((32 - s) & 31));
+        }
 #endif
 
         setnvalue(res, double(r));

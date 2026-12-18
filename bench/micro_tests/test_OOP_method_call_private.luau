@@ -26,4 +26,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: private method call")
+bench.runCode(test, "OOP: private method call-classes")

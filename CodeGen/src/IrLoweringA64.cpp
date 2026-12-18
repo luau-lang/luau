@@ -14,7 +14,10 @@
 #include "lgc.h"
 
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAG(LuauCodegenBufferMergeStrict)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
+LUAU_FASTFLAG(LuauCodegenTruthyRestore)
+LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
 
 namespace Luau
 {
@@ -1303,11 +1306,14 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regA64 = regs.allocReuse(KindA64::w, index, {OP_A(inst), OP_B(inst)});
 
+        // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+        RegisterA64 opB = FFlag::LuauCodegenTruthyRestore && OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : noreg;
+
         if (OP_A(inst).kind == IrOpKind::Constant)
         {
             // other cases should've been constant folded
             CODEGEN_ASSERT(tagOp(OP_A(inst)) == LUA_TBOOLEAN);
-            build.eor(inst.regA64, regOp(OP_B(inst)), 1);
+            build.eor(inst.regA64, FFlag::LuauCodegenTruthyRestore ? opB : regOp(OP_B(inst)), 1);
         }
         else
         {
@@ -1321,7 +1327,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             if (OP_B(inst).kind == IrOpKind::Constant)
                 build.mov(inst.regA64, intOp(OP_B(inst)) == 0 ? 1 : 0);
             else
-                build.eor(inst.regA64, regOp(OP_B(inst)), 1); // boolean => invert value
+                build.eor(inst.regA64, FFlag::LuauCodegenTruthyRestore ? opB : regOp(OP_B(inst)), 1); // boolean => invert value
 
             build.b(exit);
 
@@ -2486,6 +2492,9 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // Constant tags which don't require boolean value check should've been removed in constant folding
         CODEGEN_ASSERT(OP_A(inst).kind != IrOpKind::Constant || tagOp(OP_A(inst)) == LUA_TBOOLEAN);
 
+        // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+        RegisterA64 opB = FFlag::LuauCodegenTruthyRestore && OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : noreg;
+
         Label fresh; // used when guard aborts execution or jumps to a VM exit
         Label& target = getTargetLabel(OP_C(inst), index, fresh);
 
@@ -2505,7 +2514,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // fail to fallback on 'false' boolean value (falsy)
         if (OP_B(inst).kind != IrOpKind::Constant)
         {
-            build.cbz(regOp(OP_B(inst)), target);
+            build.cbz(FFlag::LuauCodegenTruthyRestore ? opB : regOp(OP_B(inst)), target);
         }
         else
         {
@@ -2677,11 +2686,14 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         Label fresh; // used when guard aborts execution or jumps to a VM exit
         Label& target = getTargetLabel(OP_F(inst), index, fresh);
 
-        // Check if we are acting not only as a guard for the size, but as a guard that offset represents an exact integer
+        // Check if we are acting not only as a guard for the size, but as a guard that E represents an exact integer
         if (OP_E(inst).kind != IrOpKind::Undef)
         {
-            CODEGEN_ASSERT(getCmdValueKind(function.instOp(OP_B(inst)).cmd) == IrValueKind::Int);
-            CODEGEN_ASSERT(!producesDirtyHighRegisterBits(function.instOp(OP_B(inst)).cmd)); // Ensure that high register bits are cleared
+            if (!FFlag::LuauCodegenBufferMergeStrict)
+            {
+                CODEGEN_ASSERT(getCmdValueKind(function.instOp(OP_B(inst)).cmd) == IrValueKind::Int);
+                CODEGEN_ASSERT(!producesDirtyHighRegisterBits(function.instOp(OP_B(inst)).cmd)); // Ensure that high register bits are cleared
+            }
 
             if ((build.features & Feature_JSCVT) != 0)
             {
@@ -2694,7 +2706,25 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             {
                 RegisterA64 temp = tempD;
 
-                build.scvtf(temp, regB);
+                if (FFlag::LuauCodegenBufferMergeStrict)
+                {
+                    IrInst* base = function.asInstOp(OP_B(inst));
+
+                    if (base && base->cmd == IrCmd::NUM_TO_INT && OP_A(base) == OP_E(inst))
+                    {
+                        build.scvtf(temp, regB);
+                    }
+                    else
+                    {
+                        build.fcvtzs(tempW1, regE);
+                        build.scvtf(temp, tempW1);
+                    }
+                }
+                else
+                {
+                    build.scvtf(temp, regB);
+                }
+
                 build.fcmp(regE, temp);
                 build.b(ConditionA64::NotEqual, target);
             }
@@ -2790,7 +2820,29 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         RegisterA64 tempA = tempDouble(OP_A(inst));
 
-        build.fcmp(tempA, tempDouble(OP_B(inst)));
+        if (FFlag::LuauCodegenNoCondFallbacks && OP_B(inst).kind == IrOpKind::Constant && doubleOp(OP_B(inst)) == 0.0)
+            build.fcmpz(tempA);
+        else
+            build.fcmp(tempA, tempDouble(OP_B(inst)));
+
+        build.b(getConditionFP(getNegatedCondition(cond)), fail);
+
+        finalizeTargetLabel(OP_D(inst), index, fresh);
+        break;
+    }
+    case IrCmd::CHECK_CMP_FLOAT:
+    {
+        IrCondition cond = conditionOp(OP_C(inst));
+        Label fresh;
+        Label& fail = getTargetLabel(OP_D(inst), index, fresh);
+
+        RegisterA64 tempA = tempFloat(OP_A(inst));
+
+        if (OP_B(inst).kind == IrOpKind::Constant && float(doubleOp(OP_B(inst))) == 0.0f)
+            build.fcmpz(tempA);
+        else
+            build.fcmp(tempA, tempFloat(OP_B(inst)));
+
         build.b(getConditionFP(getNegatedCondition(cond)), fail);
 
         finalizeTargetLabel(OP_D(inst), index, fresh);

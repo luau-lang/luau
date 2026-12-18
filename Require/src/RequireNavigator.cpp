@@ -13,6 +13,8 @@
 #include <optional>
 #include <utility>
 
+LUAU_FASTFLAGVARIABLE(LuauRequireGetAliasFallback)
+
 namespace Luau::Require
 {
 
@@ -264,7 +266,13 @@ Error Navigator::navigateToAndPopulateConfig(const std::string& desiredAlias, Co
             {
                 std::optional<std::string> aliasPath = navigationContext.getAlias(desiredAlias);
                 if (!aliasPath)
+                {
+                    // getAlias has searched every remaining config, so an embedder that opts in
+                    // gets the alias in toAliasFallback, as the GetConfig behavior does.
+                    if (FFlag::LuauRequireGetAliasFallback && navigationContext.shouldFallbackOnGetAliasMiss())
+                        break;
                     return "could not resolve alias \"" + desiredAlias + "\"";
+                }
                 config.setAlias(desiredAlias, *aliasPath);
                 break;
             }

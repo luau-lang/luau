@@ -21,6 +21,7 @@
 #include <math.h>
 
 LUAU_FASTFLAGVARIABLE(LuauCodegenIterativeKill)
+LUAU_FASTFLAG(LuauCodegenBufferMergeStrict)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 namespace Luau
@@ -355,6 +356,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_BUFFER_LEN:
     case IrCmd::CHECK_USERDATA_TAG:
     case IrCmd::CHECK_CMP_NUM:
+    case IrCmd::CHECK_CMP_FLOAT:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:
     case IrCmd::INTERRUPT:
@@ -1538,6 +1540,15 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
                 replace(function, block, index, {IrCmd::JUMP, {OP_D(inst)}});
         }
         break;
+    case IrCmd::CHECK_CMP_FLOAT:
+        if (OP_A(inst).kind == IrOpKind::Constant && OP_B(inst).kind == IrOpKind::Constant)
+        {
+            if (compare(float(function.doubleOp(OP_A(inst))), float(function.doubleOp(OP_B(inst))), conditionOp(OP_C(inst))))
+                kill(function, inst);
+            else
+                replace(function, block, index, {IrCmd::JUMP, {OP_D(inst)}});
+        }
+        break;
     case IrCmd::CHECK_CMP_INT:
         if (OP_A(inst).kind == IrOpKind::Constant && OP_B(inst).kind == IrOpKind::Constant)
         {
@@ -1941,7 +1952,17 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
             substitute(function, inst, build.constInt(countrz(unsigned(function.intOp(OP_A(inst))))));
         break;
     case IrCmd::CHECK_BUFFER_LEN:
-        if (OP_B(inst).kind == IrOpKind::Constant && OP_E(inst).kind == IrOpKind::Constant)
+        if (FFlag::LuauCodegenBufferMergeStrict)
+        {
+            if (std::optional<double> source = function.asDoubleOp(OP_E(inst)))
+            {
+                if (*source >= double(INT_MIN) && *source <= double(INT_MAX) && double(int(*source)) == *source)
+                    replace(function, OP_E(inst), build.undef());
+                else
+                    replace(function, block, index, {IrCmd::JUMP, {OP_F(inst)}});
+            }
+        }
+        else if (OP_B(inst).kind == IrOpKind::Constant && OP_E(inst).kind == IrOpKind::Constant)
         {
             // If base offset and base offset source double value are both constants, we can get rid of that check or fallback
             if (double(function.intOp(OP_B(inst))) == function.doubleOp(OP_E(inst)))

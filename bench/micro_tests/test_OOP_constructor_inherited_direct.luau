@@ -20,4 +20,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: inherited constructor")
+bench.runCode(test, "OOP: inherited constructor-classes")

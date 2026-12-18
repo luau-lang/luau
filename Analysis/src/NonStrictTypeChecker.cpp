@@ -23,7 +23,6 @@
 LUAU_FASTFLAG(DebugLuauMagicTypes)
 
 LUAU_FASTINTVARIABLE(LuauNonStrictTypeCheckerRecursionLimit, 300)
-LUAU_FASTFLAGVARIABLE(LuauAddRecursionCounterToNonStrictTypeChecker)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 
 namespace Luau
@@ -294,13 +293,9 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstStatBlock* block)
     {
-        std::optional<RecursionCounter> _rc;
-        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
-        {
-            _rc.emplace(&nonStrictRecursionCount);
-            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
-                return {};
-        }
+        RecursionCounter _rc(&nonStrictRecursionCount);
+        if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+            return {};
 
         auto StackPusher = pushStack(block);
         NonStrictContext ctx;
@@ -589,13 +584,9 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstExpr* expr, ValueContext context)
     {
-        std::optional<RecursionCounter> _rc;
-        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
-        {
-            _rc.emplace(&nonStrictRecursionCount);
-            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
-                return {};
-        }
+        RecursionCounter _rc(&nonStrictRecursionCount);
+        if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+            return {};
 
         auto pusher = pushStack(expr);
         if (auto e = expr->as<AstExprGroup>())
@@ -870,13 +861,9 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstExprTable* table)
     {
-        std::optional<RecursionCounter> _rc;
-        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
-        {
-            _rc.emplace(&nonStrictRecursionCount);
-            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
-                return {};
-        }
+        RecursionCounter _rc(&nonStrictRecursionCount);
+        if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+            return {};
 
         for (auto [_, key, value] : table->items)
         {

@@ -78,4 +78,4 @@ print(S)
 
 end
 
-bench.runCode(test, "mandel classes")
+bench.runCode(test, "mandel-classes")

@@ -85,13 +85,13 @@ static std::optional<AstExpr*> matchRequire(const AstExprCall& call)
 }
 
 
-static const RefinementKey* matchIsInstanceGuard(const AstExprCall& call, NotNull<const DataFlowGraph> dfg)
+static const RefinementKey* matchIsaGuard(const AstExprCall& call, NotNull<const DataFlowGraph> dfg)
 {
     AstExprIndexName* index = call.func->as<AstExprIndexName>();
     if (!index || index->op != '.')
         return nullptr;
 
-    if (index->index != "isinstance")
+    if (index->index != "isa")
         return nullptr;
 
     if (!index->expr->is<AstExprGlobal>())
@@ -3250,7 +3250,7 @@ InferencePack ConstraintGenerator::checkExprCall(
 
     if (FFlag::DebugLuauUserDefinedClasses)
     {
-        if (auto instanceGuard = matchIsInstanceGuard(*call, dfg))
+        if (auto instanceGuard = matchIsaGuard(*call, dfg))
         {
             if (args.size() >= 2)
             {

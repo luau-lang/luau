@@ -77,5 +77,5 @@ end
 renderDemo()
 
 
-bench.runCode(renderDemo, "charonvg-scene")
+bench.runCode(renderDemo, "charonvg-scene-classes")
 

@@ -723,12 +723,12 @@ enum class IrCmd : uint8_t
     CHECK_NODE_VALUE,
 
     // Guard against access at specified offset with [min, max) range of bytes overflowing the buffer length
-    // When base offset source number is provided, instruction will additionally validate that the integer and double versions of base are exact
+    // When guard value is provided, instruction will additionally validate that it holds an exact integer value
     // A: pointer (buffer)
     // B: int (base offset)
     // C: int (access range min inclusive)
     // D: int (access range max exclusive)
-    // E: double/undef (base offset source double)
+    // E: double/undef (optional guard value)
     // F: block/vmexit/undef
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_BUFFER_LEN,
@@ -746,6 +746,13 @@ enum class IrCmd : uint8_t
     // D: block/vmexit/undef
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_CMP_NUM,
+
+    // Guard against the result of float number comparison being false
+    // A, B: float
+    // C: condition
+    // D: block/vmexit/undef
+    // When undef is specified instead of a block, execution is aborted on check failure
+    CHECK_CMP_FLOAT,
 
     // Guard against the result of integer comparison being false
     // A, B: int

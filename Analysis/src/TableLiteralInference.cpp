@@ -15,6 +15,8 @@
 #include "Luau/TypeUtils.h"
 #include "Luau/Unifier2.h"
 
+#include <cstdlib>
+
 namespace Luau
 {
 

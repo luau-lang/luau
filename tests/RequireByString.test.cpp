@@ -10,12 +10,14 @@
 #include "Luau/Repl.h"
 #include "Luau/ReplRequirer.h"
 #include "Luau/Require.h"
+#include "Luau/RequireNavigator.h"
 #include "Luau/FileUtils.h"
 
 #include "doctest.h"
 
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -29,6 +31,7 @@ LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAG(LuauCyclicRequireShortCircuit)
 LUAU_FASTFLAG(LuauExportedTypesParticipateInScc)
+LUAU_FASTFLAG(LuauRequireGetAliasFallback)
 
 TEST_SUITE_BEGIN("RequireByStringTests");
 
@@ -820,6 +823,301 @@ TEST_CASE_FIXTURE(ReplWithPathFixture, "RequireCyclicTypeOnlyExportNonTableRetur
         "cyclic_typeonly_c.luau:2: error while running module",
         "cyclic_typeonly_d.luau:1: error while running module",
         });
+}
+
+namespace
+{
+
+// A GetAlias-behavior context with one config, in the requirer's parent, that defines @found
+// and @chained (an alias of @missing). With grandparentConfig, the grandparent has a config that
+// defines nothing. Navigation always succeeds; toAliasFallback calls are counted. It keeps the
+// default shouldFallbackOnGetAliasMiss, as an embedder written before it existed does.
+class DefaultGetAliasNavigationContext : public Require::NavigationContext
+{
+public:
+    bool configAmbiguous = false;
+    bool grandparentConfig = false;
+    int fallbackCalls = 0;
+
+    NavigateResult resetToRequirer() override
+    {
+        depth = 0;
+        return NavigateResult::Success;
+    }
+    NavigateResult jumpToAlias(const std::string& path) override
+    {
+        return NavigateResult::Success;
+    }
+    NavigateResult toAliasFallback(const std::string& aliasUnprefixed) override
+    {
+        ++fallbackCalls;
+        return NavigateResult::Success;
+    }
+    NavigateResult toParent() override
+    {
+        if (depth >= 2)
+            return NavigateResult::NotFound;
+        ++depth;
+        return NavigateResult::Success;
+    }
+    NavigateResult toChild(const std::string& component) override
+    {
+        return NavigateResult::Success;
+    }
+    ConfigStatus getConfigStatus() const override
+    {
+        if (depth == 2)
+            return grandparentConfig ? ConfigStatus::PresentLuau : ConfigStatus::Absent;
+        if (depth != 1)
+            return ConfigStatus::Absent;
+        return configAmbiguous ? ConfigStatus::Ambiguous : ConfigStatus::PresentLuau;
+    }
+    std::optional<std::string> getAlias(const std::string& alias) override
+    {
+        if (depth != 1)
+            return std::nullopt;
+        if (alias == "found")
+            return "./found";
+        if (alias == "chained")
+            return "@missing";
+        return std::nullopt;
+    }
+
+private:
+    int depth = 0;
+};
+
+class GetAliasNavigationContext : public DefaultGetAliasNavigationContext
+{
+public:
+    bool optIn = false;
+
+    bool shouldFallbackOnGetAliasMiss() const override
+    {
+        return optIn;
+    }
+};
+
+class RecordingErrorHandler : public Require::ErrorHandler
+{
+public:
+    void reportError(std::string message) override
+    {
+        error = std::move(message);
+    }
+
+    std::string error;
+};
+
+// The same shape through the C API: get_alias puts the runtime in the GetAlias behavior. With
+// configPresent, the requirer's parent has a config that defines no aliases.
+struct CApiGetAliasContext
+{
+    bool configPresent = true;
+    int depth = 0;
+    int fallbackCalls = 0;
+};
+
+void initCApiGetAliasConfig(luarequire_Configuration* config)
+{
+    config->is_require_allowed = [](lua_State* L, void* ctx, const char* requirerChunkname)
+    {
+        return true;
+    };
+    config->reset = [](lua_State* L, void* ctx, const char* requirerChunkname)
+    {
+        static_cast<CApiGetAliasContext*>(ctx)->depth = 0;
+        return NAVIGATE_SUCCESS;
+    };
+    config->jump_to_alias = [](lua_State* L, void* ctx, const char* path)
+    {
+        return NAVIGATE_NOT_FOUND;
+    };
+    config->to_alias_fallback = [](lua_State* L, void* ctx, const char* aliasUnprefixed)
+    {
+        ++static_cast<CApiGetAliasContext*>(ctx)->fallbackCalls;
+        return NAVIGATE_NOT_FOUND;
+    };
+    config->to_parent = [](lua_State* L, void* ctx)
+    {
+        CApiGetAliasContext* context = static_cast<CApiGetAliasContext*>(ctx);
+        if (context->depth >= 1)
+            return NAVIGATE_NOT_FOUND;
+        ++context->depth;
+        return NAVIGATE_SUCCESS;
+    };
+    config->to_child = [](lua_State* L, void* ctx, const char* name)
+    {
+        return NAVIGATE_NOT_FOUND;
+    };
+    config->is_module_present = [](lua_State* L, void* ctx)
+    {
+        return false;
+    };
+    config->get_chunkname = [](lua_State* L, void* ctx, char* buffer, size_t bufferSize, size_t* sizeOut)
+    {
+        return WRITE_FAILURE;
+    };
+    config->get_loadname = [](lua_State* L, void* ctx, char* buffer, size_t bufferSize, size_t* sizeOut)
+    {
+        return WRITE_FAILURE;
+    };
+    config->get_cache_key = [](lua_State* L, void* ctx, char* buffer, size_t bufferSize, size_t* sizeOut)
+    {
+        return WRITE_FAILURE;
+    };
+    config->get_config_status = [](lua_State* L, void* ctx)
+    {
+        const CApiGetAliasContext* context = static_cast<const CApiGetAliasContext*>(ctx);
+        return context->configPresent && context->depth == 1 ? CONFIG_PRESENT_LUAU : CONFIG_ABSENT;
+    };
+    config->get_alias = [](lua_State* L, void* ctx, const char* alias, char* buffer, size_t bufferSize, size_t* sizeOut)
+    {
+        return WRITE_FAILURE;
+    };
+    config->load = [](lua_State* L, void* ctx, const char* path, const char* chunkname, const char* loadname)
+    {
+        return 0;
+    };
+}
+
+std::string requireErrorThroughCApi(CApiGetAliasContext& context, const char* path)
+{
+    std::unique_ptr<lua_State, void (*)(lua_State*)> L{luaL_newstate(), lua_close};
+    luarequire_pushproxyrequire(L.get(), initCApiGetAliasConfig, &context);
+    lua_pushstring(L.get(), path);
+    lua_pushstring(L.get(), "=requirer");
+    REQUIRE(lua_pcall(L.get(), 2, 1, 0) != LUA_OK);
+    return lua_tostring(L.get(), -1);
+}
+
+} // namespace
+
+TEST_CASE("GetAliasMissErrorsByDefault")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    DefaultGetAliasNavigationContext context;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@missing") == Require::Navigator::Status::ErrorReported);
+    CHECK(errorHandler.error == "could not resolve alias \"missing\"");
+    CHECK(context.fallbackCalls == 0);
+}
+
+TEST_CASE("CApiGetAliasMissErrorsWithFallbackFlagOn")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    CApiGetAliasContext context;
+
+    std::string error = requireErrorThroughCApi(context, "@missing");
+    CHECK_MESSAGE(error.find("could not resolve alias \"missing\"") != std::string::npos, error);
+    CHECK(context.fallbackCalls == 0);
+}
+
+TEST_CASE("CApiFallbackStillRunsWithoutConfig")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    CApiGetAliasContext context;
+    context.configPresent = false;
+
+    std::string error = requireErrorThroughCApi(context, "@missing");
+    CHECK_MESSAGE(error.find("@missing is not a valid alias") != std::string::npos, error);
+    CHECK(context.fallbackCalls == 1);
+}
+
+TEST_CASE("GetAliasMissReachesFallbackWhenOptedIn")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    GetAliasNavigationContext context;
+    context.optIn = true;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@missing") == Require::Navigator::Status::Success);
+    CHECK(context.fallbackCalls == 1);
+}
+
+TEST_CASE("GetAliasMissErrorsWithoutOptIn")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    GetAliasNavigationContext context;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@missing") == Require::Navigator::Status::ErrorReported);
+    CHECK(errorHandler.error == "could not resolve alias \"missing\"");
+    CHECK(context.fallbackCalls == 0);
+}
+
+TEST_CASE("GetAliasMissErrorsWithFallbackFlagOff")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, false};
+    GetAliasNavigationContext context;
+    context.optIn = true;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@missing") == Require::Navigator::Status::ErrorReported);
+    CHECK(errorHandler.error == "could not resolve alias \"missing\"");
+    CHECK(context.fallbackCalls == 0);
+}
+
+TEST_CASE("GetAliasHitSkipsFallback")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    GetAliasNavigationContext context;
+    context.optIn = true;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@found") == Require::Navigator::Status::Success);
+    CHECK(context.fallbackCalls == 0);
+}
+
+// A chained alias searches again from the config that defined it, and the opt-in governs a miss there too.
+TEST_CASE("ChainedGetAliasMissErrorsByDefault")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    DefaultGetAliasNavigationContext context;
+    context.grandparentConfig = true;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@chained") == Require::Navigator::Status::ErrorReported);
+    CHECK(errorHandler.error == "could not resolve alias \"missing\"");
+    CHECK(context.fallbackCalls == 0);
+}
+
+TEST_CASE("ChainedGetAliasMissReachesFallbackWhenOptedIn")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    GetAliasNavigationContext context;
+    context.optIn = true;
+    context.grandparentConfig = true;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@chained") == Require::Navigator::Status::Success);
+    CHECK(context.fallbackCalls == 1);
+}
+
+// With no config above the one that defined it, a chained alias reaches toAliasFallback as before
+// the opt-in existed.
+TEST_CASE("ChainedAliasWithoutHigherConfigReachesFallbackByDefault")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    DefaultGetAliasNavigationContext context;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@chained") == Require::Navigator::Status::Success);
+    CHECK(context.fallbackCalls == 1);
+}
+
+TEST_CASE("GetAliasAmbiguousConfigErrorsWhenOptedIn")
+{
+    ScopedFastFlag sff{FFlag::LuauRequireGetAliasFallback, true};
+    GetAliasNavigationContext context;
+    context.optIn = true;
+    context.configAmbiguous = true;
+    RecordingErrorHandler errorHandler;
+
+    CHECK(Require::Navigator(context, errorHandler).navigate("@missing") == Require::Navigator::Status::ErrorReported);
+    CHECK(errorHandler.error == "could not resolve alias \"missing\" (ambiguous configuration file)");
+    CHECK(context.fallbackCalls == 0);
 }
 
 TEST_SUITE_END();

@@ -30,4 +30,4 @@ local function test()
     end
 end
 
-bench.runCode(test, "charonvg-rgba")
+bench.runCode(test, "charonvg-rgba-classes")

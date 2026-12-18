@@ -18,7 +18,7 @@
 
 #include <string.h>
 
-LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
+LUAU_FASTFLAGVARIABLE(LuauProtectedErrorBeforeHandler)
 
 // keep max stack allocation request under 1GB
 #define MAX_STACK_SIZE (int(1024 / sizeof(TValue)) * 1024 * 1024)
@@ -633,6 +633,11 @@ static void callerrfunc(lua_State* L, void* ud)
     luaD_callny(L, L->top - 2, 1);
 }
 
+static void calldebugprotectedbreak(lua_State* L, void*)
+{
+    L->global->cb.debugprotectederror(L);
+}
+
 static void resume_handle(lua_State* L, void* ud)
 {
     CallInfo* ci = (CallInfo*)ud;
@@ -651,7 +656,7 @@ static void resume_handle(lua_State* L, void* ud)
     L->status = LUA_OK;
 
     // push error object to stack top if it's not already there
-    if (status != LUA_ERRRUN)
+    if (!FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
         luaD_seterrorobj(L, status, L->top);
 
     // call user-defined error function
@@ -745,15 +750,37 @@ static int resume_finish(lua_State* L, int status, int oldnCcalls)
     CallInfo* ch = NULL;
     while (status != LUA_OK && (ch = resume_findhandler(L)) != NULL)
     {
+        if (FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
+            luaD_seterrorobj(L, status, L->top);
+
         if (lua_isyieldable(L) != 0 && L->global->cb.debugprotectederror)
         {
-            L->global->cb.debugprotectederror(L);
-
-            // debug hook is only allowed to break
-            if (L->status == LUA_BREAK)
+            if (FFlag::LuauProtectedErrorBeforeHandler)
             {
-                status = LUA_OK;
-                break;
+                int err = luaD_rawrunprotected(L, calldebugprotectedbreak, nullptr);
+
+                if (err != LUA_OK) // debug hook error causes an error in error handling
+                {
+                    status = LUA_ERRERR;
+                    ch->errfunc = 0;
+                    luaD_seterrorobj(L, status, L->top);
+                }
+                else if (L->status == LUA_BREAK) // debug hook is only allowed to break
+                {
+                    status = LUA_OK;
+                    break;
+                }
+            }
+            else
+            {
+                L->global->cb.debugprotectederror(L);
+
+                // debug hook is only allowed to break
+                if (L->status == LUA_BREAK)
+                {
+                    status = LUA_OK;
+                    break;
+                }
             }
         }
 
@@ -859,9 +886,6 @@ int lua_break(lua_State* L)
 
 int lua_isyieldable(lua_State* L)
 {
-    if (!FFlag::LuauIsYieldableSimplify)
-        return L->nCcalls <= L->baseCcalls;
-
     LUAU_ASSERT(L->nCcalls >= L->baseCcalls);
     return L->nCcalls == L->baseCcalls;
 }
@@ -877,11 +901,32 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
     {
         int errstatus = status;
 
+        if (FFlag::LuauProtectedErrorBeforeHandler)
+        {
+            if (status != LUA_ERRRUN)
+                luaD_seterrorobj(L, status, L->top);
+
+            if (lua_isyieldable(L) && L->global->cb.debugprotectederror)
+            {
+                int err = luaD_rawrunprotected(L, calldebugprotectedbreak, nullptr);
+
+                if (err != LUA_OK) // debug hook error causes an error in error handling
+                {
+                    status = errstatus = LUA_ERRERR;
+                    ef = 0;
+                }
+                else if (L->status == LUA_BREAK) // debug hook is only allowed to break
+                {
+                    return 0;
+                }
+            }
+        }
+
         // call user-defined error function (used in xpcall)
         if (ef)
         {
             // push error object to stack top if it's not already there
-            if (status != LUA_ERRRUN)
+            if (!FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
                 luaD_seterrorobj(L, status, L->top);
 
             // if errfunc fails, we fail with "error in error handling" or "not enough memory"
@@ -901,14 +946,14 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
         if (!oldactive)
             L->isactive = false;
 
-        bool yieldable = FFlag::LuauIsYieldableSimplify ? lua_isyieldable(L) : (L->nCcalls <= L->baseCcalls);
+        bool yieldable = lua_isyieldable(L);
 
         // restore nCcalls and baseCcalls before calling the debugprotectederror callback which may rely on the proper value to have been restored.
         L->nCcalls = oldnCcalls;
         L->baseCcalls = oldbaseCcalls;
 
         // an error occurred, check if we have a protected error callback
-        if (yieldable && L->global->cb.debugprotectederror)
+        if (!FFlag::LuauProtectedErrorBeforeHandler && yieldable && L->global->cb.debugprotectederror)
         {
             L->global->cb.debugprotectederror(L);
 

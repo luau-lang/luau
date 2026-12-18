@@ -24,6 +24,7 @@ LUAU_FASTFLAG(LuauExportValueTypecheck)
 LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
 LUAU_FASTFLAG(LuauExportAnnotationBinding)
 LUAU_FASTFLAG(LuauCyclicRequireTopLevelAccessError)
+LUAU_FASTFLAG(LuauCyclicRequireClearTypeGraphs)
 
 namespace
 {
@@ -2152,6 +2153,85 @@ TEST_CASE_FIXTURE(FrontendFixture, "scc_detection_identifies_cycle")
     REQUIRE(sccA);
     CHECK(sccA == sccB);
     CHECK(sccA->members.size() == 2);
+}
+
+TEST_CASE_FIXTURE(FrontendFixture, "scc_discard_type_graphs")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauCyclicRequireTypeInference, true},
+        {FFlag::LuauCyclicRequireClearTypeGraphs, true},
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::LuauExportValueTypecheck, true},
+    };
+
+    getFrontend().options.retainFullTypeGraphs = false;
+
+    fileResolver.source["game/A"] = R"(
+        local b = require(game.B)
+        export local a = {1, 2, 3}
+    )";
+    fileResolver.source["game/B"] = R"(
+        local a = require(game.A)
+        export local b = {4, 5, 6}
+    )";
+
+    getFrontend().check("game/A");
+
+    for (const char* name : {"game/A", "game/B"})
+    {
+        CAPTURE(name);
+        ModulePtr module = getFrontend().moduleResolver.getModule(name);
+        REQUIRE(module);
+
+        CHECK_EQ(0, module->internalTypes->types.size());
+        CHECK_EQ(0, module->internalTypes->typePacks.size());
+        CHECK_EQ(0, module->astTypes.size());
+        CHECK_EQ(0, module->astResolvedTypes.size());
+        CHECK_EQ(0, module->astResolvedTypePacks.size());
+        CHECK(module->scopes.empty());
+    }
+}
+
+TEST_CASE_FIXTURE(FrontendFixture, "scc_errors_and_interface_survive_discarding_type_graphs")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauCyclicRequireTypeInference, true},
+        {FFlag::LuauCyclicRequireClearTypeGraphs, true},
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::LuauExportValueTypecheck, true},
+    };
+
+    getFrontend().options.retainFullTypeGraphs = false;
+
+    fileResolver.source["game/A"] = R"(
+        local b = require(game.B)
+        local x: string = 1
+        export local a = 1
+    )";
+    fileResolver.source["game/B"] = R"(
+        local a = require(game.A)
+        export local b = 2
+    )";
+    fileResolver.source["game/C"] = R"(
+        local A = require(game.A)
+        local s: string = A.a
+    )";
+
+    getFrontend().check("game/C");
+
+    ModulePtr moduleA = getFrontend().moduleResolver.getModule("game/A");
+    REQUIRE(moduleA);
+    REQUIRE(moduleA->internalTypes->types.empty());
+    REQUIRE_EQ(1, moduleA->errors.size());
+    CHECK_EQ("Expected this to be 'string', but got 'number'", toString(moduleA->errors[0]));
+
+    // C is checked against A's public interface after A's internal types are gone.
+    ModulePtr moduleC = getFrontend().moduleResolver.getModule("game/C");
+    REQUIRE(moduleC);
+    REQUIRE_EQ(1, moduleC->errors.size());
+    CHECK_EQ("Expected this to be 'string', but got 'number'", toString(moduleC->errors[0]));
 }
 
 TEST_CASE_FIXTURE(FrontendFixture, "scc_non_export_cycle_reports_errors")
