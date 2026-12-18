@@ -42,6 +42,7 @@ LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 LUAU_FASTFLAGVARIABLE(LuauTypeCheckGeneralizedIterationSoundness)
 LUAU_FASTFLAGVARIABLE(LuauTypeCheckUseNotIterable)
 LUAU_FASTFLAGVARIABLE(LuauErrorSuppressionIncludedInGenerics)
+LUAU_FASTFLAGVARIABLE(LuauCheckAllAssignmentTargets)
 LUAU_FASTFLAG(LuauAssignIndexHandlesUnions)
 
 namespace Luau
@@ -1278,6 +1279,14 @@ void TypeChecker2::visit(AstStatAssign* assign)
             if (std::optional<TypeId> bindingType = getBindingType(lhs))
                 testLiteralOrAstTypeIsSubtype(rhs, *bindingType);
         }
+    }
+
+    if (FFlag::LuauCheckAllAssignmentTargets)
+    {
+        // Targets past the last value (e.g. `a, t.x = f()`) still need to be
+        // checked as l-values, such as for writes to read-only properties.
+        for (size_t i = count; i < assign->vars.size; ++i)
+            visit(assign->vars.data[i], ValueContext::LValue);
     }
 }
 
