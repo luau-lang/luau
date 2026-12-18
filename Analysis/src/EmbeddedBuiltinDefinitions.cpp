@@ -455,7 +455,7 @@ std::string buildBuiltinTypeDefinitions(SolverMode solver);
 std::string getBuiltinDefinitionSource(SolverMode solver)
 {
     if (FFlag::LuauEZAddBuiltins)
-        return buildBuiltinTypeDefinitions(SolverMode solver);
+        return buildBuiltinTypeDefinitions(solver);
     else
     {
         std::string result = kBuiltinDefinitionBaseSrc;
