@@ -1,0 +1,31 @@
+[flags-on]
+strict = '''
+_luau_print (35, 10): string
+
+_luau_print (36, 10): number
+
+_luau_print (37, 10): boolean
+
+_luau_print (38, 11): string
+
+'''
+nonstrict = ""
+runtime = '''
+a	1	true	b
+'''
+
+[flags-off]
+strict = '''
+_luau_print (35, 10): string
+
+_luau_print (36, 10): number
+
+_luau_print (37, 10): boolean
+
+_luau_print (38, 11): string
+
+'''
+nonstrict = ""
+runtime = '''
+a	1	true	b
+'''

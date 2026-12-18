@@ -27,6 +27,7 @@
 LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
 LUAU_FASTFLAG(LuauDoesCallErrorUnwrapsGroups)
 LUAU_FASTFLAG(LuauNewSolverNewDefinitions)
+LUAU_FASTFLAGVARIABLE(LuauAlwaysFillInSelectCall)
 
 /** FIXME: Many of these type definitions are not quite completely accurate.
  *
@@ -1370,6 +1371,8 @@ bool MagicSelect::infer(const MagicFunctionCallContext& context)
             }
             else if (tail)
                 asMutable(context.result)->ty.emplace<BoundTypePack>(*tail);
+            else if (FFlag::LuauAlwaysFillInSelectCall)
+                emplaceTypePack<BoundTypePack>(asMutable(context.result), context.solver->builtinTypes->emptyTypePack);
 
             return true;
         }

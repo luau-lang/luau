@@ -7,7 +7,7 @@
 
 #include <array>
 
-LUAU_FASTFLAGVARIABLE(DebugLuauBufferVectorFastcalls)
+LUAU_FASTFLAGVARIABLE(LuauBufferVectorFastcalls)
 LUAU_FASTFLAGVARIABLE(LuauCompileTableBuiltinsCreateClear)
 
 
@@ -260,7 +260,7 @@ static int getBuiltinFunctionId(const Builtin& builtin, const CompileOptions& op
             return LBF_BUFFER_READF64;
         if (builtin.method == "writef64")
             return LBF_BUFFER_WRITEF64;
-        if (FFlag::DebugLuauBufferVectorFastcalls)
+        if (FFlag::LuauBufferVectorFastcalls)
         {
             if (builtin.method == "readvectorf32x2")
                 return LBF_BUFFER_READVECTORF32X2;

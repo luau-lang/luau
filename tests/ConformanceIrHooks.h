@@ -3,6 +3,8 @@
 
 #include "Luau/IrBuilder.h"
 
+#include "lua.h"
+
 static const char* kUserdataRunTypes[] = {"extra", "color", "vec2", "mat3", "vertex", nullptr};
 
 constexpr uint8_t kUserdataExtra = 0;
@@ -386,10 +388,12 @@ inline bool userdataAccess(
     size_t memberLength,
     int resultReg,
     int sourceReg,
-    int pcpos
+    int pcpos,
+    int directAccessSlot
 )
 {
     using namespace Luau::CodeGen;
+    (void)directAccessSlot;
 
     switch (typeToUserdataIndex(type))
     {

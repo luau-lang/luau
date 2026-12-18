@@ -566,6 +566,33 @@ do
     local s, r = pcall(wrapped)
     assert(not s)
     assert(r == "cannot run finalizers from a wrapped coroutine")
+
+    -- closing will not find finalizers after that error
+    local s = coroutine.close(co)
+    assert(s)
+end
+
+-- coroutine.finally (wrapped coroutine cannot run finalizers on error)
+do
+    local co
+    local wrapped = coroutine.wrap(function()
+        co = coroutine.running()
+        coroutine.yield()
+        error("wrap error")
+    end)
+
+    wrapped()
+
+    coroutine.finally(co, function() assert(false) end)
+
+    local s, r = pcall(wrapped)
+    assert(not s)
+    assert(r == "cannot run finalizers from a wrapped coroutine")
+
+    -- closing will not find finalizers after that error
+    local s, r = coroutine.close(co)
+    assert(not s)
+    assert(string.find(r, "wrap error"))
 end
 
 -- coroutine.finally (cannot register on completed coroutine during dispatch)
@@ -841,6 +868,20 @@ do
     assert(all[1][1] == "finished" and all[1][2] == "one")
     assert(all[2][1] == "error" and string.find(all[2][2], "two"))
     assert(all[3][1] == "cancelled")
+end
+
+do
+    local values = table.create(maxcstack - 1, 2)
+
+    local co = coroutine.create(function(...) return 1, ... end)
+    local s, r = pcall(coroutine.resume, co, table.unpack(values))
+    assert(not s)
+    assert(string.find(r, "too many results to resume"))
+
+    local wrapped = coroutine.wrap(function(...) return 1, 2, ... end)
+    local s, r = pcall(wrapped, table.unpack(values))
+    assert(not s)
+    assert(string.find(r, "too many results to resume"))
 end
 
 return 'OK'

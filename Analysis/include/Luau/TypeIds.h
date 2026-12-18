@@ -30,6 +30,12 @@ public:
 
     TypeIds(std::initializer_list<TypeId> tys);
 
+    template <typename Iterator>
+    TypeIds(Iterator first, Iterator last)
+    {
+        insert(first, last);
+    }
+
     TypeIds(const TypeIds&) = default;
     TypeIds& operator=(const TypeIds&) = default;
 

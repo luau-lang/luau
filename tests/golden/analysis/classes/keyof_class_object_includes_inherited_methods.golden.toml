@@ -1,0 +1,19 @@
+[flags-on]
+strict = '''
+_luau_print (20, 13): "baseMethod" | "baseStatic"
+
+_luau_print (21, 16): "baseMethod" | "baseStatic" | "derivedStatic"
+
+'''
+nonstrict = ""
+runtime = ""
+
+[flags-off]
+strict = '''
+_luau_print (20, 13): "baseMethod" | "baseStatic"
+
+_luau_print (21, 16): "baseMethod" | "baseStatic" | "derivedStatic"
+
+'''
+nonstrict = ""
+runtime = ""

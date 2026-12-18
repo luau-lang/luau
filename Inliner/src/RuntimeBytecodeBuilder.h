@@ -73,7 +73,7 @@ struct RuntimeBytecodeBuilder : public BytecodeBuilder
     void validateConst(int32_t v, Constant::Type constType) const override
     {
         int tt = constTypeToTT(constType);
-        LUAU_ASSERT(unsigned(v) < runtimeConstants.size() && (tt < 0 || runtimeConstants[v]->tt == tt));
+        LUAU_ASSERT(unsigned(v) < runtimeConstants.size() && (tt < 0 || ttype(runtimeConstants[v]) == tt));
     }
 
     uint8_t validateProto(int32_t pid) const override
@@ -104,7 +104,7 @@ struct RuntimeBytecodeBuilder : public BytecodeBuilder
         LUAU_ASSERT(unsigned(k) < runtimeConstants.size());
         TValue* c = runtimeConstants[k];
 
-        switch (c->tt)
+        switch (ttype(c))
         {
         case LUA_TNIL:
             formatAppend(result, "nil");

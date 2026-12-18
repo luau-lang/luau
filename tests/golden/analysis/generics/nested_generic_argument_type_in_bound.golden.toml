@@ -1,0 +1,23 @@
+[flags-on]
+strict = '''
+./analysis/generics/nested_generic_argument_type_in_bound.luau(9,51): TypeError: Expected this to be
+	'(<B>((B) -> B) -> number, (number) -> string) -> number'
+but got
+	'<A>((A) -> number, A) -> number'
+'''
+nonstrict = ""
+runtime = ""
+
+[flags-off]
+strict = '''
+./analysis/generics/nested_generic_argument_type_in_bound.luau(8,52): TypeError: Expected this to be
+	'(<B>((B) -> B) -> number, (number) -> number) -> number'
+but got
+	'<A>((A) -> number, A) -> number'
+./analysis/generics/nested_generic_argument_type_in_bound.luau(9,51): TypeError: Expected this to be
+	'(<B>((B) -> B) -> number, (number) -> string) -> number'
+but got
+	'<A>((A) -> number, A) -> number'
+'''
+nonstrict = ""
+runtime = ""

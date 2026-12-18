@@ -878,7 +878,7 @@ static BuiltinImplResult translateBuiltinTableInsert(IrBuilder& build, int npara
 
         // Compiler only generates FASTCALL*K for source-level constants, so dynamic imports are not affected
         CODEGEN_ASSERT(build.function.proto);
-        IrOp argstag = args.kind == IrOpKind::VmConst ? build.constTag(build.function.proto->k[vmConstOp(args)].tt) : build.undef();
+        IrOp argstag = args.kind == IrOpKind::VmConst ? build.constTag(ttype(&build.function.proto->k[vmConstOp(args)])) : build.undef();
 
         build.inst(IrCmd::BARRIER_TABLE_FORWARD, table, args, argstag);
     }

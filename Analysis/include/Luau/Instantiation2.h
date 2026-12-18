@@ -4,7 +4,6 @@
 #include "Luau/NotNull.h"
 #include "Luau/Substitution.h"
 #include "Luau/Subtyping.h"
-#include "Luau/TxnLog.h"
 #include "Luau/TypeFwd.h"
 #include "Luau/Unifiable.h"
 
@@ -13,45 +12,6 @@ namespace Luau
 
 struct TypeArena;
 struct TypeCheckLimits;
-
-struct Replacer_DEPRECATED : Substitution
-{
-    DenseHashMap<TypeId, TypeId> replacements;
-    DenseHashMap<TypePackId, TypePackId> replacementPacks;
-
-    Replacer_DEPRECATED(NotNull<TypeArena> arena, DenseHashMap<TypeId, TypeId> replacements, DenseHashMap<TypePackId, TypePackId> replacementPacks)
-        : Substitution(TxnLog::empty(), arena)
-        , replacements(std::move(replacements))
-        , replacementPacks(std::move(replacementPacks))
-    {
-    }
-
-    bool isDirty(TypeId ty) override
-    {
-        return replacements.find(ty) != nullptr;
-    }
-
-    bool isDirty(TypePackId tp) override
-    {
-        return replacementPacks.find(tp) != nullptr;
-    }
-
-    TypeId clean(TypeId ty) override
-    {
-        TypeId res = replacements[ty];
-        LUAU_ASSERT(res);
-        dontTraverseInto(res);
-        return res;
-    }
-
-    TypePackId clean(TypePackId tp) override
-    {
-        TypePackId res = replacementPacks[tp];
-        LUAU_ASSERT(res);
-        dontTraverseInto(res);
-        return res;
-    }
-};
 
 struct Replacer : Substitution
 {

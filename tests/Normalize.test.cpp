@@ -16,6 +16,7 @@ LUAU_FASTINT(LuauTypeInferRecursionLimit)
 LUAU_FASTFLAG(LuauFixNormalizeFunctionIntersections)
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(LuauSupportNegationOfIntersectionType)
+LUAU_FASTFLAG(LuauNormalizerBuildsUnionsWithUnionBuilder)
 
 using namespace Luau;
 
@@ -639,6 +640,25 @@ TEST_CASE_FIXTURE(NormalizeFixture, "union_of_union")
     CHECK(R"("alpha" | "beta" | "gamma")" == toString(normal(R"(
         ("alpha" | "beta") | "gamma"
     )")));
+}
+
+TEST_CASE_FIXTURE(NormalizeFixture, "indexer_key_union_with_no_inhabited_members_collapses_to_never")
+{
+    ScopedFastFlag sff{FFlag::LuauNormalizerBuildsUnionsWithUnionBuilder, true};
+    getBuiltins();
+
+    // Use distinct never nodes so the merged key union cannot reuse either input union.
+    TypeId leftKey = arena.addType(UnionType{{builtinTypes->neverType, arena.addType(NeverType{})}});
+    TypeId rightKey = arena.addType(UnionType{{builtinTypes->neverType, arena.addType(NeverType{})}});
+    TypeId left = arena.addType(TableType{{}, TableIndexer{leftKey, builtinTypes->numberType}, {}, TableState::Sealed});
+    TypeId right = arena.addType(TableType{{}, TableIndexer{rightKey, builtinTypes->numberType}, {}, TableState::Sealed});
+
+    const auto norm = normalize(arena.addType(IntersectionType{{left, right}}));
+    REQUIRE(norm);
+    const TableType* table = get<TableType>(typeFromNormal(*norm));
+    REQUIRE(table);
+    REQUIRE(table->indexer);
+    CHECK_EQ(builtinTypes->neverType, table->indexer->indexType);
 }
 
 TEST_CASE_FIXTURE(NormalizeFixture, "union_of_negations")
