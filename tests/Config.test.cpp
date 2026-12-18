@@ -416,4 +416,37 @@ TEST_CASE("extract_luau_config_from_bytecode")
     CHECK(config.aliases["src"].value == "./src");
 }
 
+TEST_CASE("extract_configuration_from_bytecode")
+{
+    std::string bytecode = Luau::compile(R"(return { name = "config", nested = { enabled = true } })");
+
+    std::string error;
+    std::optional<ConfigTable> configTable = extractConfigFromBytecode(bytecode, InterruptCallbacks{}, &error);
+    REQUIRE(configTable);
+
+    CHECK(configTable->size() == 2);
+    REQUIRE(configTable->contains("name"));
+    std::string* name = (*configTable)["name"].get_if<std::string>();
+    REQUIRE(name);
+    CHECK(*name == "config");
+
+    REQUIRE(configTable->contains("nested"));
+    ConfigTable* nested = (*configTable)["nested"].get_if<ConfigTable>();
+    REQUIRE(nested);
+    REQUIRE(nested->contains("enabled"));
+    bool* enabled = (*nested)["enabled"].get_if<bool>();
+    REQUIRE(enabled);
+    CHECK(*enabled);
+}
+
+TEST_CASE("extract_configuration_from_bytecode_errors")
+{
+    std::string error;
+    CHECK(!extractConfigFromBytecode("not bytecode", InterruptCallbacks{}, &error));
+    CHECK(error.find("bytecode version mismatch") != std::string::npos);
+
+    CHECK(!extractConfigFromBytecode(Luau::compile("return 'a string'"), InterruptCallbacks{}, &error));
+    CHECK(error == "configuration did not return a table");
+}
+
 TEST_SUITE_END();

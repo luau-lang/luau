@@ -415,6 +415,11 @@ do
   -- make sure table.find checks the hash portion as well
   assert(table.find({[(2)] = true}, true, 2) == 2)
 
+  -- corner cases
+  assert(table.find({[2^31 - 1] = false}, true, 2^31 - 1) == nil)
+  assert(table.find({[2^31 - 1] = false, [2^31] = true}, true, 2^31 - 1) == nil)
+  assert(table.find({[2^31 - 1] = false, [-2^31] = true}, true, 2^31 - 1) == nil)
+
   -- table.find respects __eq
   local objameta = {
       __eq = function(a, b)
@@ -453,6 +458,14 @@ do
 
   assert(table.find(t4, makeobjb(20)) == 1)
   assert(table.find(t4, makeobjb(500)) == nil)
+
+  -- corner cases
+  local match = makeobja(1, 2)
+  local mismatch = makeobja(3, 4)
+  assert(table.find({[2^31 - 1] = match}, makeobja(1, 2), 2^31 - 1) == 2^31 - 1)
+  assert(table.find({[2^31 - 1] = mismatch}, match, 2^31 - 1) == nil)
+  assert(table.find({[2^31 - 1] = mismatch, [2^31] = match}, match, 2^31 - 1) == nil)
+  assert(table.find({[2^31 - 1] = mismatch, [-2^31] = match}, match, 2^31 - 1) == nil)
 end
 
 -- test table.concat
@@ -463,6 +476,9 @@ do
   assert(table.concat({"a", "b", "c"}, ",") == "a,b,c")
   assert(table.concat({"a", "b", "c"}, ",", 2) == "b,c")
   assert(table.concat({"a", "b", "c"}, ",", 1, 2) == "a,b")
+
+  -- irregular usage
+  assert(table.concat({[-2^31] = "a"}, ",", -2^31, -2^31) == "a")
 
   -- hash elements
   local t = {}

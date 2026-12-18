@@ -355,4 +355,4 @@ local function runRichards()
 end
 
 
-bench.runCode(runRichards, "richards classes")
+bench.runCode(runRichards, "richards-classes")

@@ -16,4 +16,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: constructor")
+bench.runCode(test, "OOP: constructor-classes")

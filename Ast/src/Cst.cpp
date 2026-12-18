@@ -174,6 +174,14 @@ CstStatWhile::CstStatWhile(Position annotationColonPosition)
 {
 }
 
+CstStatTryCatch::CstStatTryCatch(Position catchPosition, Position thenPosition, Position endPosition)
+    : CstNode(CstClassIndex())
+    , catchPosition(catchPosition)
+    , thenPosition(thenPosition)
+    , endPosition(endPosition)
+{
+}
+
 CstStatAssign::CstStatAssign(AstArray<Position> varsCommaPositions, Position equalsPosition, AstArray<Position> valuesCommaPositions)
     : CstNode(CstClassIndex())
     , varsCommaPositions(varsCommaPositions)

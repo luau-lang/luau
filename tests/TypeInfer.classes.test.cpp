@@ -24,7 +24,7 @@ declare function sqrt(n: number): number
 declare function tostring<T>(value: T): string
 
 declare class: {
-    isinstance: @checked (o: unknown, c: class) -> boolean,
+    isa: @checked (o: unknown, c: class) -> boolean,
     classof: @checked (o: unknown) -> class?
 }
 )LUAU_SRC";
@@ -295,7 +295,7 @@ local p = Point
     CHECK(mt->props.count("__call") == 1);
 }
 
-TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_unknown_value")
+TEST_CASE_FIXTURE(ClassesFixture, "isa_refines_unknown_value")
 {
     CheckResult result = check(R"(
 class Point
@@ -303,7 +303,7 @@ class Point
 end
 
 local function f(v: unknown)
-    if class.isinstance(v, Point) then
+    if class.isa(v, Point) then
         local s = v
     else
         local s = v
@@ -318,7 +318,7 @@ end
     );
 }
 
-TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_union_value")
+TEST_CASE_FIXTURE(ClassesFixture, "isa_refines_union_value")
 {
     CheckResult result = check(R"(
 class Point
@@ -326,7 +326,7 @@ class Point
 end
 
 local function f(v: Point | string)
-    if class.isinstance(v, Point) then
+    if class.isa(v, Point) then
         local s = v
     else
         local s = v
@@ -339,7 +339,7 @@ end
     CHECK_EQ("string", toString(requireTypeAtPosition({9, 18})));
 }
 
-TEST_CASE_FIXTURE(ClassesFixture, "not_isinstance_refines_union")
+TEST_CASE_FIXTURE(ClassesFixture, "not_isa_refines_union")
 {
     CheckResult result = check(R"(
 class Point
@@ -347,7 +347,7 @@ class Point
 end
 
 local function f(v: Point | string)
-    if not class.isinstance(v, Point) then
+    if not class.isa(v, Point) then
         local s = v
     else
         local s = v
@@ -360,7 +360,7 @@ end
     CHECK_EQ("Point", toString(requireTypeAtPosition({9, 18})));
 }
 
-TEST_CASE_FIXTURE(ClassesFixture, "not_isinstance_refines_unknown")
+TEST_CASE_FIXTURE(ClassesFixture, "not_isa_refines_unknown")
 {
     CheckResult result = check(R"(
 class Point
@@ -368,7 +368,7 @@ class Point
 end
 
 local function f(v: unknown)
-    if not class.isinstance(v, Point) then
+    if not class.isa(v, Point) then
         local s = v
     else
         local s = v
@@ -380,7 +380,7 @@ end
     CHECK_EQ("Point", toString(requireTypeAtPosition({9, 18})));
 }
 
-TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_optional_property")
+TEST_CASE_FIXTURE(ClassesFixture, "isa_refines_optional_property")
 {
     CheckResult result = check(R"(
 class Point
@@ -388,7 +388,7 @@ class Point
 end
 
 local function f(t: { x: Point? })
-    if t.x and class.isinstance(t.x, Point) then
+    if t.x and class.isa(t.x, Point) then
         local s = t.x
     end
 end
@@ -398,7 +398,7 @@ end
     CHECK_EQ("Point", toString(requireTypeAtPosition({7, 20})));
 }
 
-TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_property_already_typed")
+TEST_CASE_FIXTURE(ClassesFixture, "isa_refines_property_already_typed")
 {
     CheckResult result = check(R"(
 class Point
@@ -406,7 +406,7 @@ class Point
 end
 
 local function f(t: { x: Point })
-    if class.isinstance(t.x, Point) then
+    if class.isa(t.x, Point) then
         local s = t.x
     end
 end
@@ -416,7 +416,7 @@ end
     CHECK_EQ("Point", toString(requireTypeAtPosition({7, 20})));
 }
 
-TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_imported_class")
+TEST_CASE_FIXTURE(ClassesFixture, "isa_refines_imported_class")
 {
     ScopedFastFlag _[2]{{FFlag::LuauExportValueSyntax, true}, {FFlag::LuauExportValueTypecheck, true}};
 
@@ -430,7 +430,7 @@ TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_imported_class")
         local A = require(game.A)
 
         local x : unknown = (A.Point { x = 0 } ) :: any
-        if class.isinstance(x, A.Point) then
+        if class.isa(x, A.Point) then
             local y = x
         end
     )";
@@ -439,7 +439,7 @@ TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_imported_class")
     CHECK_EQ("Point", toString(requireTypeAtPosition("game/B", {5, 22})));
 }
 
-TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_imported_class_but_not_a_class")
+TEST_CASE_FIXTURE(ClassesFixture, "isa_refines_imported_class_but_not_a_class")
 {
     ScopedFastFlag _[2]{{FFlag::LuauExportValueSyntax, true}, {FFlag::LuauExportValueTypecheck, true}};
 
@@ -455,7 +455,7 @@ TEST_CASE_FIXTURE(ClassesFixture, "isinstance_refines_imported_class_but_not_a_c
         local A = require(game.A)
 
         local x : unknown = (A.Point { x = 0 } ) :: any
-        if class.isinstance(x, A.notAPoint) then
+        if class.isa(x, A.notAPoint) then
             local y = x
         end
     )";

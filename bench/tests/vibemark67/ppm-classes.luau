@@ -82,4 +82,4 @@ end
 
 end
 
-bench.runCode(test, "ppm")
+bench.runCode(test, "ppm-classes")

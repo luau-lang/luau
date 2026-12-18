@@ -25,9 +25,9 @@ LUAU_FASTINTVARIABLE(LuauSubtypingReasoningLimit, 100)
 LUAU_FASTINTVARIABLE(LuauSubtypingIterationLimit, 20000)
 LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAGVARIABLE(LuauSubtypingSkipUnreadReasoning)
-LUAU_FASTFLAGVARIABLE(LuauOnlyCheckWidthSubtypingForReadOnlyProperty)
 LUAU_FASTFLAGVARIABLE(LuauReworkSubtypingSubstitutions2)
 LUAU_FASTFLAGVARIABLE(LuauErrorSuppressionForIndexers)
+LUAU_FASTFLAGVARIABLE(LuauPackShortCircuitASAP)
 LUAU_FASTFLAGVARIABLE(LuauSubtypingSharedIterationCount)
 LUAU_FASTFLAG(LuauErrorSuppressionIncludedInGenerics)
 
@@ -1603,6 +1603,12 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypePackId
     subTp = follow(subTp);
     superTp = follow(superTp);
 
+    if (FFlag::LuauPackShortCircuitASAP)
+    {
+        if (subTp == superTp)
+            return {true};
+    }
+
     std::pair<TypePackId, TypePackId> typePair = {subTp, superTp};
     if (!seenPacks.try_insert(typePair))
         return SubtypingResult{true, false, false};
@@ -1617,8 +1623,11 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypePackId
     std::unique_ptr<SubtypingResult> result = std::make_unique<SubtypingResult>();
     result->isSubtype = true;
 
-    if (subTp == superTp)
-        return {true};
+    if (!FFlag::LuauPackShortCircuitASAP)
+    {
+        if (subTp == superTp)
+            return {true};
+    }
 
     // Match head types pairwise
 
@@ -2761,20 +2770,13 @@ SubtypingResult Subtyping::isCovariantWith(
         {
             SubtypingResult result;
 
-            if (FFlag::LuauOnlyCheckWidthSubtypingForReadOnlyProperty)
-            {
-                // Under width subtyping, {} <: { read X: T } if `X` is
-                // *exactly* `unknown` (or `any`). In any other case
-                // subtyping will fail.
-                if (superProp.isReadOnly())
-                    result = isCovariantWith(env, Property::readonly(builtinTypes->unknownType), superProp, name, scope);
-                else
-                    result = { false };
-            }
+            // Under width subtyping, {} <: { read X: T } if `X` is
+            // *exactly* `unknown` (or `any`). In any other case
+            // subtyping will fail.
+            if (superProp.isReadOnly())
+                result = isCovariantWith(env, Property::readonly(builtinTypes->unknownType), superProp, name, scope);
             else
-            {
-                result = isCovariantWith(env, Property::readonly(builtinTypes->nilType), superProp, name, scope);
-            }
+                result = {false};
 
             // We must ignore the actual reasoning from here because the subtype doesn't have a property to traverse into later.
             // If there is a type error, we want to point at this spot as being responsible for it!

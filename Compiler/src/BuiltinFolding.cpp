@@ -8,6 +8,8 @@
 #include <limits>
 #include <math.h>
 
+LUAU_FASTFLAGVARIABLE(LuauCompileNoOverflows)
+
 namespace Luau
 {
 namespace Compile
@@ -399,7 +401,8 @@ Constant foldBuiltin(AstNameTable& stringTable, int bfid, const Constant* args, 
             int f = int(args[1].valueNumber);
             int w = count == 2 ? 1 : int(args[2].valueNumber);
 
-            if (f >= 0 && w > 0 && f + w <= 32)
+            // Cast to unsigned to avoid a signed integer overflow
+            if (f >= 0 && w > 0 && (FFlag::LuauCompileNoOverflows ? unsigned(f) + w <= 32 : f + w <= 32))
             {
                 uint32_t m = ~(0xfffffffeu << (w - 1));
 
@@ -414,7 +417,15 @@ Constant foldBuiltin(AstNameTable& stringTable, int bfid, const Constant* args, 
             uint32_t u = bit32(args[0].valueNumber);
             int s = int(args[1].valueNumber);
 
-            return cnum(double((u << (s & 31)) | (u >> ((32 - s) & 31))));
+            if (FFlag::LuauCompileNoOverflows)
+            {
+                unsigned n = unsigned(s) & 31;
+                return cnum(double((u << n) | (u >> ((32 - n) & 31))));
+            }
+            else
+            {
+                return cnum(double((u << (s & 31)) | (u >> ((32 - s) & 31))));
+            }
         }
         break;
 
@@ -438,7 +449,8 @@ Constant foldBuiltin(AstNameTable& stringTable, int bfid, const Constant* args, 
             int f = int(args[2].valueNumber);
             int w = count == 3 ? 1 : int(args[3].valueNumber);
 
-            if (f >= 0 && w > 0 && f + w <= 32)
+            // Cast to unsigned to avoid a signed integer overflow
+            if (f >= 0 && w > 0 && (FFlag::LuauCompileNoOverflows ? unsigned(f) + w <= 32 : f + w <= 32))
             {
                 uint32_t m = ~(0xfffffffeu << (w - 1));
 
@@ -453,7 +465,15 @@ Constant foldBuiltin(AstNameTable& stringTable, int bfid, const Constant* args, 
             uint32_t u = bit32(args[0].valueNumber);
             int s = int(args[1].valueNumber);
 
-            return cnum(double((u >> (s & 31)) | (u << ((32 - s) & 31))));
+            if (FFlag::LuauCompileNoOverflows)
+            {
+                unsigned n = unsigned(s) & 31;
+                return cnum(double((u >> n) | (u << ((32 - n) & 31))));
+            }
+            else
+            {
+                return cnum(double((u >> (s & 31)) | (u << ((32 - s) & 31))));
+            }
         }
         break;
 

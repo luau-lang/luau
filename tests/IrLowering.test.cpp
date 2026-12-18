@@ -18,9 +18,15 @@
 
 LUAU_FASTFLAG(LuauBufferVectorFastcalls)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
+LUAU_FASTFLAG(LuauCodegenBufferMergeStrict)
 LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
 LUAU_FASTFLAG(LuauCodegenMaterializingInvalidation)
+LUAU_FASTFLAG(LuauNoOverflows)
+LUAU_FASTFLAG(LuauCodegenTypeofVersionTracking)
+LUAU_FASTINT(LuauCodeGenMinLinearBlockPath)
+LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
+LUAU_FASTFLAG(LuauCodegenFastcallArgumentLiveness)
 
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
@@ -545,6 +551,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLerp")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -564,17 +572,17 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %15 = LOAD_TVALUE R0, 0i, tvector
-  %16 = LOAD_TVALUE R1, 0i, tvector
-  %17 = LOAD_DOUBLE R2
-  %18 = NUM_TO_FLOAT %17
-  %19 = FLOAT_TO_VEC %18
-  %20 = FLOAT_TO_VEC 1
-  %21 = SUB_VEC %16, %15
-  %22 = MULADD_VEC %21, %19, %15
-  %23 = SELECT_VEC %22, %16, %19, %20
-  %24 = TAG_VECTOR %23
-  STORE_TVALUE R3, %24
+  %18 = LOAD_TVALUE R0, 0i, tvector
+  %19 = LOAD_TVALUE R1, 0i, tvector
+  %20 = LOAD_DOUBLE R2
+  %21 = NUM_TO_FLOAT %20
+  %22 = FLOAT_TO_VEC %21
+  %23 = FLOAT_TO_VEC 1
+  %24 = SUB_VEC %19, %18
+  %25 = MULADD_VEC %24, %22, %18
+  %26 = SELECT_VEC %25, %19, %22, %23
+  %27 = TAG_VECTOR %26
+  STORE_TVALUE R3, %27
   INTERRUPT 8u
   RETURN R3, 1i
 )"
@@ -583,6 +591,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorMinMax")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -601,14 +611,14 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %11 = LOAD_TVALUE R0, 0i, tvector
-  %12 = LOAD_TVALUE R1, 0i, tvector
-  %13 = MIN_VEC %12, %11
-  %14 = TAG_VECTOR %13
-  STORE_TVALUE R2, %14
-  %24 = MAX_VEC %12, %11
-  %25 = TAG_VECTOR %24
-  STORE_TVALUE R3, %25
+  %13 = LOAD_TVALUE R0, 0i, tvector
+  %14 = LOAD_TVALUE R1, 0i, tvector
+  %15 = MIN_VEC %14, %13
+  %16 = TAG_VECTOR %15
+  STORE_TVALUE R2, %16
+  %28 = MAX_VEC %14, %13
+  %29 = TAG_VECTOR %28
+  STORE_TVALUE R3, %29
   INTERRUPT 14u
   RETURN R2, 2i
 )"
@@ -616,6 +626,8 @@ bb_bytecode_1:
 }
 TEST_CASE_FIXTURE(LoweringFixture, "VectorFloorCeilAbs")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -633,16 +645,16 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %7 = LOAD_TVALUE R0, 0i, tvector
-  %8 = ABS_VEC %7
-  %9 = TAG_VECTOR %8
-  STORE_TVALUE R1, %9
-  %16 = FLOOR_VEC %7
-  %17 = TAG_VECTOR %16
-  STORE_TVALUE R2, %17
-  %24 = CEIL_VEC %7
-  %25 = TAG_VECTOR %24
-  STORE_TVALUE R3, %25
+  %8 = LOAD_TVALUE R0, 0i, tvector
+  %9 = ABS_VEC %8
+  %10 = TAG_VECTOR %9
+  STORE_TVALUE R1, %10
+  %18 = FLOOR_VEC %8
+  %19 = TAG_VECTOR %18
+  STORE_TVALUE R2, %19
+  %27 = CEIL_VEC %8
+  %28 = TAG_VECTOR %27
+  STORE_TVALUE R3, %28
   INTERRUPT 15u
   RETURN R1, 3i
 )"
@@ -651,6 +663,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "ExtraMathMemoryOperands")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number, b: number, c: number, d: number, e: number)
@@ -670,16 +684,16 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %16 = FLOOR_NUM R0
-  %24 = CEIL_NUM R1
-  %34 = ADD_NUM %16, %24
-  %41 = ROUND_NUM R2
-  %51 = ADD_NUM %34, %41
-  %58 = SQRT_NUM R3
-  %68 = ADD_NUM %51, %58
-  %75 = ABS_NUM R4
-  %85 = ADD_NUM %68, %75
-  STORE_DOUBLE R5, %85
+  %17 = FLOOR_NUM R0
+  %26 = CEIL_NUM R1
+  %36 = ADD_NUM %17, %26
+  %44 = ROUND_NUM R2
+  %54 = ADD_NUM %36, %44
+  %62 = SQRT_NUM R3
+  %72 = ADD_NUM %54, %62
+  %80 = ABS_NUM R4
+  %90 = ADD_NUM %72, %80
+  STORE_DOUBLE R5, %90
   STORE_TAG R5, tnumber
   INTERRUPT 29u
   RETURN R5, 1i
@@ -999,6 +1013,8 @@ bb_bytecode_5:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TypeCompare")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -1011,10 +1027,10 @@ end
 ; function foo($arg0) line 2
 bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
-  %1 = LOAD_TAG R0
-  %9 = CMP_TAG %1, tnumber, eq
+  %2 = LOAD_TAG R0
+  %10 = CMP_TAG %2, tnumber, eq
   STORE_TAG R1, tboolean
-  STORE_INT R1, %9
+  STORE_INT R1, %10
   JUMP bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 9u
@@ -1025,6 +1041,8 @@ bb_bytecode_2:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TypeofCompare")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -1037,9 +1055,9 @@ end
 ; function foo($arg0) line 2
 bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
-  %8 = CMP_TAG R0, tnumber, eq
+  %9 = CMP_TAG R0, tnumber, eq
   STORE_TAG R1, tboolean
-  STORE_INT R1, %8
+  STORE_INT R1, %9
   JUMP bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 9u
@@ -1048,8 +1066,101 @@ bb_bytecode_2:
     );
 }
 
+TEST_CASE_FIXTURE(LoweringFixture, "TypeofCompareAfterSourceOverwrite")
+{
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
+    ScopedFastFlag luauCodegenTypeofVersionTracking{FFlag::LuauCodegenTypeofVersionTracking, true};
+
+    CHECK_EQ(
+        "\n" + getCodegenAssembly(
+                   R"(
+local function foo(a)
+    local name = typeof(a)
+    a = 1
+    return name == "number"
+end
+)"
+               ),
+        R"(
+; function foo($arg0) line 2
+bb_bytecode_0:
+  implicit CHECK_SAFE_ENV exit(0)
+  %2 = GET_TYPEOF R0
+  %10 = LOAD_POINTER K2 ('number')
+  %11 = CMP_SPLIT_TVALUE tstring, tstring, %2, %10, eq
+  STORE_TAG R2, tboolean
+  STORE_INT R2, %11
+  JUMP bb_bytecode_2
+bb_bytecode_2:
+  INTERRUPT 10u
+  RETURN R2, 1i
+)"
+    );
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "TypeofCompareAfterSourceOverwrite2")
+{
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
+    ScopedFastFlag luauCodegenTypeofVersionTracking{FFlag::LuauCodegenTypeofVersionTracking, true};
+    ScopedFastInt luauCodeGenMinLinearBlockPath{FInt::LuauCodeGenMinLinearBlockPath, 1};
+
+    CHECK_EQ(
+        "\n" + getCodegenAssembly(
+                   R"(
+local function foo(name, a, b, ...)
+    name = typeof((...))
+    a = a + 1
+    a, b = ...
+    return name == "number"
+end
+)"
+               ),
+        R"(
+; function foo($arg0, $arg1, $arg2, ...) line 2
+bb_bytecode_0:
+  implicit CHECK_SAFE_ENV exit(0)
+  FALLBACK_PREPVARARGS 0u, 3i
+  FALLBACK_GETVARARGS 1u, R4, 1i
+  %4 = GET_TYPEOF R4
+  STORE_SPLIT_TVALUE R0, tstring, %4
+  CHECK_TAG R1, tnumber, bb_fallback_4
+  JUMP bb_linear_6
+bb_linear_6:
+  FALLBACK_GETVARARGS 8u, R3, 2i
+  %37 = LOAD_TVALUE R3
+  STORE_TVALUE R1, %37
+  %39 = LOAD_TVALUE R4
+  STORE_TVALUE R2, %39
+  %42 = LOAD_POINTER K3 ('number')
+  %43 = CMP_SPLIT_TVALUE tstring, tstring, %4, %42, eq
+  STORE_TAG R3, tboolean
+  STORE_INT R3, %43
+  JUMP bb_bytecode_2
+bb_5:
+  FALLBACK_GETVARARGS 8u, R3, 2i
+  %20 = LOAD_TVALUE R3
+  STORE_TVALUE R1, %20
+  %22 = LOAD_TVALUE R4
+  STORE_TVALUE R2, %22
+  %25 = LOAD_POINTER R0
+  %26 = LOAD_POINTER K3 ('number')
+  %27 = CMP_SPLIT_TVALUE tstring, tstring, %25, %26, eq
+  STORE_TAG R3, tboolean
+  STORE_INT R3, %27
+  JUMP bb_bytecode_2
+bb_bytecode_2:
+  INTERRUPT 15u
+  RETURN R3, 1i
+)"
+    );
+}
+
 TEST_CASE_FIXTURE(LoweringFixture, "TypeofCompareCustom")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -1062,11 +1173,11 @@ end
 ; function foo($arg0) line 2
 bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
-  %1 = GET_TYPEOF R0
-  %7 = LOAD_POINTER K2 ('User')
-  %8 = CMP_SPLIT_TVALUE tstring, tstring, %1, %7, eq
+  %2 = GET_TYPEOF R0
+  %8 = LOAD_POINTER K2 ('User')
+  %9 = CMP_SPLIT_TVALUE tstring, tstring, %2, %8, eq
   STORE_TAG R1, tboolean
-  STORE_INT R1, %8
+  STORE_INT R1, %9
   JUMP bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 9u
@@ -1077,6 +1188,8 @@ bb_bytecode_2:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TypeCondition")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     // TODO: opportunity - bb_4 already made sure %1 == R0.tag is a number, check in bb_3 can be removed
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -1099,9 +1212,9 @@ bb_4:
 bb_3:
   CHECK_TAG R0, tnumber, bb_fallback_5
   CHECK_TAG R1, tnumber, bb_fallback_5
-  %15 = LOAD_DOUBLE R0
-  %17 = ADD_NUM %15, R1
-  STORE_DOUBLE R2, %17
+  %16 = LOAD_DOUBLE R0
+  %18 = ADD_NUM %16, R1
+  STORE_DOUBLE R2, %18
   STORE_TAG R2, tnumber
   JUMP bb_6
 bb_6:
@@ -1117,6 +1230,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TypeCondition2")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     // TODO: opportunity - bb_4 already made sure env is safe, check in bb_3 can be removed
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -1144,9 +1259,9 @@ bb_7:
 bb_6:
   CHECK_TAG R0, tnumber, bb_fallback_8
   CHECK_TAG R1, tnumber, bb_fallback_8
-  %26 = LOAD_DOUBLE R0
-  %28 = ADD_NUM %26, R1
-  STORE_DOUBLE R2, %28
+  %28 = LOAD_DOUBLE R0
+  %30 = ADD_NUM %28, R1
+  STORE_DOUBLE R2, %30
   STORE_TAG R2, tnumber
   JUMP bb_9
 bb_9:
@@ -1162,6 +1277,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "AssertTypeGuard")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     // TODO: opportunity - CHECK_TRUTHY indirectly establishes that %1 is a number for CHECK_TAG in bb_5
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -1176,22 +1293,22 @@ end
 ; function foo($arg0) line 2
 bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
-  %1 = LOAD_TAG R0
-  %2 = GET_TYPE %1
-  STORE_POINTER R3, %2
+  %2 = LOAD_TAG R0
+  %3 = GET_TYPE %2
+  STORE_POINTER R3, %3
   STORE_TAG R3, tstring
-  %9 = CMP_TAG %1, tnumber, eq
+  %10 = CMP_TAG %2, tnumber, eq
   STORE_TAG R2, tboolean
-  STORE_INT R2, %9
+  STORE_INT R2, %10
   JUMP bb_bytecode_2
 bb_bytecode_2:
-  CHECK_TRUTHY tboolean, %9, exit(10)
+  CHECK_TRUTHY tboolean, %10, exit(10)
   JUMP bb_5
 bb_5:
-  CHECK_TAG %1, tnumber, bb_fallback_6
-  %30 = LOAD_DOUBLE R0
-  %31 = ADD_NUM %30, %30
-  STORE_DOUBLE R1, %31
+  CHECK_TAG %2, tnumber, bb_fallback_6
+  %32 = LOAD_DOUBLE R0
+  %33 = ADD_NUM %32, %32
+  STORE_DOUBLE R1, %33
   STORE_TAG R1, tnumber
   JUMP bb_7
 bb_7:
@@ -1639,6 +1756,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLibraryChain")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ScopedFastFlag luauCodegenMultiLaneDot{FFlag::LuauCodegenMultiLaneDot, true};
 
     ensureVectorFloat();
@@ -1659,24 +1778,24 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %9 = LOAD_TVALUE R0, 0i, tvector
-  %10 = DOT_VEC %9, %9, 3i
-  %11 = SQRT_FLOAT %10
-  %12 = DIV_FLOAT 1, %11
-  %13 = FLOAT_TO_VEC %12
-  %14 = MUL_VEC %9, %13
-  %21 = LOAD_TVALUE R1, 0i, tvector
-  %22 = DOT_VEC %21, %21, 3i
-  %23 = SQRT_FLOAT %22
-  %24 = FLOAT_TO_NUM %23
-  %35 = DOT_VEC %9, %21, 3i
-  %36 = FLOAT_TO_NUM %35
-  %46 = ADD_NUM %24, %36
-  %55 = NUM_TO_FLOAT %46
-  %56 = FLOAT_TO_VEC %55
-  %57 = MUL_VEC %14, %56
-  %58 = TAG_VECTOR %57
-  STORE_TVALUE R2, %58
+  %10 = LOAD_TVALUE R0, 0i, tvector
+  %11 = DOT_VEC %10, %10, 3i
+  %12 = SQRT_FLOAT %11
+  %13 = DIV_FLOAT 1, %12
+  %14 = FLOAT_TO_VEC %13
+  %15 = MUL_VEC %10, %14
+  %23 = LOAD_TVALUE R1, 0i, tvector
+  %24 = DOT_VEC %23, %23, 3i
+  %25 = SQRT_FLOAT %24
+  %26 = FLOAT_TO_NUM %25
+  %39 = DOT_VEC %10, %23, 3i
+  %40 = FLOAT_TO_NUM %39
+  %50 = ADD_NUM %26, %40
+  %59 = NUM_TO_FLOAT %50
+  %60 = FLOAT_TO_VEC %59
+  %61 = MUL_VEC %15, %60
+  %62 = TAG_VECTOR %61
+  STORE_TVALUE R2, %62
   INTERRUPT 19u
   RETURN R2, 1i
 )"
@@ -1960,6 +2079,8 @@ bb_4:
 
 TEST_CASE_FIXTURE(LoweringFixture, "EntryBlockChecksAreNotInferred")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -1987,12 +2108,12 @@ bb_bytecode_2:
   implicit CHECK_SAFE_ENV exit(2)
   %14 = LOAD_DOUBLE R0
   %16 = SUB_NUM %14, R1
-  %23 = ABS_NUM %16
-  STORE_DOUBLE R4, %23
+  %24 = ABS_NUM %16
+  STORE_DOUBLE R4, %24
   STORE_TAG R4, tnumber
   CHECK_TAG R2, tnumber, bb_fallback_9
-  %32 = LOAD_DOUBLE R2
-  JUMP_CMP_NUM %23, %32, le, bb_bytecode_3, bb_8
+  %33 = LOAD_DOUBLE R2
+  JUMP_CMP_NUM %24, %33, le, bb_bytecode_3, bb_8
 bb_8:
   STORE_INT R3, 0i
   STORE_TAG R3, tboolean
@@ -2821,6 +2942,8 @@ bb_linear_11:
 // This test is based on an example of texture bilinear interpolation, t.w/t.h only have to be loaded once
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp5")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -2861,55 +2984,55 @@ bb_bytecode_1:
   STORE_TVALUE R3, %11
   JUMP bb_linear_34
 bb_linear_34:
-  %250 = GET_SLOT_NODE_ADDR %8, 2u, K1 ('h')
-  CHECK_SLOT_MATCH %250, K1 ('h'), bb_fallback_5
-  %252 = LOAD_TVALUE %250, 0i
-  STORE_TVALUE R4, %252
+  %254 = GET_SLOT_NODE_ADDR %8, 2u, K1 ('h')
+  CHECK_SLOT_MATCH %254, K1 ('h'), bb_fallback_5
+  %256 = LOAD_TVALUE %254, 0i
+  STORE_TVALUE R4, %256
   CHECK_SAFE_ENV exit(4)
   CHECK_TAG R3, tnumber, exit(6)
   CHECK_TAG R4, tnumber, exit(6)
-  %260 = LOAD_DOUBLE R3
-  %261 = LOAD_DOUBLE R4
-  %262 = NUM_TO_FLOAT %260
-  %263 = NUM_TO_FLOAT %261
-  STORE_VECTOR R2, %262, %263, 0
+  %266 = LOAD_DOUBLE R3
+  %267 = LOAD_DOUBLE R4
+  %268 = NUM_TO_FLOAT %266
+  %269 = NUM_TO_FLOAT %267
+  STORE_VECTOR R2, %268, %269, 0
   STORE_TAG R2, tvector
-  %267 = LOAD_TVALUE R1, 0i, tvector
-  %268 = LOAD_TVALUE R2, 0i, tvector
-  %269 = MUL_VEC %267, %268
-  %272 = LOAD_TVALUE K5 (0.5, 0.5, 0), 0i, tvector
-  %274 = SUB_VEC %269, %272
-  %277 = FLOOR_VEC %274
-  %281 = CEIL_VEC %274
-  %285 = SUB_VEC %274, %277
-  %286 = TAG_VECTOR %285
-  STORE_TVALUE R4, %286
-  %288 = EXTRACT_VEC %277, 0i
-  %289 = FLOAT_TO_NUM %288
+  %273 = LOAD_TVALUE R1, 0i, tvector
+  %274 = LOAD_TVALUE R2, 0i, tvector
+  %275 = MUL_VEC %273, %274
+  %278 = LOAD_TVALUE K5 (0.5, 0.5, 0), 0i, tvector
+  %280 = SUB_VEC %275, %278
+  %284 = FLOOR_VEC %280
+  %289 = CEIL_VEC %280
+  %293 = SUB_VEC %280, %284
+  %294 = TAG_VECTOR %293
+  STORE_TVALUE R4, %294
+  %296 = EXTRACT_VEC %284, 0i
+  %297 = FLOAT_TO_NUM %296
   STORE_TVALUE R7, %11
-  %302 = MOD_NUM %289, %260
-  STORE_DOUBLE R5, %302
+  %310 = MOD_NUM %297, %266
+  STORE_DOUBLE R5, %310
   STORE_TAG R5, tnumber
-  %306 = EXTRACT_VEC %281, 0i
-  %307 = FLOAT_TO_NUM %306
-  STORE_DOUBLE R7, %307
+  %314 = EXTRACT_VEC %289, 0i
+  %315 = FLOAT_TO_NUM %314
+  STORE_DOUBLE R7, %315
   STORE_TVALUE R8, %11
-  %320 = MOD_NUM %307, %260
-  STORE_SPLIT_TVALUE R6, tnumber, %320
-  %324 = EXTRACT_VEC %277, 1i
-  %325 = FLOAT_TO_NUM %324
-  %338 = MOD_NUM %325, %261
-  STORE_DOUBLE R8, %338
+  %328 = MOD_NUM %315, %266
+  STORE_SPLIT_TVALUE R6, tnumber, %328
+  %332 = EXTRACT_VEC %284, 1i
+  %333 = FLOAT_TO_NUM %332
+  %346 = MOD_NUM %333, %267
+  STORE_DOUBLE R8, %346
   STORE_TVALUE R9, %11
-  %354 = MUL_NUM %338, %260
-  STORE_DOUBLE R7, %354
-  %358 = EXTRACT_VEC %281, 1i
-  %359 = FLOAT_TO_NUM %358
-  STORE_DOUBLE R9, %359
-  %372 = MOD_NUM %359, %261
-  STORE_DOUBLE R8, %372
-  %388 = MUL_NUM %372, %260
-  STORE_SPLIT_TVALUE R8, tnumber, %388
+  %362 = MUL_NUM %346, %266
+  STORE_DOUBLE R7, %362
+  %366 = EXTRACT_VEC %289, 1i
+  %367 = FLOAT_TO_NUM %366
+  STORE_DOUBLE R9, %367
+  %380 = MOD_NUM %367, %267
+  STORE_DOUBLE R8, %380
+  %396 = MUL_NUM %380, %266
+  STORE_SPLIT_TVALUE R8, tnumber, %396
   INTERRUPT 50u
   RETURN R4, 5i
 )"
@@ -3311,6 +3434,8 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "FastcallTypeInferThroughLocal")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -3335,25 +3460,25 @@ bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
   CHECK_TAG R0, tnumber, bb_exit_4
    ; exit sync: R5, R4, {}
-  %11 = LOAD_DOUBLE R0
-  %14 = NUM_TO_FLOAT %11
-  STORE_VECTOR R2, %14, 2, 3
+  %14 = LOAD_DOUBLE R0
+  %17 = NUM_TO_FLOAT %14
+  STORE_VECTOR R2, %17, 2, 3
   STORE_TAG R2, tvector
   JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
 bb_3:
-  %23 = LOAD_FLOAT R2, 0i
-  %24 = FLOAT_TO_NUM %23
-  %29 = LOAD_FLOAT R2, 4i
-  %30 = FLOAT_TO_NUM %29
-  %39 = ADD_NUM %24, %30
-  STORE_DOUBLE R3, %39
+  %26 = LOAD_FLOAT R2, 0i
+  %27 = FLOAT_TO_NUM %26
+  %32 = LOAD_FLOAT R2, 4i
+  %33 = FLOAT_TO_NUM %32
+  %42 = ADD_NUM %27, %33
+  STORE_DOUBLE R3, %42
   STORE_TAG R3, tnumber
   INTERRUPT 14u
   RETURN R3, 1i
 bb_bytecode_1:
-  %46 = LOAD_FLOAT R2, 8i
-  %47 = FLOAT_TO_NUM %46
-  STORE_DOUBLE R3, %47
+  %49 = LOAD_FLOAT R2, 8i
+  %50 = FLOAT_TO_NUM %49
+  STORE_DOUBLE R3, %50
   STORE_TAG R3, tnumber
   INTERRUPT 17u
   RETURN R3, 1i
@@ -3363,6 +3488,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "FastcallTypeInferThroughUpvalue")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -3390,34 +3517,34 @@ bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
   CHECK_TAG R0, tnumber, bb_exit_4
    ; exit sync: R5, R4, {}
-  %11 = LOAD_DOUBLE R0
-  %14 = NUM_TO_FLOAT %11
-  STORE_VECTOR R2, %14, 2, 3
+  %14 = LOAD_DOUBLE R0
+  %17 = NUM_TO_FLOAT %14
+  STORE_VECTOR R2, %17, 2, 3
   STORE_TAG R2, tvector
-  %20 = LOAD_TVALUE R2, 0i, tvector
-  SET_UPVALUE U0, %20, tvector
+  %23 = LOAD_TVALUE R2, 0i, tvector
+  SET_UPVALUE U0, %23, tvector
   JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
 bb_3:
-  %23 = GET_UPVALUE U0
-  STORE_TVALUE R3, %23
+  %26 = GET_UPVALUE U0
+  STORE_TVALUE R3, %26
   CHECK_TAG R3, tvector, exit(11)
-  %27 = EXTRACT_VEC %23, 0i
-  %28 = FLOAT_TO_NUM %27
-  STORE_TVALUE R4, %23
-  %35 = EXTRACT_VEC %23, 1i
-  %36 = FLOAT_TO_NUM %35
-  %45 = ADD_NUM %28, %36
-  STORE_DOUBLE R2, %45
+  %30 = EXTRACT_VEC %26, 0i
+  %31 = FLOAT_TO_NUM %30
+  STORE_TVALUE R4, %26
+  %38 = EXTRACT_VEC %26, 1i
+  %39 = FLOAT_TO_NUM %38
+  %48 = ADD_NUM %31, %39
+  STORE_DOUBLE R2, %48
   STORE_TAG R2, tnumber
   INTERRUPT 17u
   RETURN R2, 1i
 bb_bytecode_1:
-  %50 = GET_UPVALUE U0
-  STORE_TVALUE R2, %50
+  %53 = GET_UPVALUE U0
+  STORE_TVALUE R2, %53
   CHECK_TAG R2, tvector, exit(19)
-  %54 = EXTRACT_VEC %50, 2i
-  %55 = FLOAT_TO_NUM %54
-  STORE_DOUBLE R2, %55
+  %57 = EXTRACT_VEC %53, 2i
+  %58 = FLOAT_TO_NUM %57
+  STORE_DOUBLE R2, %58
   STORE_TAG R2, tnumber
   INTERRUPT 21u
   RETURN R2, 1i
@@ -3497,6 +3624,8 @@ bb_bytecode_4:
 
 TEST_CASE_FIXTURE(LoweringFixture, "ArgumentTypeRefinement")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -3517,13 +3646,13 @@ bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
   CHECK_TAG R1, tnumber, bb_exit_2
    ; exit sync: R5, R3, {}
-  %12 = LOAD_DOUBLE R1
-  %15 = NUM_TO_FLOAT %12
-  STORE_VECTOR R2, 1, %15, 3
+  %15 = LOAD_DOUBLE R1
+  %18 = NUM_TO_FLOAT %15
+  STORE_VECTOR R2, 1, %18, 3
   STORE_TAG R2, tvector
-  %25 = FLOAT_TO_NUM %15
-  %40 = ADD_NUM %25, 3
-  STORE_DOUBLE R2, %40
+  %28 = FLOAT_TO_NUM %18
+  %43 = ADD_NUM %28, 3
+  STORE_DOUBLE R2, %43
   STORE_TAG R2, tnumber
   INTERRUPT 14u
   RETURN R2, 1i
@@ -3885,6 +4014,7 @@ TEST_CASE_FIXTURE(LoweringFixture, "ForInManualAnnotation")
 {
     ensureVectorFloat();
 
+    ScopedFastFlag luauCodegenNoCondFallbacks{FFlag::LuauCodegenNoCondFallbacks, true};
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3927,8 +4057,7 @@ bb_bytecode_1:
   CHECK_SAFE_ENV exit(6)
   CHECK_TAG R3, ttable, bb_fallback_5
   CHECK_TAG R4, tnumber, bb_fallback_5
-  JUMP_CMP_NUM R4, 0, not_eq, bb_fallback_5, bb_6
-bb_6:
+  CHECK_CMP_NUM R4, 0, eq, bb_fallback_5
   STORE_TAG R2, tnil
   STORE_POINTER R4, 0i
   STORE_EXTRA R4, 128i
@@ -3938,11 +4067,11 @@ bb_bytecode_2:
   CHECK_TAG R6, ttable, exit(7)
   %28 = LOAD_POINTER R6
   %29 = GET_SLOT_NODE_ADDR %28, 7u, K2 ('pos')
-  CHECK_SLOT_MATCH %29, K2 ('pos'), bb_fallback_7
+  CHECK_SLOT_MATCH %29, K2 ('pos'), bb_fallback_6
   %31 = LOAD_TVALUE %29, 0i
   STORE_TVALUE R7, %31
-  JUMP bb_8
-bb_8:
+  JUMP bb_7
+bb_7:
   CHECK_TAG R7, tvector, exit(9)
   %38 = LOAD_FLOAT R7, 0i
   %39 = FLOAT_TO_NUM %38
@@ -3956,14 +4085,14 @@ bb_8:
 bb_bytecode_3:
   INTERRUPT 12u
   CHECK_GC
-  CHECK_TAG R2, tnil, bb_fallback_10
+  CHECK_TAG R2, tnil, bb_fallback_9
   %55 = LOAD_POINTER R3
   %56 = LOAD_INT R4
   %57 = GET_ARR_ADDR %55, %56
-  CHECK_ARRAY_SIZE %55, %56, bb_9
+  CHECK_ARRAY_SIZE %55, %56, bb_8
   %59 = LOAD_TAG %57
-  JUMP_EQ_TAG %59, tnil, bb_9, bb_11
-bb_11:
+  JUMP_EQ_TAG %59, tnil, bb_8, bb_10
+bb_10:
   %61 = ADD_INT %56, 1i
   STORE_INT R4, %61
   %63 = INT_TO_NUM %61
@@ -3972,7 +4101,7 @@ bb_11:
   %66 = LOAD_TVALUE %57
   STORE_TVALUE R6, %66
   JUMP bb_bytecode_2
-bb_9:
+bb_8:
   INTERRUPT 14u
   RETURN R1, 1i
 )"
@@ -4656,8 +4785,64 @@ bb_bytecode_0:
     );
 }
 
+TEST_CASE_FIXTURE(LoweringFixture, "MathClampFallbackArguments")
+{
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
+    ScopedFastFlag luauCodegenNoCondFallbacks{FFlag::LuauCodegenNoCondFallbacks, true};
+
+    assemblyOptions.includeOutlinedCode = true;
+
+    CHECK_EQ(
+        "\n" + getCodegenAssembly(R"(
+local function clamp(a: number, b: number)
+    return math.clamp(0, a + 1, b - 1)
+end
+)"),
+        R"(
+; function clamp($arg0, $arg1) line 2
+bb_0:
+  CHECK_TAG R0, tnumber, exit(entry)
+  CHECK_TAG R1, tnumber, exit(entry)
+  JUMP bb_2
+bb_2:
+  JUMP bb_bytecode_1
+bb_bytecode_1:
+  implicit CHECK_SAFE_ENV exit(0)
+  STORE_DOUBLE R3, 0
+  STORE_TAG R3, tnumber
+  %10 = LOAD_DOUBLE R0
+  %11 = ADD_NUM %10, 1
+  STORE_DOUBLE R4, %11
+  STORE_TAG R4, tnumber
+  %16 = LOAD_DOUBLE R1
+  %17 = SUB_NUM %16, 1
+  STORE_DOUBLE R5, %17
+  STORE_TAG R5, tnumber
+  CHECK_CMP_NUM %11, %17, le, bb_fallback_3
+  %32 = MAX_NUM %11, 0
+  %33 = MIN_NUM %17, %32
+  STORE_DOUBLE R2, %33
+  STORE_TAG R2, tnumber
+  JUMP bb_4
+bb_4:
+  INTERRUPT 7u
+  RETURN R2, 1i
+bb_fallback_3:
+  implicit CHECK_SAFE_ENV exit(3)
+  GET_CACHED_IMPORT R2, K3 (nil), 2148534272u ('math'.'clamp'), 5u
+  INTERRUPT 6u
+  SET_SAVEDPC 7u
+  CALL R2, 3i, 1i
+  JUMP bb_4
+)"
+    );
+}
+
 TEST_CASE_FIXTURE(LoweringFixture, "MathIsNan")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number)
@@ -4673,9 +4858,9 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %7 = LOAD_DOUBLE R0
-  %8 = CMP_SPLIT_TVALUE tnumber, tnumber, %7, %7, not_eq
-  STORE_INT R1, %8
+  %8 = LOAD_DOUBLE R0
+  %9 = CMP_SPLIT_TVALUE tnumber, tnumber, %8, %8, not_eq
+  STORE_INT R1, %9
   STORE_TAG R1, tboolean
   INTERRUPT 5u
   RETURN R1, 1i
@@ -4685,6 +4870,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32BtestDirect")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number)
@@ -4700,11 +4887,11 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %7 = LOAD_DOUBLE R0
-  %8 = NUM_TO_UINT %7
-  %10 = BITAND_UINT %8, 31i
-  %11 = CMP_INT %10, 0i, not_eq
-  STORE_INT R1, %11
+  %8 = LOAD_DOUBLE R0
+  %9 = NUM_TO_UINT %8
+  %11 = BITAND_UINT %9, 31i
+  %12 = CMP_INT %11, 0i, not_eq
+  STORE_INT R1, %12
   STORE_TAG R1, tboolean
   INTERRUPT 7u
   RETURN R1, 1i
@@ -4714,6 +4901,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32ReplaceDirect")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -4738,28 +4927,28 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %9 = LOAD_DOUBLE R0
-  %10 = NUM_TO_UINT %9
-  %12 = BITAND_UINT %10, 4194303i
-  %20 = LOAD_DOUBLE R1
-  %21 = NUM_TO_UINT %20
-  %23 = BITAND_UINT %21, 4194303i
-  %33 = BITRSHIFT_UINT %10, 22i
-  %43 = BITRSHIFT_UINT %21, 22i
-  %78 = BITAND_UINT %33, -1047553i
-  %79 = BITAND_UINT %43, 1023i
-  %80 = BITLSHIFT_UINT %79, 10i
-  %81 = BITOR_UINT %78, %80
-  %96 = UINT_TO_FLOAT %12
-  %97 = UINT_TO_FLOAT %23
-  %98 = UINT_TO_FLOAT %81
-  STORE_VECTOR R5, %96, %97, %98, tvector
-  %102 = LOAD_TVALUE R5, 0i, tvector
-  STORE_TVALUE R6, %102
-  %107 = FLOAT_TO_NUM %96
-  %113 = FLOAT_TO_NUM %97
-  %122 = ADD_NUM %107, %113
-  STORE_SPLIT_TVALUE R7, tnumber, %122
+  %10 = LOAD_DOUBLE R0
+  %11 = NUM_TO_UINT %10
+  %13 = BITAND_UINT %11, 4194303i
+  %22 = LOAD_DOUBLE R1
+  %23 = NUM_TO_UINT %22
+  %25 = BITAND_UINT %23, 4194303i
+  %36 = BITRSHIFT_UINT %11, 22i
+  %47 = BITRSHIFT_UINT %23, 22i
+  %83 = BITAND_UINT %36, -1047553i
+  %84 = BITAND_UINT %47, 1023i
+  %85 = BITLSHIFT_UINT %84, 10i
+  %86 = BITOR_UINT %83, %85
+  %104 = UINT_TO_FLOAT %13
+  %105 = UINT_TO_FLOAT %25
+  %106 = UINT_TO_FLOAT %86
+  STORE_VECTOR R5, %104, %105, %106, tvector
+  %110 = LOAD_TVALUE R5, 0i, tvector
+  STORE_TVALUE R6, %110
+  %115 = FLOAT_TO_NUM %104
+  %121 = FLOAT_TO_NUM %105
+  %130 = ADD_NUM %115, %121
+  STORE_SPLIT_TVALUE R7, tnumber, %130
   INTERRUPT 48u
   RETURN R6, 2i
 )"
@@ -4768,6 +4957,10 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32ExtractDirect")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
+    ScopedFastFlag luauNoOverflows{FFlag::LuauNoOverflows, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number, b: number)
@@ -4784,19 +4977,19 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %13 = LOAD_DOUBLE R0
-  %14 = LOAD_DOUBLE R1
-  %15 = NUM_TO_UINT %13
-  %16 = NUM_TO_INT %14
-  %21 = ADD_INT %16, 4i
-  CHECK_CMP_INT %16, 0i, ge, bb_exit_4
+  %16 = LOAD_DOUBLE R0
+  %17 = LOAD_DOUBLE R1
+  %18 = NUM_TO_UINT %16
+  %19 = NUM_TO_INT %17
+  %24 = ADD_INT %19, 4i
+  CHECK_CMP_INT %19, 0i, ge, bb_exit_4
    ; exit sync: R5, {}
-  CHECK_CMP_INT %21, 32i, le, bb_exit_5
+  CHECK_CMP_INT %24, 32i, u_le, bb_exit_5
    ; exit sync: R5, {}
-  %28 = BITRSHIFT_UINT %15, %16
-  %29 = BITAND_UINT %28, 15i
-  %30 = UINT_TO_NUM %29
-  STORE_DOUBLE R2, %30
+  %31 = BITRSHIFT_UINT %18, %19
+  %32 = BITAND_UINT %31, 15i
+  %33 = UINT_TO_NUM %32
+  STORE_DOUBLE R2, %33
   STORE_TAG R2, tnumber
   INTERRUPT 8u
   RETURN R2, 1i
@@ -4806,6 +4999,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32SingleArg")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number, b: number, c: number)
@@ -4823,18 +5018,18 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %11 = LOAD_DOUBLE R0
-  %12 = NUM_TO_UINT %11
-  %13 = UINT_TO_NUM %12
-  %20 = LOAD_DOUBLE R1
-  %21 = NUM_TO_UINT %20
-  %22 = UINT_TO_NUM %21
-  %32 = ADD_NUM %13, %22
-  %38 = LOAD_DOUBLE R2
-  %39 = NUM_TO_UINT %38
-  %40 = UINT_TO_NUM %39
-  %50 = ADD_NUM %32, %40
-  STORE_DOUBLE R3, %50
+  %12 = LOAD_DOUBLE R0
+  %13 = NUM_TO_UINT %12
+  %14 = UINT_TO_NUM %13
+  %22 = LOAD_DOUBLE R1
+  %23 = NUM_TO_UINT %22
+  %24 = UINT_TO_NUM %23
+  %34 = ADD_NUM %14, %24
+  %41 = LOAD_DOUBLE R2
+  %42 = NUM_TO_UINT %41
+  %43 = UINT_TO_NUM %42
+  %53 = ADD_NUM %34, %43
+  STORE_DOUBLE R3, %53
   STORE_TAG R3, tnumber
   INTERRUPT 17u
   RETURN R3, 1i
@@ -4844,6 +5039,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32SingleArgBtest")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number)
@@ -4859,10 +5056,10 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %7 = LOAD_DOUBLE R0
-  %8 = NUM_TO_UINT %7
-  %9 = CMP_INT %8, 0i, not_eq
-  STORE_INT R1, %9
+  %8 = LOAD_DOUBLE R0
+  %9 = NUM_TO_UINT %8
+  %10 = CMP_INT %9, 0i, not_eq
+  STORE_INT R1, %10
   STORE_TAG R1, tboolean
   INTERRUPT 5u
   RETURN R1, 1i
@@ -4937,6 +5134,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorShuffle2")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -4960,8 +5159,8 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %8 = LOAD_FLOAT R0, 0i
   %20 = LOAD_FLOAT R0, 8i
-  %42 = LOAD_FLOAT R1, 4i
-  STORE_VECTOR R4, %20, %42, %8, tvector
+  %43 = LOAD_FLOAT R1, 4i
+  STORE_VECTOR R4, %20, %43, %8, tvector
   INTERRUPT 30u
   RETURN R4, 1i
 )"
@@ -5044,6 +5243,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorCreateXY")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -5066,9 +5267,9 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %6 = LOAD_DOUBLE R0
   %7 = ADD_NUM %6, %6
-  %17 = NUM_TO_FLOAT %6
-  %18 = NUM_TO_FLOAT %7
-  STORE_VECTOR R1, %17, %18, 0
+  %19 = NUM_TO_FLOAT %6
+  %20 = NUM_TO_FLOAT %7
+  STORE_VECTOR R1, %19, %20, 0
   STORE_TAG R1, tvector
   INTERRUPT 7u
   RETURN R1, 1i
@@ -5135,6 +5336,8 @@ bb_bytecode_3:
 
 TEST_CASE_FIXTURE(LoweringFixture, "ComparisonPropagationWall")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     // After CMP_ANY 'z' cannot reuse any SSA registers before
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -5149,26 +5352,26 @@ end
 ; function foo($arg0, $arg1) line 2
 bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
-  %1 = LOAD_TAG R1
-  %2 = GET_TYPE %1
-  STORE_POINTER R2, %2
+  %2 = LOAD_TAG R1
+  %3 = GET_TYPE %2
+  STORE_POINTER R2, %3
   STORE_TAG R2, tstring
-  %6 = LOAD_TAG R0
-  %7 = LOAD_INT R0
-  %8 = NOT_ANY %6, %7
-  STORE_INT R4, %8
+  %7 = LOAD_TAG R0
+  %8 = LOAD_INT R0
+  %9 = NOT_ANY %7, %8
+  STORE_INT R4, %9
   STORE_TAG R4, tboolean
   SET_SAVEDPC 7u
-  %12 = CMP_ANY R4, R1, eq
-  %13 = SUB_INT 1i, %12
-  STORE_INT R3, %13
+  %13 = CMP_ANY R4, R1, eq
+  %14 = SUB_INT 1i, %13
+  STORE_INT R3, %14
   STORE_TAG R3, tboolean
   JUMP bb_bytecode_2
 bb_bytecode_2:
   implicit CHECK_SAFE_ENV exit(10)
-  %21 = LOAD_TAG R1
-  %22 = GET_TYPE %21
-  STORE_POINTER R4, %22
+  %23 = LOAD_TAG R1
+  %24 = GET_TYPE %23
+  STORE_POINTER R4, %24
   STORE_TAG R4, tstring
   INTERRUPT 15u
   RETURN R2, 3i
@@ -5178,6 +5381,8 @@ bb_bytecode_2:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLoadStoreOnlySamePrecision")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -5198,15 +5403,15 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %15 = LOAD_DOUBLE R0
-  %16 = LOAD_DOUBLE R1
-  %18 = NUM_TO_FLOAT %15
-  %19 = NUM_TO_FLOAT %16
-  %27 = FLOAT_TO_NUM %18
-  %33 = FLOAT_TO_NUM %19
-  %42 = ADD_NUM %27, %33
-  %57 = ADD_NUM %42, 0
-  STORE_DOUBLE R3, %57
+  %18 = LOAD_DOUBLE R0
+  %19 = LOAD_DOUBLE R1
+  %21 = NUM_TO_FLOAT %18
+  %22 = NUM_TO_FLOAT %19
+  %30 = FLOAT_TO_NUM %21
+  %36 = FLOAT_TO_NUM %22
+  %45 = ADD_NUM %30, %36
+  %60 = ADD_NUM %45, 0
+  STORE_DOUBLE R3, %60
   STORE_TAG R3, tnumber
   INTERRUPT 16u
   RETURN R3, 1i
@@ -5296,6 +5501,8 @@ bb_bytecode_3:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveBase")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number)
@@ -5312,21 +5519,21 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %11 = LOAD_POINTER R0
-  %12 = LOAD_DOUBLE R1
-  %13 = NUM_TO_INT %12
-  CHECK_BUFFER_LEN %11, %13, 0i, 12i, %12, exit(2)
-  %15 = BUFFER_READI32 %11, %13, tbuffer
-  %16 = INT_TO_NUM %15
-  %33 = ADD_INT %13, 4i
-  %35 = BUFFER_READI32 %11, %33, tbuffer
-  %36 = INT_TO_NUM %35
-  %46 = ADD_NUM %16, %36
-  %62 = ADD_INT %13, 8i
-  %64 = BUFFER_READI32 %11, %62, tbuffer
-  %65 = INT_TO_NUM %64
-  %75 = ADD_NUM %46, %65
-  STORE_DOUBLE R2, %75
+  %13 = LOAD_POINTER R0
+  %14 = LOAD_DOUBLE R1
+  %15 = NUM_TO_INT %14
+  CHECK_BUFFER_LEN %13, %15, 0i, 12i, %14, exit(2)
+  %17 = BUFFER_READI32 %13, %15, tbuffer
+  %18 = INT_TO_NUM %17
+  %37 = ADD_INT %15, 4i
+  %39 = BUFFER_READI32 %13, %37, tbuffer
+  %40 = INT_TO_NUM %39
+  %50 = ADD_NUM %18, %40
+  %68 = ADD_INT %15, 8i
+  %70 = BUFFER_READI32 %13, %68, tbuffer
+  %71 = INT_TO_NUM %70
+  %81 = ADD_NUM %50, %71
+  STORE_DOUBLE R2, %81
   STORE_TAG R2, tnumber
   INTERRUPT 23u
   RETURN R2, 1i
@@ -5336,6 +5543,10 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveBaseInverted")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
+    ScopedFastFlag luauCodegenBufferMergeStrict{FFlag::LuauCodegenBufferMergeStrict, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number)
@@ -5354,21 +5565,21 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %8 = LOAD_DOUBLE R1
   %9 = ADD_NUM %8, 8
-  %17 = LOAD_POINTER R0
-  %19 = NUM_TO_INT %9
-  CHECK_BUFFER_LEN %17, %19, -8i, 4i, %9, bb_exit_6
+  %19 = LOAD_POINTER R0
+  %21 = NUM_TO_INT %9
+  CHECK_BUFFER_LEN %19, %21, -8i, 4i, %8, bb_exit_6
    ; exit sync: R6, {%9}
-  %21 = BUFFER_READI32 %17, %19, tbuffer
-  %22 = INT_TO_NUM %21
-  %39 = ADD_INT %19, -4i
-  %41 = BUFFER_READI32 %17, %39, tbuffer
-  %42 = INT_TO_NUM %41
-  %52 = ADD_NUM %22, %42
-  %68 = ADD_INT %19, -8i
-  %70 = BUFFER_READI32 %17, %68, tbuffer
-  %71 = INT_TO_NUM %70
-  %81 = ADD_NUM %52, %71
-  STORE_DOUBLE R2, %81
+  %23 = BUFFER_READI32 %19, %21, tbuffer
+  %24 = INT_TO_NUM %23
+  %43 = ADD_INT %21, -4i
+  %45 = BUFFER_READI32 %19, %43, tbuffer
+  %46 = INT_TO_NUM %45
+  %56 = ADD_NUM %24, %46
+  %74 = ADD_INT %21, -8i
+  %76 = BUFFER_READI32 %19, %74, tbuffer
+  %77 = INT_TO_NUM %76
+  %87 = ADD_NUM %56, %77
+  STORE_DOUBLE R2, %87
   STORE_TAG R2, tnumber
   INTERRUPT 23u
   RETURN R2, 1i
@@ -5377,6 +5588,8 @@ bb_bytecode_1:
 }
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveDynamicBase")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(index: buffer, data: buffer, a: number)
@@ -5395,27 +5608,27 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %13 = LOAD_POINTER R0
-  %14 = LOAD_DOUBLE R2
-  %15 = NUM_TO_INT %14
-  CHECK_BUFFER_LEN %13, %15, 0i, 4i, undef, exit(2)
-  %17 = BUFFER_READI32 %13, %15, tbuffer
-  %18 = INT_TO_NUM %17
-  %33 = LOAD_POINTER R1
-  %35 = NUM_TO_INT %18
-  CHECK_BUFFER_LEN %33, %35, 0i, 12i, %18, bb_exit_7
-   ; exit sync: R8, R3, {%18}
-  %37 = BUFFER_READF32 %33, %35, tbuffer
-  %38 = FLOAT_TO_NUM %37
-  %55 = ADD_INT %35, 4i
-  %57 = BUFFER_READF32 %33, %55, tbuffer
-  %58 = FLOAT_TO_NUM %57
-  %68 = MUL_NUM %38, %58
-  %84 = ADD_INT %35, 8i
-  %86 = BUFFER_READF32 %33, %84, tbuffer
-  %87 = FLOAT_TO_NUM %86
-  %97 = MUL_NUM %68, %87
-  STORE_DOUBLE R4, %97
+  %15 = LOAD_POINTER R0
+  %16 = LOAD_DOUBLE R2
+  %17 = NUM_TO_INT %16
+  CHECK_BUFFER_LEN %15, %17, 0i, 4i, undef, exit(2)
+  %19 = BUFFER_READI32 %15, %17, tbuffer
+  %20 = INT_TO_NUM %19
+  %37 = LOAD_POINTER R1
+  %39 = NUM_TO_INT %20
+  CHECK_BUFFER_LEN %37, %39, 0i, 12i, %20, bb_exit_7
+   ; exit sync: R8, R3, {%20}
+  %41 = BUFFER_READF32 %37, %39, tbuffer
+  %42 = FLOAT_TO_NUM %41
+  %61 = ADD_INT %39, 4i
+  %63 = BUFFER_READF32 %37, %61, tbuffer
+  %64 = FLOAT_TO_NUM %63
+  %74 = MUL_NUM %42, %64
+  %92 = ADD_INT %39, 8i
+  %94 = BUFFER_READF32 %37, %92, tbuffer
+  %95 = FLOAT_TO_NUM %94
+  %105 = MUL_NUM %74, %95
+  STORE_DOUBLE R4, %105
   STORE_TAG R4, tnumber
   INTERRUPT 30u
   RETURN R4, 1i
@@ -5425,6 +5638,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveLoopRangeBase")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
 
     // TODO: opportunity 1 - buffer.len is not a fastcall, but under safe env we can treat it like one and read buffer len field
     // TODO: opportunity 2 - range of 'i' is known, we can check it in loop header
@@ -5474,30 +5689,30 @@ bb_bytecode_2:
   implicit CHECK_SAFE_ENV exit(10)
   INTERRUPT 10u
   CHECK_TAG R5, tnumber, exit(12)
-  %42 = LOAD_POINTER R0
-  %43 = LOAD_DOUBLE R5
-  %44 = NUM_TO_INT %43
-  CHECK_BUFFER_LEN %42, %44, 0i, 12i, %43, exit(12)
-  %46 = BUFFER_READF32 %42, %44, tbuffer
-  %47 = FLOAT_TO_NUM %46
-  %64 = ADD_INT %44, 4i
-  %66 = BUFFER_READF32 %42, %64, tbuffer
-  %67 = FLOAT_TO_NUM %66
-  %77 = MUL_NUM %47, %67
-  %93 = ADD_INT %44, 8i
-  %95 = BUFFER_READF32 %42, %93, tbuffer
-  %96 = FLOAT_TO_NUM %95
-  %106 = MUL_NUM %77, %96
+  %44 = LOAD_POINTER R0
+  %45 = LOAD_DOUBLE R5
+  %46 = NUM_TO_INT %45
+  CHECK_BUFFER_LEN %44, %46, 0i, 12i, %45, exit(12)
+  %48 = BUFFER_READF32 %44, %46, tbuffer
+  %49 = FLOAT_TO_NUM %48
+  %68 = ADD_INT %46, 4i
+  %70 = BUFFER_READF32 %44, %68, tbuffer
+  %71 = FLOAT_TO_NUM %70
+  %81 = MUL_NUM %49, %71
+  %99 = ADD_INT %46, 8i
+  %101 = BUFFER_READF32 %44, %99, tbuffer
+  %102 = FLOAT_TO_NUM %101
+  %112 = MUL_NUM %81, %102
   CHECK_TAG R2, tnumber, bb_exit_10
-   ; exit sync: R8, R7, R6, {%96, %77, %106}
-  %113 = LOAD_DOUBLE R2
-  %115 = ADD_NUM %113, %106
-  STORE_DOUBLE R2, %115
+   ; exit sync: R8, R7, R6, {%102, %81, %112}
+  %119 = LOAD_DOUBLE R2
+  %121 = ADD_NUM %119, %112
+  STORE_DOUBLE R2, %121
   CHECK_GC
-  %118 = LOAD_DOUBLE R3
-  %120 = ADD_NUM %43, 12
-  STORE_DOUBLE R5, %120
-  JUMP_CMP_NUM %120, %118, le, bb_bytecode_2, bb_bytecode_3
+  %124 = LOAD_DOUBLE R3
+  %126 = ADD_NUM %45, 12
+  STORE_DOUBLE R5, %126
+  JUMP_CMP_NUM %126, %124, le, bb_bytecode_2, bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 35u
   RETURN R2, 1i
@@ -5507,6 +5722,8 @@ bb_bytecode_3:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveAdvancingBase")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, pos: number, a: number, b: number, c: number)
@@ -5533,25 +5750,25 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %19 = LOAD_POINTER R0
-  %20 = LOAD_DOUBLE R1
-  %21 = NUM_TO_INT %20
-  CHECK_BUFFER_LEN %19, %21, 0i, 12i, %20, exit(2)
-  %23 = LOAD_DOUBLE R2
-  %24 = NUM_TO_UINT %23
-  BUFFER_WRITEI32 %19, %21, %24, tbuffer
-  %30 = ADD_NUM %20, 4
-  %41 = ADD_INT %21, 4i
-  %43 = LOAD_DOUBLE R3
-  %44 = NUM_TO_UINT %43
-  BUFFER_WRITEI32 %19, %41, %44, tbuffer
-  %50 = ADD_NUM %30, 4
-  %61 = ADD_INT %21, 8i
-  %63 = LOAD_DOUBLE R4
-  %64 = NUM_TO_UINT %63
-  BUFFER_WRITEI32 %19, %61, %64, tbuffer
-  %70 = ADD_NUM %50, 4
-  STORE_DOUBLE R1, %70
+  %22 = LOAD_POINTER R0
+  %23 = LOAD_DOUBLE R1
+  %24 = NUM_TO_INT %23
+  CHECK_BUFFER_LEN %22, %24, 0i, 12i, %23, exit(2)
+  %26 = LOAD_DOUBLE R2
+  %27 = NUM_TO_UINT %26
+  BUFFER_WRITEI32 %22, %24, %27, tbuffer
+  %33 = ADD_NUM %23, 4
+  %47 = ADD_INT %24, 4i
+  %49 = LOAD_DOUBLE R3
+  %50 = NUM_TO_UINT %49
+  BUFFER_WRITEI32 %22, %47, %50, tbuffer
+  %56 = ADD_NUM %33, 4
+  %70 = ADD_INT %24, 8i
+  %72 = LOAD_DOUBLE R4
+  %73 = NUM_TO_UINT %72
+  BUFFER_WRITEI32 %22, %70, %73, tbuffer
+  %79 = ADD_NUM %56, 4
+  STORE_DOUBLE R1, %79
   INTERRUPT 27u
   RETURN R1, 1i
 )"
@@ -5560,6 +5777,10 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesNegativeBase")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
+    ScopedFastFlag luauCodegenBufferMergeStrict{FFlag::LuauCodegenBufferMergeStrict, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number)
@@ -5578,21 +5799,21 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %8 = LOAD_DOUBLE R1
   %9 = SUB_NUM %8, 8
-  %17 = LOAD_POINTER R0
-  %19 = NUM_TO_INT %9
-  CHECK_BUFFER_LEN %17, %19, 0i, 12i, %9, bb_exit_6
+  %19 = LOAD_POINTER R0
+  %21 = NUM_TO_INT %9
+  CHECK_BUFFER_LEN %19, %21, 0i, 12i, %8, bb_exit_6
    ; exit sync: R6, {%9}
-  %21 = BUFFER_READI32 %17, %19, tbuffer
-  %22 = INT_TO_NUM %21
-  %39 = ADD_INT %19, 4i
-  %41 = BUFFER_READI32 %17, %39, tbuffer
-  %42 = INT_TO_NUM %41
-  %52 = ADD_NUM %22, %42
-  %68 = ADD_INT %19, 8i
-  %70 = BUFFER_READI32 %17, %68, tbuffer
-  %71 = INT_TO_NUM %70
-  %81 = ADD_NUM %52, %71
-  STORE_DOUBLE R2, %81
+  %23 = BUFFER_READI32 %19, %21, tbuffer
+  %24 = INT_TO_NUM %23
+  %43 = ADD_INT %21, 4i
+  %45 = BUFFER_READI32 %19, %43, tbuffer
+  %46 = INT_TO_NUM %45
+  %56 = ADD_NUM %24, %46
+  %74 = ADD_INT %21, 8i
+  %76 = BUFFER_READI32 %19, %74, tbuffer
+  %77 = INT_TO_NUM %76
+  %87 = ADD_NUM %56, %77
+  STORE_DOUBLE R2, %87
   STORE_TAG R2, tnumber
   INTERRUPT 23u
   RETURN R2, 1i
@@ -5602,6 +5823,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesMixedBase")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number)
@@ -5618,21 +5841,21 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %11 = LOAD_POINTER R0
-  %12 = LOAD_DOUBLE R1
-  %13 = NUM_TO_INT %12
-  CHECK_BUFFER_LEN %11, %13, -4i, 8i, %12, exit(2)
-  %15 = BUFFER_READI32 %11, %13, tbuffer
-  %16 = INT_TO_NUM %15
-  %33 = ADD_INT %13, -4i
-  %35 = BUFFER_READI32 %11, %33, tbuffer
-  %36 = INT_TO_NUM %35
-  %46 = ADD_NUM %16, %36
-  %62 = ADD_INT %13, 4i
-  %64 = BUFFER_READI32 %11, %62, tbuffer
-  %65 = INT_TO_NUM %64
-  %75 = ADD_NUM %46, %65
-  STORE_DOUBLE R2, %75
+  %13 = LOAD_POINTER R0
+  %14 = LOAD_DOUBLE R1
+  %15 = NUM_TO_INT %14
+  CHECK_BUFFER_LEN %13, %15, -4i, 8i, %14, exit(2)
+  %17 = BUFFER_READI32 %13, %15, tbuffer
+  %18 = INT_TO_NUM %17
+  %37 = ADD_INT %15, -4i
+  %39 = BUFFER_READI32 %13, %37, tbuffer
+  %40 = INT_TO_NUM %39
+  %50 = ADD_NUM %18, %40
+  %68 = ADD_INT %15, 4i
+  %70 = BUFFER_READI32 %13, %68, tbuffer
+  %71 = INT_TO_NUM %70
+  %81 = ADD_NUM %50, %71
+  STORE_DOUBLE R2, %81
   STORE_TAG R2, tnumber
   INTERRUPT 23u
   RETURN R2, 1i
@@ -5642,6 +5865,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferSanityPositive")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(zero: number, b1: buffer, b2: buffer)
@@ -5668,30 +5893,30 @@ bb_2:
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %10 = LOAD_DOUBLE R0
-  %25 = LOAD_POINTER R1
-  %27 = NUM_TO_INT %10
-  CHECK_BUFFER_LEN %25, %27, 0i, 1i, undef, bb_exit_19
+  %27 = LOAD_POINTER R1
+  %29 = NUM_TO_INT %10
+  CHECK_BUFFER_LEN %27, %29, 0i, 1i, undef, bb_exit_19
    ; exit sync: R8, R5, {%10}
-  %29 = BUFFER_READI8 %25, %27, tbuffer
-  BUFFER_WRITEI8 %25, %27, %29, tbuffer
-  %70 = BUFFER_READU8 %25, %27, tbuffer
-  BUFFER_WRITEI8 %25, %27, %70, tbuffer
-  %107 = LOAD_POINTER R2
-  CHECK_BUFFER_LEN %107, %27, 0i, 2i, %10, bb_exit_20
+  %31 = BUFFER_READI8 %27, %29, tbuffer
+  BUFFER_WRITEI8 %27, %29, %31, tbuffer
+  %77 = BUFFER_READU8 %27, %29, tbuffer
+  BUFFER_WRITEI8 %27, %29, %77, tbuffer
+  %119 = LOAD_POINTER R2
+  CHECK_BUFFER_LEN %119, %29, 0i, 2i, %10, bb_exit_20
    ; exit sync: R8, R5, {%10}
-  %111 = BUFFER_READI8 %107, %27, tbuffer
-  BUFFER_WRITEI8 %107, %27, %111, tbuffer
-  %152 = BUFFER_READU8 %107, %27, tbuffer
-  BUFFER_WRITEI8 %107, %27, %152, tbuffer
-  %191 = ADD_INT %27, 1i
-  %193 = BUFFER_READI8 %107, %191, tbuffer
-  BUFFER_WRITEI8 %107, %191, %193, tbuffer
-  %234 = BUFFER_READU8 %107, %191, tbuffer
-  BUFFER_WRITEI8 %107, %191, %234, tbuffer
-  %275 = BUFFER_READI16 %107, %27, tbuffer
-  BUFFER_WRITEI16 %107, %27, %275, tbuffer
-  %316 = BUFFER_READU16 %107, %27, tbuffer
-  BUFFER_WRITEI16 %107, %27, %316, tbuffer
+  %123 = BUFFER_READI8 %119, %29, tbuffer
+  BUFFER_WRITEI8 %119, %29, %123, tbuffer
+  %169 = BUFFER_READU8 %119, %29, tbuffer
+  BUFFER_WRITEI8 %119, %29, %169, tbuffer
+  %213 = ADD_INT %29, 1i
+  %215 = BUFFER_READI8 %119, %213, tbuffer
+  BUFFER_WRITEI8 %119, %213, %215, tbuffer
+  %261 = BUFFER_READU8 %119, %213, tbuffer
+  BUFFER_WRITEI8 %119, %213, %261, tbuffer
+  %307 = BUFFER_READI16 %119, %29, tbuffer
+  BUFFER_WRITEI16 %119, %29, %307, tbuffer
+  %353 = BUFFER_READU16 %119, %29, tbuffer
+  BUFFER_WRITEI16 %119, %29, %353, tbuffer
   INTERRUPT 112u
   RETURN R0, 0i
 )"
@@ -5700,6 +5925,10 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferSanityNegative")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
+    ScopedFastFlag luauCodegenBufferMergeStrict{FFlag::LuauCodegenBufferMergeStrict, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(one: number, b1: buffer, b2: buffer)
@@ -5727,30 +5956,30 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %10 = LOAD_DOUBLE R0
   %11 = SUB_NUM %10, 1
-  %25 = LOAD_POINTER R1
-  %27 = NUM_TO_INT %11
-  CHECK_BUFFER_LEN %25, %27, 0i, 1i, undef, bb_exit_19
+  %27 = LOAD_POINTER R1
+  %29 = NUM_TO_INT %11
+  CHECK_BUFFER_LEN %27, %29, 0i, 1i, undef, bb_exit_19
    ; exit sync: R8, R5, {%11}
-  %29 = BUFFER_READI8 %25, %27, tbuffer
-  BUFFER_WRITEI8 %25, %27, %29, tbuffer
-  %70 = BUFFER_READU8 %25, %27, tbuffer
-  BUFFER_WRITEI8 %25, %27, %70, tbuffer
-  %107 = LOAD_POINTER R2
-  CHECK_BUFFER_LEN %107, %27, 0i, 2i, %11, bb_exit_20
+  %31 = BUFFER_READI8 %27, %29, tbuffer
+  BUFFER_WRITEI8 %27, %29, %31, tbuffer
+  %77 = BUFFER_READU8 %27, %29, tbuffer
+  BUFFER_WRITEI8 %27, %29, %77, tbuffer
+  %119 = LOAD_POINTER R2
+  CHECK_BUFFER_LEN %119, %29, 0i, 2i, %10, bb_exit_20
    ; exit sync: R8, R5, {%11}
-  %111 = BUFFER_READI8 %107, %27, tbuffer
-  BUFFER_WRITEI8 %107, %27, %111, tbuffer
-  %152 = BUFFER_READU8 %107, %27, tbuffer
-  BUFFER_WRITEI8 %107, %27, %152, tbuffer
-  %191 = ADD_INT %27, 1i
-  %193 = BUFFER_READI8 %107, %191, tbuffer
-  BUFFER_WRITEI8 %107, %191, %193, tbuffer
-  %234 = BUFFER_READU8 %107, %191, tbuffer
-  BUFFER_WRITEI8 %107, %191, %234, tbuffer
-  %275 = BUFFER_READI16 %107, %27, tbuffer
-  BUFFER_WRITEI16 %107, %27, %275, tbuffer
-  %316 = BUFFER_READU16 %107, %27, tbuffer
-  BUFFER_WRITEI16 %107, %27, %316, tbuffer
+  %123 = BUFFER_READI8 %119, %29, tbuffer
+  BUFFER_WRITEI8 %119, %29, %123, tbuffer
+  %169 = BUFFER_READU8 %119, %29, tbuffer
+  BUFFER_WRITEI8 %119, %29, %169, tbuffer
+  %213 = ADD_INT %29, 1i
+  %215 = BUFFER_READI8 %119, %213, tbuffer
+  BUFFER_WRITEI8 %119, %213, %215, tbuffer
+  %261 = BUFFER_READU8 %119, %213, tbuffer
+  BUFFER_WRITEI8 %119, %213, %261, tbuffer
+  %307 = BUFFER_READI16 %119, %29, tbuffer
+  BUFFER_WRITEI16 %119, %29, %307, tbuffer
+  %353 = BUFFER_READU16 %119, %29, tbuffer
+  BUFFER_WRITEI16 %119, %29, %353, tbuffer
   INTERRUPT 112u
   RETURN R0, 0i
 )"
@@ -5759,6 +5988,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "NumericConversionReplacementCheck")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number)
@@ -5778,18 +6009,18 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %11 = LOAD_DOUBLE R1
-  %13 = NUM_TO_INT %11
-  %23 = LOAD_POINTER R0
-  CHECK_BUFFER_LEN %23, %13, 0i, 8i, %11, bb_exit_6
-   ; exit sync: R2, {%11, %13}
-  %27 = BUFFER_READI32 %23, %13, tbuffer
-  %28 = INT_TO_NUM %27
-  %45 = ADD_INT %13, 4i
-  %47 = BUFFER_READI32 %23, %45, tbuffer
-  %48 = INT_TO_NUM %47
-  %58 = ADD_NUM %28, %48
-  STORE_SPLIT_TVALUE R2, tnumber, %58
+  %13 = LOAD_DOUBLE R1
+  %15 = NUM_TO_INT %13
+  %27 = LOAD_POINTER R0
+  CHECK_BUFFER_LEN %27, %15, 0i, 8i, %13, bb_exit_6
+   ; exit sync: R2, {%13, %15}
+  %31 = BUFFER_READI32 %27, %15, tbuffer
+  %32 = INT_TO_NUM %31
+  %51 = ADD_INT %15, 4i
+  %53 = BUFFER_READI32 %27, %51, tbuffer
+  %54 = INT_TO_NUM %53
+  %64 = ADD_NUM %32, %54
+  STORE_SPLIT_TVALUE R2, tnumber, %64
   INTERRUPT 22u
   RETURN R2, 1i
 )"
@@ -5798,6 +6029,10 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveMultBase")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
+    ScopedFastFlag luauCodegenBufferMergeStrict{FFlag::LuauCodegenBufferMergeStrict, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number)
@@ -5816,21 +6051,21 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %8 = LOAD_DOUBLE R1
   %9 = MUL_NUM %8, 4
-  %17 = LOAD_POINTER R0
-  %19 = NUM_TO_INT %9
-  CHECK_BUFFER_LEN %17, %19, 0i, 12i, %9, bb_exit_6
+  %19 = LOAD_POINTER R0
+  %21 = NUM_TO_INT %9
+  CHECK_BUFFER_LEN %19, %21, 0i, 12i, %8, bb_exit_6
    ; exit sync: R6, {%9}
-  %21 = BUFFER_READI32 %17, %19, tbuffer
-  %22 = INT_TO_NUM %21
-  %45 = ADD_INT %19, 4i
-  %47 = BUFFER_READI32 %17, %45, tbuffer
-  %48 = INT_TO_NUM %47
-  %58 = ADD_NUM %22, %48
-  %80 = ADD_INT %19, 8i
-  %82 = BUFFER_READI32 %17, %80, tbuffer
-  %83 = INT_TO_NUM %82
-  %93 = ADD_NUM %58, %83
-  STORE_DOUBLE R2, %93
+  %23 = BUFFER_READI32 %19, %21, tbuffer
+  %24 = INT_TO_NUM %23
+  %49 = ADD_INT %21, 4i
+  %51 = BUFFER_READI32 %19, %49, tbuffer
+  %52 = INT_TO_NUM %51
+  %62 = ADD_NUM %24, %52
+  %86 = ADD_INT %21, 8i
+  %88 = BUFFER_READI32 %19, %86, tbuffer
+  %89 = INT_TO_NUM %88
+  %99 = ADD_NUM %62, %89
+  STORE_DOUBLE R2, %99
   STORE_TAG R2, tnumber
   INTERRUPT 25u
   RETURN R2, 1i
@@ -5840,6 +6075,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveMultBase2")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     // Different index multipliers are not merged
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -5859,21 +6096,21 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %8 = LOAD_DOUBLE R1
   %9 = MUL_NUM %8, 4
-  %17 = LOAD_POINTER R0
-  %19 = NUM_TO_INT %9
-  CHECK_BUFFER_LEN %17, %19, 0i, 4i, undef, bb_exit_5
+  %19 = LOAD_POINTER R0
+  %21 = NUM_TO_INT %9
+  CHECK_BUFFER_LEN %19, %21, 0i, 4i, undef, bb_exit_5
    ; exit sync: R5, {%9}
-  %21 = BUFFER_READI32 %17, %19, tbuffer
-  %22 = INT_TO_NUM %21
-  %29 = ADD_NUM %8, 1
-  %35 = MUL_NUM %29, 8
-  %45 = NUM_TO_INT %35
-  CHECK_BUFFER_LEN %17, %45, 0i, 4i, undef, bb_exit_6
-   ; exit sync: R7, R6, R3, {%29, %35, %22}
-  %47 = BUFFER_READI32 %17, %45, tbuffer
-  %48 = INT_TO_NUM %47
-  %58 = ADD_NUM %22, %48
-  STORE_DOUBLE R2, %58
+  %23 = BUFFER_READI32 %19, %21, tbuffer
+  %24 = INT_TO_NUM %23
+  %31 = ADD_NUM %8, 1
+  %37 = MUL_NUM %31, 8
+  %49 = NUM_TO_INT %37
+  CHECK_BUFFER_LEN %19, %49, 0i, 4i, undef, bb_exit_6
+   ; exit sync: R7, R6, R3, {%31, %37, %24}
+  %51 = BUFFER_READI32 %19, %49, tbuffer
+  %52 = INT_TO_NUM %51
+  %62 = ADD_NUM %24, %52
+  STORE_DOUBLE R2, %62
   STORE_TAG R2, tnumber
   INTERRUPT 16u
   RETURN R2, 1i
@@ -5883,6 +6120,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveMultBaseInt")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number)
@@ -5903,20 +6142,20 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %9 = LOAD_DOUBLE R1
-  %10 = NUM_TO_UINT %9
-  %27 = ADD_INT %10, 8i
-  %44 = ADD_INT %10, 16i
-  %56 = LOAD_POINTER R0
-  %58 = TRUNCATE_UINT %10
-  CHECK_BUFFER_LEN %56, %58, 0i, 24i, undef, bb_exit_9
-   ; exit sync: R4, R3, R2, {%44, %27, %10}
-  %60 = BUFFER_READF64 %56, %58, tbuffer
-  %73 = BUFFER_READF64 %56, %27, tbuffer
-  %83 = ADD_NUM %60, %73
-  %95 = BUFFER_READF64 %56, %44, tbuffer
-  %105 = ADD_NUM %83, %95
-  STORE_SPLIT_TVALUE R5, tnumber, %105
+  %10 = LOAD_DOUBLE R1
+  %11 = NUM_TO_UINT %10
+  %29 = ADD_INT %11, 8i
+  %47 = ADD_INT %11, 16i
+  %61 = LOAD_POINTER R0
+  %63 = TRUNCATE_UINT %11
+  CHECK_BUFFER_LEN %61, %63, 0i, 24i, undef, bb_exit_9
+   ; exit sync: R4, R3, R2, {%47, %29, %11}
+  %65 = BUFFER_READF64 %61, %63, tbuffer
+  %80 = BUFFER_READF64 %61, %29, tbuffer
+  %90 = ADD_NUM %65, %80
+  %104 = BUFFER_READF64 %61, %47, tbuffer
+  %114 = ADD_NUM %90, %104
+  STORE_SPLIT_TVALUE R5, tnumber, %114
   INTERRUPT 44u
   RETURN R5, 1i
 )"
@@ -5925,6 +6164,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesMixedSizes")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number)
@@ -5941,20 +6182,20 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %11 = LOAD_POINTER R0
-  %12 = LOAD_DOUBLE R1
-  %13 = NUM_TO_INT %12
-  CHECK_BUFFER_LEN %11, %13, -1i, 7i, %12, exit(2)
-  %15 = BUFFER_READI8 %11, %13, tbuffer
-  %16 = INT_TO_NUM %15
-  %33 = ADD_INT %13, 4i
-  %35 = BUFFER_READI8 %11, %33, tbuffer
-  %36 = INT_TO_NUM %35
-  %46 = ADD_NUM %16, %36
-  %62 = ADD_INT %13, -1i
-  %64 = BUFFER_READF64 %11, %62, tbuffer
-  %74 = ADD_NUM %46, %64
-  STORE_DOUBLE R2, %74
+  %13 = LOAD_POINTER R0
+  %14 = LOAD_DOUBLE R1
+  %15 = NUM_TO_INT %14
+  CHECK_BUFFER_LEN %13, %15, -1i, 7i, %14, exit(2)
+  %17 = BUFFER_READI8 %13, %15, tbuffer
+  %18 = INT_TO_NUM %17
+  %37 = ADD_INT %15, 4i
+  %39 = BUFFER_READI8 %13, %37, tbuffer
+  %40 = INT_TO_NUM %39
+  %50 = ADD_NUM %18, %40
+  %68 = ADD_INT %15, -1i
+  %70 = BUFFER_READF64 %13, %68, tbuffer
+  %80 = ADD_NUM %50, %70
+  STORE_DOUBLE R2, %80
   STORE_TAG R2, tnumber
   INTERRUPT 23u
   RETURN R2, 1i
@@ -5964,6 +6205,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesConstantRange")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -5998,12 +6241,12 @@ bb_bytecode_1:
   JUMP bb_linear_11
 bb_linear_11:
   CHECK_TAG R4, tnumber, bb_fallback_5
-  %93 = ADD_NUM %14, R4
-  STORE_DOUBLE R10, %93
+  %99 = ADD_NUM %14, R4
+  STORE_DOUBLE R10, %99
   STORE_TAG R10, tnumber
   CHECK_TAG R5, tnumber, bb_fallback_7
-  %103 = ADD_NUM %93, R5
-  STORE_DOUBLE R9, %103
+  %109 = ADD_NUM %99, R5
+  STORE_DOUBLE R9, %109
   STORE_TAG R9, tnumber
   CHECK_SAFE_ENV exit(4)
   JUMP exit(6)
@@ -6026,15 +6269,15 @@ bb_6:
 bb_8:
   implicit CHECK_SAFE_ENV exit(4)
   CHECK_TAG R9, tnumber, exit(6)
-  %54 = LOAD_POINTER R0
-  %55 = LOAD_DOUBLE R1
-  %56 = NUM_TO_INT %55
-  CHECK_BUFFER_LEN %54, %56, -4i, 1i, %55, exit(6)
-  %58 = LOAD_DOUBLE R9
-  %59 = NUM_TO_UINT %58
-  BUFFER_WRITEI8 %54, %56, %59, tbuffer
-  %79 = ADD_INT %56, -4i
-  BUFFER_WRITEI8 %54, %79, 0i, tbuffer
+  %57 = LOAD_POINTER R0
+  %58 = LOAD_DOUBLE R1
+  %59 = NUM_TO_INT %58
+  CHECK_BUFFER_LEN %57, %59, -4i, 1i, %58, exit(6)
+  %61 = LOAD_DOUBLE R9
+  %62 = NUM_TO_UINT %61
+  BUFFER_WRITEI8 %57, %59, %62, tbuffer
+  %85 = ADD_INT %59, -4i
+  BUFFER_WRITEI8 %57, %85, 0i, tbuffer
   INTERRUPT 19u
   RETURN R0, 0i
 )"
@@ -6042,6 +6285,8 @@ bb_8:
 }
 TEST_CASE_FIXTURE(LoweringFixture, "BufferVmExitSync")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(buf: buffer, a: number, b: number, c: number)
@@ -6064,21 +6309,21 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %14 = LOAD_DOUBLE R1
   %16 = MUL_NUM %14, R2
-  %24 = LOAD_POINTER R0
-  %26 = NUM_TO_INT %16
-  CHECK_BUFFER_LEN %24, %26, 0i, 1i, undef, bb_exit_5
+  %26 = LOAD_POINTER R0
+  %28 = NUM_TO_INT %16
+  CHECK_BUFFER_LEN %26, %28, 0i, 1i, undef, bb_exit_5
    ; exit sync: R6, {%16}
-  %28 = BUFFER_READU8 %24, %26, tbuffer
-  %29 = INT_TO_NUM %28
-  STORE_DOUBLE R4, %29
+  %30 = BUFFER_READU8 %26, %28, tbuffer
+  %31 = INT_TO_NUM %30
+  STORE_DOUBLE R4, %31
   STORE_TAG R4, tnumber
-  %48 = ADD_NUM %16, R3
-  %58 = NUM_TO_INT %48
-  CHECK_BUFFER_LEN %24, %58, 0i, 1i, undef, bb_exit_6
-   ; exit sync: R8, R7, {%16, %48}
-  %60 = BUFFER_READU8 %24, %58, tbuffer
-  %61 = INT_TO_NUM %60
-  STORE_DOUBLE R5, %61
+  %50 = ADD_NUM %16, R3
+  %62 = NUM_TO_INT %50
+  CHECK_BUFFER_LEN %26, %62, 0i, 1i, undef, bb_exit_6
+   ; exit sync: R8, R7, {%16, %50}
+  %64 = BUFFER_READU8 %26, %62, tbuffer
+  %65 = INT_TO_NUM %64
+  STORE_DOUBLE R5, %65
   STORE_TAG R5, tnumber
   INTERRUPT 15u
   RETURN R4, 2i
@@ -6088,6 +6333,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferVmExitSyncMultiUseSink")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     // This test captures that 'a * b' is only needed for the VM exit to display the 'expected' value of 's' if buffer read throws an exception
     // If the compiler output makes this test outdated, it can be removed as we have IR builder tests covering this as well
     CHECK_EQ(
@@ -6115,21 +6362,21 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %16 = LOAD_DOUBLE R1
   %17 = LOAD_DOUBLE R2
-  %26 = LOAD_POINTER R0
-  %27 = LOAD_DOUBLE R3
-  %28 = NUM_TO_INT %27
-  CHECK_BUFFER_LEN %26, %28, 0i, 4i, undef, bb_exit_5
+  %28 = LOAD_POINTER R0
+  %29 = LOAD_DOUBLE R3
+  %30 = NUM_TO_INT %29
+  CHECK_BUFFER_LEN %28, %30, 0i, 4i, undef, bb_exit_5
    ; exit sync: R5, {%16, %17}
-  %30 = BUFFER_READI32 %26, %28, tbuffer
-  %31 = INT_TO_NUM %30
-  %41 = LOAD_DOUBLE R4
-  %42 = NUM_TO_INT %41
-  CHECK_BUFFER_LEN %26, %42, 0i, 4i, undef, bb_exit_6
-   ; exit sync: R6, R5, {%31, %16, %17}
-  %44 = BUFFER_READI32 %26, %42, tbuffer
-  %45 = INT_TO_NUM %44
-  %55 = ADD_NUM %31, %45
-  STORE_SPLIT_TVALUE R5, tnumber, %55
+  %32 = BUFFER_READI32 %28, %30, tbuffer
+  %33 = INT_TO_NUM %32
+  %45 = LOAD_DOUBLE R4
+  %46 = NUM_TO_INT %45
+  CHECK_BUFFER_LEN %28, %46, 0i, 4i, undef, bb_exit_6
+   ; exit sync: R6, R5, {%33, %16, %17}
+  %48 = BUFFER_READI32 %28, %46, tbuffer
+  %49 = INT_TO_NUM %48
+  %59 = ADD_NUM %33, %49
+  STORE_SPLIT_TVALUE R5, tnumber, %59
   INTERRUPT 16u
   RETURN R5, 1i
 )"
@@ -6168,6 +6415,8 @@ end
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferEffects")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -6193,15 +6442,15 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %15 = LOAD_POINTER R0
-  CHECK_BUFFER_LEN %15, 0i, 0i, 8i, undef, bb_exit_12
+  %18 = LOAD_POINTER R0
+  CHECK_BUFFER_LEN %18, 0i, 0i, 8i, undef, bb_exit_12
    ; exit sync: R4, R3, {}
-  BUFFER_WRITEF64 %15, 0i, 3.1400000000000001, tbuffer
+  BUFFER_WRITEF64 %18, 0i, 3.1400000000000001, tbuffer
   STORE_SPLIT_TVALUE R3, tnumber, 4
   STORE_SPLIT_TVALUE R4, tnumber, 170
   SET_SAVEDPC 12u
-  %28 = INVOKE_FASTCALL 67u, R1, R0, R3, R4, 3i, 1i
-  CHECK_FASTCALL_RES %28, bb_fallback_4
+  %34 = INVOKE_FASTCALL 67u, R1, R0, R3, R4, 3i, 1i
+  CHECK_FASTCALL_RES %34, bb_fallback_4
   JUMP bb_linear_11
 bb_linear_11:
   STORE_DOUBLE R4, 5
@@ -6209,25 +6458,25 @@ bb_linear_11:
   STORE_DOUBLE R5, 187
   STORE_TAG R5, tnumber
   SET_SAVEDPC 20u
-  %97 = INVOKE_FASTCALL 67u, R2, R0, R4, R5, 3i, 1i
-  CHECK_FASTCALL_RES %97, bb_fallback_6
+  %113 = INVOKE_FASTCALL 67u, R2, R0, R4, R5, 3i, 1i
+  CHECK_FASTCALL_RES %113, bb_fallback_6
   STORE_DOUBLE R5, 0
   STORE_TAG R5, tnumber
   STORE_DOUBLE R6, 255
   STORE_TAG R6, tnumber
   SET_SAVEDPC 28u
-  %106 = INVOKE_FASTCALL 67u, R3, R0, R5, R6, 3i, 1i
-  CHECK_FASTCALL_RES %106, bb_fallback_8
-  CHECK_BUFFER_LEN %15, 0i, 0i, 8i, undef, exit(34)
-  %112 = BUFFER_READF64 %15, 0i, tbuffer
-  STORE_DOUBLE R4, %112
+  %125 = INVOKE_FASTCALL 67u, R3, R0, R5, R6, 3i, 1i
+  CHECK_FASTCALL_RES %125, bb_fallback_8
+  CHECK_BUFFER_LEN %18, 0i, 0i, 8i, undef, exit(34)
+  %132 = BUFFER_READF64 %18, 0i, tbuffer
+  STORE_DOUBLE R4, %132
   STORE_TAG R4, tnumber
-  %116 = LOAD_TVALUE R1
-  STORE_TVALUE R5, %116
-  %118 = LOAD_TVALUE R2
-  STORE_TVALUE R6, %118
-  %120 = LOAD_TVALUE R3
-  STORE_TVALUE R7, %120
+  %136 = LOAD_TVALUE R1
+  STORE_TVALUE R5, %136
+  %138 = LOAD_TVALUE R2
+  STORE_TVALUE R6, %138
+  %140 = LOAD_TVALUE R3
+  STORE_TVALUE R7, %140
   INTERRUPT 42u
   RETURN R4, 4i
 )"
@@ -6236,6 +6485,8 @@ bb_linear_11:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32NoDoubleTemporariesAdd")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number, b: number)
@@ -6255,24 +6506,24 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %9 = LOAD_DOUBLE R0
-  %10 = NUM_TO_UINT %9
-  %20 = LOAD_DOUBLE R1
-  %21 = NUM_TO_UINT %20
-  %41 = ADD_INT %10, %21
-  %43 = BITAND_UINT %41, 65535i
-  %44 = UINT_TO_NUM %43
-  STORE_DOUBLE R2, %44
+  %10 = LOAD_DOUBLE R0
+  %11 = NUM_TO_UINT %10
+  %22 = LOAD_DOUBLE R1
+  %23 = NUM_TO_UINT %22
+  %44 = ADD_INT %11, %23
+  %46 = BITAND_UINT %44, 65535i
+  %47 = UINT_TO_NUM %46
+  STORE_DOUBLE R2, %47
   STORE_TAG R2, tnumber
-  %69 = ADD_INT %43, 127i
-  %71 = BITAND_UINT %69, 65535i
-  %72 = UINT_TO_NUM %71
-  STORE_SPLIT_TVALUE R3, tnumber, %72
-  %82 = BITOR_UINT %43, 1i
-  %97 = ADD_INT %82, 254i
-  %99 = BITAND_UINT %97, 65535i
-  %100 = UINT_TO_NUM %99
-  STORE_SPLIT_TVALUE R4, tnumber, %100
+  %74 = ADD_INT %46, 127i
+  %76 = BITAND_UINT %74, 65535i
+  %77 = UINT_TO_NUM %76
+  STORE_SPLIT_TVALUE R3, tnumber, %77
+  %88 = BITOR_UINT %46, 1i
+  %104 = ADD_INT %88, 254i
+  %106 = BITAND_UINT %104, 65535i
+  %107 = UINT_TO_NUM %106
+  STORE_SPLIT_TVALUE R4, tnumber, %107
   INTERRUPT 49u
   RETURN R2, 3i
 )"
@@ -6281,6 +6532,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32HasToUseDoubleTemporariesAdd")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number, b: number)
@@ -6300,27 +6553,27 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %9 = LOAD_DOUBLE R0
-  %10 = NUM_TO_UINT %9
-  %13 = UINT_TO_NUM %10
-  %20 = ADD_NUM %13, 0.75
-  %27 = NUM_TO_UINT %20
-  %29 = BITAND_UINT %27, 65535i
-  %30 = UINT_TO_NUM %29
-  STORE_DOUBLE R2, %30
+  %10 = LOAD_DOUBLE R0
+  %11 = NUM_TO_UINT %10
+  %14 = UINT_TO_NUM %11
+  %21 = ADD_NUM %14, 0.75
+  %29 = NUM_TO_UINT %21
+  %31 = BITAND_UINT %29, 65535i
+  %32 = UINT_TO_NUM %31
+  STORE_DOUBLE R2, %32
   STORE_TAG R2, tnumber
-  %48 = ADD_NUM %30, 1e+30
-  %55 = NUM_TO_UINT %48
-  %57 = BITAND_UINT %55, 65535i
-  %58 = UINT_TO_NUM %57
-  STORE_SPLIT_TVALUE R3, tnumber, %58
-  %68 = BITOR_UINT %29, 1i
-  %69 = UINT_TO_NUM %68
-  %76 = ADD_NUM %69, 1e+30
-  %83 = NUM_TO_UINT %76
-  %85 = BITAND_UINT %83, 65535i
-  %86 = UINT_TO_NUM %85
-  STORE_SPLIT_TVALUE R4, tnumber, %86
+  %51 = ADD_NUM %32, 1e+30
+  %59 = NUM_TO_UINT %51
+  %61 = BITAND_UINT %59, 65535i
+  %62 = UINT_TO_NUM %61
+  STORE_SPLIT_TVALUE R3, tnumber, %62
+  %73 = BITOR_UINT %31, 1i
+  %74 = UINT_TO_NUM %73
+  %81 = ADD_NUM %74, 1e+30
+  %89 = NUM_TO_UINT %81
+  %91 = BITAND_UINT %89, 65535i
+  %92 = UINT_TO_NUM %91
+  STORE_SPLIT_TVALUE R4, tnumber, %92
   INTERRUPT 42u
   RETURN R2, 3i
 )"
@@ -6329,6 +6582,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32NoDoubleTemporariesSub")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number, b: number)
@@ -6348,24 +6603,24 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %9 = LOAD_DOUBLE R0
-  %10 = NUM_TO_UINT %9
-  %20 = LOAD_DOUBLE R1
-  %21 = NUM_TO_UINT %20
-  %41 = SUB_INT %10, %21
-  %43 = BITAND_UINT %41, 65535i
-  %44 = UINT_TO_NUM %43
-  STORE_DOUBLE R2, %44
+  %10 = LOAD_DOUBLE R0
+  %11 = NUM_TO_UINT %10
+  %22 = LOAD_DOUBLE R1
+  %23 = NUM_TO_UINT %22
+  %44 = SUB_INT %11, %23
+  %46 = BITAND_UINT %44, 65535i
+  %47 = UINT_TO_NUM %46
+  STORE_DOUBLE R2, %47
   STORE_TAG R2, tnumber
-  %69 = SUB_INT %43, 127i
-  %71 = BITAND_UINT %69, 65535i
-  %72 = UINT_TO_NUM %71
-  STORE_SPLIT_TVALUE R3, tnumber, %72
-  %82 = BITOR_UINT %43, 1i
-  %97 = SUB_INT 254i, %82
-  %99 = BITAND_UINT %97, 65535i
-  %100 = UINT_TO_NUM %99
-  STORE_SPLIT_TVALUE R4, tnumber, %100
+  %74 = SUB_INT %46, 127i
+  %76 = BITAND_UINT %74, 65535i
+  %77 = UINT_TO_NUM %76
+  STORE_SPLIT_TVALUE R3, tnumber, %77
+  %88 = BITOR_UINT %46, 1i
+  %104 = SUB_INT 254i, %88
+  %106 = BITAND_UINT %104, 65535i
+  %107 = UINT_TO_NUM %106
+  STORE_SPLIT_TVALUE R4, tnumber, %107
   INTERRUPT 49u
   RETURN R2, 3i
 )"
@@ -6374,6 +6629,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32HasToUseDoubleTemporariesSub")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: number, b: number)
@@ -6393,27 +6650,27 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %9 = LOAD_DOUBLE R0
-  %10 = NUM_TO_UINT %9
-  %13 = UINT_TO_NUM %10
-  %20 = SUB_NUM %13, 0.75
-  %27 = NUM_TO_UINT %20
-  %29 = BITAND_UINT %27, 65535i
-  %30 = UINT_TO_NUM %29
-  STORE_DOUBLE R2, %30
+  %10 = LOAD_DOUBLE R0
+  %11 = NUM_TO_UINT %10
+  %14 = UINT_TO_NUM %11
+  %21 = SUB_NUM %14, 0.75
+  %29 = NUM_TO_UINT %21
+  %31 = BITAND_UINT %29, 65535i
+  %32 = UINT_TO_NUM %31
+  STORE_DOUBLE R2, %32
   STORE_TAG R2, tnumber
-  %48 = SUB_NUM %30, 1e+30
-  %55 = NUM_TO_UINT %48
-  %57 = BITAND_UINT %55, 65535i
-  %58 = UINT_TO_NUM %57
-  STORE_SPLIT_TVALUE R3, tnumber, %58
-  %68 = BITOR_UINT %29, 1i
-  %69 = UINT_TO_NUM %68
-  %76 = SUB_NUM 1e+30, %69
-  %83 = NUM_TO_UINT %76
-  %85 = BITAND_UINT %83, 65535i
-  %86 = UINT_TO_NUM %85
-  STORE_SPLIT_TVALUE R4, tnumber, %86
+  %51 = SUB_NUM %32, 1e+30
+  %59 = NUM_TO_UINT %51
+  %61 = BITAND_UINT %59, 65535i
+  %62 = UINT_TO_NUM %61
+  STORE_SPLIT_TVALUE R3, tnumber, %62
+  %73 = BITOR_UINT %31, 1i
+  %74 = UINT_TO_NUM %73
+  %81 = SUB_NUM 1e+30, %74
+  %89 = NUM_TO_UINT %81
+  %91 = BITAND_UINT %89, 65535i
+  %92 = UINT_TO_NUM %91
+  STORE_SPLIT_TVALUE R4, tnumber, %92
   INTERRUPT 42u
   RETURN R2, 3i
 )"
@@ -7264,6 +7521,104 @@ _ = # l0
     );
 }
 
+TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest32")
+{
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+    ScopedFastFlag luauCodegenNoCondFallbacks{FFlag::LuauCodegenNoCondFallbacks, true};
+    ScopedFastFlag luauCodegenMaterializingInvalidation{FFlag::LuauCodegenMaterializingInvalidation, true};
+
+    assemblyOptions.includeOutlinedCode = true;
+    assemblyOptions.includeRegFlowInfo = Luau::CodeGen::IncludeRegFlowInfo::Yes;
+
+    // R6-R8 must stay live across argument preparation for the safeenv and assert exits
+    CHECK_EQ(
+        "\n" + getCodegenAssembly(R"(
+--!optimize 2
+local function f(c)
+  for i = 1, 2 do
+    assert(c, i, i .. i or zz, {["x"] = assert})
+  end
+end
+)"),
+        R"(
+; function f($arg0) line 3
+bb_bytecode_0:
+; in regs: R0
+; out regs: R0, R1, R2, R3
+  STORE_DOUBLE R3, 1
+  STORE_TAG R3, tnumber
+  STORE_DOUBLE R1, 2
+  STORE_TAG R1, tnumber
+  STORE_DOUBLE R2, 1
+  STORE_TAG R2, tnumber
+  JUMP bb_bytecode_1
+bb_bytecode_1:
+; in regs: R0, R1, R2, R3
+; out regs: R0, R1, R2, R3, R5, R6, R7
+  INTERRUPT 4u
+  %14 = LOAD_TVALUE R0
+  STORE_TVALUE R5, %14
+  %16 = LOAD_TVALUE R3
+  STORE_TVALUE R6, %16
+  STORE_TVALUE R8, %16
+  STORE_TVALUE R9, %16
+  SET_SAVEDPC 9u
+  CONCAT R8, 2u
+  %24 = LOAD_TVALUE R8
+  STORE_TVALUE R7, %24
+  CHECK_GC
+  JUMP_IF_TRUTHY R7, bb_bytecode_2, bb_4
+bb_4:
+; in regs: R0, R1, R2, R3, R5, R6
+; out regs: R0, R1, R2, R3, R5, R6, R7
+  implicit CHECK_SAFE_ENV exit(10)
+  GET_CACHED_IMPORT R7, K1 (nil), 1073741824u ('zz'), 11u
+  JUMP bb_bytecode_2
+bb_bytecode_2:
+; in regs: R0, R1, R2, R3, R5, R6, R7
+; out regs: R0, R1, R2, R3, R5, R6, R7, R8
+  implicit CHECK_SAFE_ENV exit(12)
+  SET_SAVEDPC 13u
+  %32 = NEW_TABLE 0u, 1u
+  STORE_POINTER R8, %32
+  STORE_TAG R8, ttable
+  CHECK_GC
+  GET_CACHED_IMPORT R9, K3 (nil), 1075838976u ('assert'), 15u
+  %40 = LOAD_POINTER R8
+  %41 = GET_SLOT_NODE_ADDR %40, 16u, K4 ('x')
+  CHECK_SLOT_MATCH %41, K4 ('x'), bb_fallback_5
+  CHECK_READONLY %40, bb_fallback_5
+  %44 = LOAD_TVALUE R9
+  STORE_TVALUE %41, %44, 0i
+  BARRIER_TABLE_FORWARD %40, R9, undef
+  JUMP bb_6
+bb_6:
+; in regs: R0, R1, R2, R3, R5, R6, R7, R8
+; out regs: R0, R1, R2, R3
+  implicit CHECK_SAFE_ENV exit(18)
+  CHECK_TRUTHY R5, R5, exit(19)
+  JUMP bb_8
+bb_8:
+; in regs: R0, R1, R2, R3
+; out regs: R0, R1, R2, R3
+  CHECK_GC
+  %64 = LOAD_DOUBLE R1
+  %65 = LOAD_DOUBLE R3
+  %66 = ADD_NUM %65, 1
+  STORE_DOUBLE R3, %66
+  JUMP_CMP_NUM %66, %64, le, bb_bytecode_1, bb_bytecode_3
+bb_bytecode_3:
+  INTERRUPT 23u
+  RETURN R0, 0i
+bb_fallback_5:
+; in regs: R0, R1, R2, R3, R5, R6, R7, R8, R9
+; out regs: R0, R1, R2, R3, R5, R6, R7, R8
+  FALLBACK_SETTABLEKS 16u, R9, R8, K4 ('x')
+  JUMP bb_6
+)"
+    );
+}
+
 TEST_CASE_FIXTURE(LoweringFixture, "UpvalueAccessLoadStore1")
 {
     CHECK_EQ(
@@ -7520,6 +7875,8 @@ bb_bytecode_3:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferLoadStoreProp1")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function test(b: buffer)
@@ -7535,16 +7892,16 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %7 = LOAD_POINTER R0
-  CHECK_BUFFER_LEN %7, 0i, 0i, 8i, undef, exit(2)
-  %10 = BUFFER_READF32 %7, 0i, tbuffer
-  %11 = FLOAT_TO_NUM %10
-  %32 = MUL_NUM %11, %11
-  %41 = BUFFER_READF32 %7, 4i, tbuffer
-  %42 = FLOAT_TO_NUM %41
-  %63 = MUL_NUM %42, %42
-  %72 = ADD_NUM %32, %63
-  STORE_DOUBLE R1, %72
+  %8 = LOAD_POINTER R0
+  CHECK_BUFFER_LEN %8, 0i, 0i, 8i, undef, exit(2)
+  %11 = BUFFER_READF32 %8, 0i, tbuffer
+  %12 = FLOAT_TO_NUM %11
+  %34 = MUL_NUM %12, %12
+  %44 = BUFFER_READF32 %8, 4i, tbuffer
+  %45 = FLOAT_TO_NUM %44
+  %67 = MUL_NUM %45, %45
+  %76 = ADD_NUM %34, %67
+  STORE_DOUBLE R1, %76
   STORE_TAG R1, tnumber
   INTERRUPT 31u
   RETURN R1, 1i
@@ -7554,6 +7911,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferLoadStoreProp2")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function test(b: buffer)
@@ -7577,18 +7936,18 @@ bb_4:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %15 = LOAD_POINTER R0
-  CHECK_BUFFER_LEN %15, 10i, 0i, 5i, undef, bb_exit_17
+  %18 = LOAD_POINTER R0
+  CHECK_BUFFER_LEN %18, 10i, 0i, 5i, undef, bb_exit_17
    ; exit sync: R4, R3, {}
-  BUFFER_WRITEI8 %15, 10i, 32i, tbuffer
+  BUFFER_WRITEI8 %18, 10i, 32i, tbuffer
   JUMP bb_bytecode_3
 bb_bytecode_3:
   JUMP bb_8
 bb_8:
-  BUFFER_WRITEI8 %15, 14i, 4i, tbuffer
-  BUFFER_WRITEI8 %15, 13i, 3i, tbuffer
-  BUFFER_WRITEI8 %15, 12i, 2i, tbuffer
-  BUFFER_WRITEI8 %15, 11i, 1i, tbuffer
+  BUFFER_WRITEI8 %18, 14i, 4i, tbuffer
+  BUFFER_WRITEI8 %18, 13i, 3i, tbuffer
+  BUFFER_WRITEI8 %18, 12i, 2i, tbuffer
+  BUFFER_WRITEI8 %18, 11i, 1i, tbuffer
   STORE_DOUBLE R1, 10
   STORE_TAG R1, tnumber
   INTERRUPT 86u
@@ -7600,6 +7959,8 @@ bb_8:
 // When dealing with constants and buffer loads/store of the same size, all assertions disappear as conditions are true
 TEST_CASE_FIXTURE(LoweringFixture, "BufferLoadStoreProp3")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function storeloadpreserve(b: buffer)
@@ -7637,10 +7998,10 @@ bb_26:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %15 = LOAD_POINTER R0
-  CHECK_BUFFER_LEN %15, 0i, 0i, 4i, undef, bb_exit_69
+  %18 = LOAD_POINTER R0
+  CHECK_BUFFER_LEN %18, 0i, 0i, 4i, undef, bb_exit_69
    ; exit sync: R4, R3, {}
-  BUFFER_WRITEI32 %15, 0i, -1i, tbuffer
+  BUFFER_WRITEI32 %18, 0i, -1i, tbuffer
   JUMP bb_bytecode_3
 bb_bytecode_3:
   JUMP bb_30
@@ -7649,7 +8010,7 @@ bb_30:
 bb_bytecode_5:
   JUMP bb_33
 bb_33:
-  BUFFER_WRITEI32 %15, 0i, -1i, tbuffer
+  BUFFER_WRITEI32 %18, 0i, -1i, tbuffer
   JUMP bb_bytecode_7
 bb_bytecode_7:
   JUMP bb_37
@@ -7658,7 +8019,7 @@ bb_37:
 bb_bytecode_9:
   JUMP bb_40
 bb_40:
-  BUFFER_WRITEI16 %15, 0i, 65535i, tbuffer
+  BUFFER_WRITEI16 %18, 0i, 65535i, tbuffer
   JUMP bb_bytecode_11
 bb_bytecode_11:
   JUMP bb_44
@@ -7667,7 +8028,7 @@ bb_44:
 bb_bytecode_13:
   JUMP bb_47
 bb_47:
-  BUFFER_WRITEI16 %15, 0i, 65535i, tbuffer
+  BUFFER_WRITEI16 %18, 0i, 65535i, tbuffer
   JUMP bb_bytecode_15
 bb_bytecode_15:
   JUMP bb_51
@@ -7676,7 +8037,7 @@ bb_51:
 bb_bytecode_17:
   JUMP bb_54
 bb_54:
-  BUFFER_WRITEI8 %15, 0i, -1i, tbuffer
+  BUFFER_WRITEI8 %18, 0i, -1i, tbuffer
   JUMP bb_bytecode_19
 bb_bytecode_19:
   JUMP bb_58
@@ -7685,7 +8046,7 @@ bb_58:
 bb_bytecode_21:
   JUMP bb_61
 bb_61:
-  BUFFER_WRITEI16 %15, 0i, -1i, tbuffer
+  BUFFER_WRITEI16 %18, 0i, -1i, tbuffer
   JUMP bb_bytecode_23
 bb_bytecode_23:
   JUMP bb_65
@@ -7703,6 +8064,8 @@ bb_68:
 // When dealing with unknown numbers, stores can be propagated to loads with proper zero/signed extension
 TEST_CASE_FIXTURE(LoweringFixture, "BufferLoadStoreProp4")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function test(b: buffer, n: number, f: number)
@@ -7756,55 +8119,55 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %17 = LOAD_POINTER R0
-  CHECK_BUFFER_LEN %17, 0i, 0i, 212i, undef, bb_exit_55
+  %20 = LOAD_POINTER R0
+  CHECK_BUFFER_LEN %20, 0i, 0i, 212i, undef, bb_exit_55
    ; exit sync: R5, {}
-  %21 = LOAD_DOUBLE R1
-  %22 = NUM_TO_UINT %21
-  BUFFER_WRITEI8 %17, 0i, %22, tbuffer
-  %33 = SEXTI8_INT %22
-  %34 = INT_TO_NUM %33
-  BUFFER_WRITEF64 %17, 100i, %34, tbuffer
-  BUFFER_WRITEI8 %17, 108i, %22, tbuffer
-  BUFFER_WRITEI8 %17, 109i, %22, tbuffer
-  BUFFER_WRITEI8 %17, 2i, %22, tbuffer
-  %133 = BITAND_UINT %22, 255i
-  %134 = INT_TO_NUM %133
-  BUFFER_WRITEF64 %17, 116i, %134, tbuffer
-  BUFFER_WRITEI8 %17, 124i, %22, tbuffer
-  BUFFER_WRITEI8 %17, 125i, %22, tbuffer
-  BUFFER_WRITEI16 %17, 4i, %22, tbuffer
-  %233 = SEXTI16_INT %22
-  %234 = INT_TO_NUM %233
-  BUFFER_WRITEF64 %17, 132i, %234, tbuffer
-  BUFFER_WRITEI16 %17, 140i, %22, tbuffer
-  BUFFER_WRITEI16 %17, 142i, %22, tbuffer
-  BUFFER_WRITEI16 %17, 8i, %22, tbuffer
-  %333 = BITAND_UINT %22, 65535i
-  %334 = INT_TO_NUM %333
-  BUFFER_WRITEF64 %17, 148i, %334, tbuffer
-  BUFFER_WRITEI16 %17, 156i, %22, tbuffer
-  BUFFER_WRITEI16 %17, 158i, %22, tbuffer
-  BUFFER_WRITEI32 %17, 12i, %22, tbuffer
-  %433 = TRUNCATE_UINT %22
-  %434 = INT_TO_NUM %433
-  BUFFER_WRITEF64 %17, 164i, %434, tbuffer
-  BUFFER_WRITEI32 %17, 172i, %22, tbuffer
-  BUFFER_WRITEI32 %17, 176i, %22, tbuffer
-  BUFFER_WRITEI32 %17, 20i, %22, tbuffer
-  %534 = UINT_TO_NUM %22
-  BUFFER_WRITEF64 %17, 180i, %534, tbuffer
-  BUFFER_WRITEI32 %17, 188i, %22, tbuffer
-  BUFFER_WRITEI32 %17, 192i, %22, tbuffer
-  %621 = LOAD_DOUBLE R2
-  %622 = NUM_TO_FLOAT %621
-  BUFFER_WRITEF32 %17, 28i, %622, tbuffer
-  %634 = FLOAT_TO_NUM %622
-  BUFFER_WRITEF64 %17, 196i, %634, tbuffer
-  BUFFER_WRITEF32 %17, 196i, %622, tbuffer
-  BUFFER_WRITEF64 %17, 32i, %621, tbuffer
-  BUFFER_WRITEF64 %17, 204i, %621, tbuffer
-  BUFFER_WRITEF32 %17, 204i, %622, tbuffer
+  %24 = LOAD_DOUBLE R1
+  %25 = NUM_TO_UINT %24
+  BUFFER_WRITEI8 %20, 0i, %25, tbuffer
+  %37 = SEXTI8_INT %25
+  %38 = INT_TO_NUM %37
+  BUFFER_WRITEF64 %20, 100i, %38, tbuffer
+  BUFFER_WRITEI8 %20, 108i, %25, tbuffer
+  BUFFER_WRITEI8 %20, 109i, %25, tbuffer
+  BUFFER_WRITEI8 %20, 2i, %25, tbuffer
+  %152 = BITAND_UINT %25, 255i
+  %153 = INT_TO_NUM %152
+  BUFFER_WRITEF64 %20, 116i, %153, tbuffer
+  BUFFER_WRITEI8 %20, 124i, %25, tbuffer
+  BUFFER_WRITEI8 %20, 125i, %25, tbuffer
+  BUFFER_WRITEI16 %20, 4i, %25, tbuffer
+  %267 = SEXTI16_INT %25
+  %268 = INT_TO_NUM %267
+  BUFFER_WRITEF64 %20, 132i, %268, tbuffer
+  BUFFER_WRITEI16 %20, 140i, %25, tbuffer
+  BUFFER_WRITEI16 %20, 142i, %25, tbuffer
+  BUFFER_WRITEI16 %20, 8i, %25, tbuffer
+  %382 = BITAND_UINT %25, 65535i
+  %383 = INT_TO_NUM %382
+  BUFFER_WRITEF64 %20, 148i, %383, tbuffer
+  BUFFER_WRITEI16 %20, 156i, %25, tbuffer
+  BUFFER_WRITEI16 %20, 158i, %25, tbuffer
+  BUFFER_WRITEI32 %20, 12i, %25, tbuffer
+  %497 = TRUNCATE_UINT %25
+  %498 = INT_TO_NUM %497
+  BUFFER_WRITEF64 %20, 164i, %498, tbuffer
+  BUFFER_WRITEI32 %20, 172i, %25, tbuffer
+  BUFFER_WRITEI32 %20, 176i, %25, tbuffer
+  BUFFER_WRITEI32 %20, 20i, %25, tbuffer
+  %613 = UINT_TO_NUM %25
+  BUFFER_WRITEF64 %20, 180i, %613, tbuffer
+  BUFFER_WRITEI32 %20, 188i, %25, tbuffer
+  BUFFER_WRITEI32 %20, 192i, %25, tbuffer
+  %714 = LOAD_DOUBLE R2
+  %715 = NUM_TO_FLOAT %714
+  BUFFER_WRITEF32 %20, 28i, %715, tbuffer
+  %728 = FLOAT_TO_NUM %715
+  BUFFER_WRITEF64 %20, 196i, %728, tbuffer
+  BUFFER_WRITEF32 %20, 196i, %715, tbuffer
+  BUFFER_WRITEF64 %20, 32i, %714, tbuffer
+  BUFFER_WRITEF64 %20, 204i, %714, tbuffer
+  BUFFER_WRITEF32 %20, 204i, %715, tbuffer
   INTERRUPT 372u
   RETURN R0, 0i
 )"
@@ -7949,6 +8312,8 @@ bb_bytecode_3:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UintSourceSanity")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     // TODO: opportunity - many conversions and stores remain because of VM exits
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -7973,32 +8338,32 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %11 = LOAD_DOUBLE R1
-  %12 = NUM_TO_UINT %11
-  %24 = LOAD_POINTER R0
-  %26 = TRUNCATE_UINT %12
-  CHECK_BUFFER_LEN %24, %26, 0i, 4i, undef, bb_exit_9
-   ; exit sync: R5, {%12}
-  %28 = BUFFER_READI32 %24, %26, tbuffer
-  %29 = INT_TO_NUM %28
-  STORE_DOUBLE R3, %29
+  %12 = LOAD_DOUBLE R1
+  %13 = NUM_TO_UINT %12
+  %27 = LOAD_POINTER R0
+  %29 = TRUNCATE_UINT %13
+  CHECK_BUFFER_LEN %27, %29, 0i, 4i, undef, bb_exit_9
+   ; exit sync: R5, {%13}
+  %31 = BUFFER_READI32 %27, %29, tbuffer
+  %32 = INT_TO_NUM %31
+  STORE_DOUBLE R3, %32
   STORE_TAG R3, tnumber
-  CHECK_BUFFER_LEN %24, %28, 0i, 4i, undef, exit(15)
-  %42 = BUFFER_READI32 %24, %28, tbuffer
-  %43 = UINT_TO_NUM %42
-  STORE_DOUBLE R4, %43
+  CHECK_BUFFER_LEN %27, %31, 0i, 4i, undef, exit(15)
+  %47 = BUFFER_READI32 %27, %31, tbuffer
+  %48 = UINT_TO_NUM %47
+  STORE_DOUBLE R4, %48
   STORE_TAG R4, tnumber
-  CHECK_BUFFER_LEN %24, %42, 0i, 4i, undef, exit(22)
-  %56 = BUFFER_READI32 %24, %42, tbuffer
-  %57 = INT_TO_NUM %56
-  STORE_SPLIT_TVALUE R5, tnumber, %57
-  %64 = LOAD_POINTER R2
-  %65 = STRING_LEN %64
-  CHECK_BUFFER_LEN %24, %65, 0i, 4i, undef, bb_exit_10
-   ; exit sync: R8, {%65}
-  %79 = BUFFER_READI32 %24, %65, tbuffer
-  %80 = UINT_TO_NUM %79
-  STORE_DOUBLE R6, %80
+  CHECK_BUFFER_LEN %27, %47, 0i, 4i, undef, exit(22)
+  %63 = BUFFER_READI32 %27, %47, tbuffer
+  %64 = INT_TO_NUM %63
+  STORE_SPLIT_TVALUE R5, tnumber, %64
+  %72 = LOAD_POINTER R2
+  %73 = STRING_LEN %72
+  CHECK_BUFFER_LEN %27, %73, 0i, 4i, undef, bb_exit_10
+   ; exit sync: R8, {%73}
+  %89 = BUFFER_READI32 %27, %73, tbuffer
+  %90 = UINT_TO_NUM %89
+  STORE_DOUBLE R6, %90
   STORE_TAG R6, tnumber
   INTERRUPT 38u
   RETURN R3, 4i
@@ -8008,6 +8373,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "LibmIsPure")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ensureVectorFloat();
     ensureVectorSize3();
 
@@ -8038,19 +8405,19 @@ bb_bytecode_1:
   %15 = MUL_NUM %9, 0.59999999999999998
   %20 = LOAD_FLOAT R1, 4i
   %21 = FLOAT_TO_NUM %20
-  %28 = INVOKE_LIBM 24u, %21
-  %35 = MUL_NUM %28, 0.40000000000000002
-  %44 = ADD_NUM %15, %35
-  %50 = ADD_NUM %44, 0
-  %57 = INVOKE_LIBM 9u, %50
-  %105 = ADD_NUM %44, 1
-  %112 = INVOKE_LIBM 9u, %105
-  %160 = ADD_NUM %44, 2
-  %167 = INVOKE_LIBM 9u, %160
-  %181 = NUM_TO_FLOAT %57
-  %182 = NUM_TO_FLOAT %112
-  %183 = NUM_TO_FLOAT %167
-  STORE_VECTOR R2, %181, %182, %183
+  %29 = INVOKE_LIBM 24u, %21
+  %36 = MUL_NUM %29, 0.40000000000000002
+  %45 = ADD_NUM %15, %36
+  %51 = ADD_NUM %45, 0
+  %59 = INVOKE_LIBM 9u, %51
+  %108 = ADD_NUM %45, 1
+  %116 = INVOKE_LIBM 9u, %108
+  %165 = ADD_NUM %45, 2
+  %173 = INVOKE_LIBM 9u, %165
+  %188 = NUM_TO_FLOAT %59
+  %189 = NUM_TO_FLOAT %116
+  %190 = NUM_TO_FLOAT %173
+  STORE_VECTOR R2, %188, %189, %190
   STORE_TAG R2, tvector
   INTERRUPT 52u
   RETURN R2, 1i
@@ -8060,6 +8427,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VecOpReuse")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     ScopedFastFlag luauCodegenMultiLaneDot{FFlag::LuauCodegenMultiLaneDot, true};
 
     ensureVectorFloat();
@@ -8086,21 +8455,21 @@ bb_2:
   JUMP bb_bytecode_1
 bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
-  %7 = LOAD_TVALUE R0, 0i, tvector
-  %8 = DOT_VEC %7, %7, 3i
-  %9 = SQRT_FLOAT %8
-  %10 = FLOAT_TO_NUM %9
-  %17 = MUL_NUM %10, 3
-  %23 = ADD_NUM %17, 6
-  %30 = INVOKE_LIBM 24u, %23
-  %53 = ADD_NUM %17, 1
-  %60 = INVOKE_LIBM 24u, %53
-  %83 = ADD_NUM %17, 2
-  %90 = INVOKE_LIBM 24u, %83
-  %104 = NUM_TO_FLOAT %30
-  %105 = NUM_TO_FLOAT %60
-  %106 = NUM_TO_FLOAT %90
-  STORE_VECTOR R1, %104, %105, %106
+  %8 = LOAD_TVALUE R0, 0i, tvector
+  %9 = DOT_VEC %8, %8, 3i
+  %10 = SQRT_FLOAT %9
+  %11 = FLOAT_TO_NUM %10
+  %18 = MUL_NUM %11, 3
+  %24 = ADD_NUM %18, 6
+  %32 = INVOKE_LIBM 24u, %24
+  %56 = ADD_NUM %18, 1
+  %64 = INVOKE_LIBM 24u, %56
+  %88 = ADD_NUM %18, 2
+  %96 = INVOKE_LIBM 24u, %88
+  %111 = NUM_TO_FLOAT %32
+  %112 = NUM_TO_FLOAT %64
+  %113 = NUM_TO_FLOAT %96
+  STORE_VECTOR R1, %111, %112, %113
   STORE_TAG R1, tvector
   INTERRUPT 37u
   RETURN R1, 1i
@@ -8458,6 +8827,8 @@ bb_2:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferWriteChecksExtraArgs")
 {
+    ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -8490,13 +8861,13 @@ bb_bytecode_1:
   STORE_DOUBLE R7, 0
   STORE_TAG R7, tnumber
   CHECK_TAG R2, tnumber, exit(5)
-  %21 = LOAD_POINTER R0
-  %22 = LOAD_DOUBLE R1
-  %23 = NUM_TO_INT %22
-  CHECK_BUFFER_LEN %21, %23, 0i, 4i, undef, exit(5)
-  %25 = LOAD_DOUBLE R2
-  %26 = NUM_TO_UINT %25
-  BUFFER_WRITEI32 %21, %23, %26, tbuffer
+  %22 = LOAD_POINTER R0
+  %23 = LOAD_DOUBLE R1
+  %24 = NUM_TO_INT %23
+  CHECK_BUFFER_LEN %22, %24, 0i, 4i, undef, exit(5)
+  %26 = LOAD_DOUBLE R2
+  %27 = NUM_TO_UINT %26
+  BUFFER_WRITEI32 %22, %24, %27, tbuffer
   ADJUST_STACK_TO_REG R3, 0i
   INTERRUPT 8u
   RETURN R3, -1i

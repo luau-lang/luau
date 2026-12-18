@@ -2849,4 +2849,4 @@ function test()
     print("Basic classes benchmark: all " .. numIterations .. " iterations passed.")
 end
 
-bench.runCode(test, "basic classes")
+bench.runCode(test, "basic-classes")

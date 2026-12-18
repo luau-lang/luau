@@ -24,4 +24,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: inherited method call")
+bench.runCode(test, "OOP: inherited method call-classes")

@@ -10,6 +10,7 @@ using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_DYNAMIC_FASTINT(LuauSimplificationComplexityLimit)
+LUAU_FASTFLAG(LuauSimplifyDisjointReadProps)
 
 namespace
 {
@@ -574,6 +575,8 @@ TEST_CASE_FIXTURE(SimplifyFixture, "union_of_negation_double_negation_cancels")
 
 TEST_CASE_FIXTURE(SimplifyFixture, "union_of_negation_truthy_falsy_canonicalization")
 {
+    ScopedFastFlag _{FFlag::LuauSimplifyDisjointReadProps, true};
+
     // mkNegation(falsy) == truthy, so truthy | truthy => truthy
     CHECK(truthyTy == unionOfNegation(truthyTy, falsyTy));
     // mkNegation(truthy) == falsy; falsy is a union, so the result is re-minted
@@ -584,8 +587,8 @@ TEST_CASE_FIXTURE(SimplifyFixture, "union_of_negation_truthy_falsy_canonicalizat
     // false | ~truthy => falsy
     CHECK(falsyTy == unionOfNegation(falseTy, truthyTy));
 
-    // number | ~truthy stays a union: truthy is not canonicalized from the target side
-    CHECK("number | ~(false?)" == unionOfNegationStr(numberTy, falsyTy));
+    // number | truthy: number is itself truthy, so it is absorbed by ~(false?)
+    CHECK("~(false?)" == unionOfNegationStr(numberTy, falsyTy));
 }
 
 TEST_CASE_FIXTURE(SimplifyFixture, "union_of_negation_extern_types")
@@ -634,6 +637,96 @@ TEST_CASE_FIXTURE(SimplifyFixture, "intersection_of_intersection_of_a_free_type_
     TypeId t1 = arena->addType(IntersectionType{{freeTy, stringTy}});
 
     CHECK(neverTy == intersect(t1, numberTy));
+}
+
+TEST_CASE_FIXTURE(SimplifyFixture, "union_disjoint_from_every_option_is_disjoint")
+{
+    ScopedFastFlag sff{FFlag::LuauSimplifyDisjointReadProps, true};
+
+    CHECK(Relation::Disjoint == relate(falsyTy, truthyTy));
+    CHECK(Relation::Disjoint == relate(truthyTy, falsyTy));
+
+    TypeId numOrStr = arena->addType(UnionType{{numberTy, stringTy}});
+    CHECK(Relation::Disjoint == relate(numOrStr, booleanTy));
+    CHECK(Relation::Disjoint == relate(booleanTy, numOrStr));
+
+    TypeId numOrBool = arena->addType(UnionType{{numberTy, booleanTy}});
+    CHECK(Relation::Intersects == relate(numOrBool, arena->addType(UnionType{{stringTy, booleanTy}})));
+}
+
+TEST_CASE_FIXTURE(SimplifyFixture, "empty_union_is_related_as_never")
+{
+    ScopedFastFlag sff{FFlag::LuauSimplifyDisjointReadProps, true};
+
+    // An empty union has no inhabitants, so it is a strict subset of any
+    // non-never type (and the reverse a strict superset).
+    TypeId emptyUnion = arena->addTV(Type(UnionType{{}}));
+
+    CHECK(Relation::Subset == relate(emptyUnion, numberTy));
+    CHECK(Relation::Superset == relate(numberTy, emptyUnion));
+
+    TypeId otherEmptyUnion = arena->addTV(Type(UnionType{{}}));
+    CHECK(Relation::Coincident == relate(emptyUnion, otherEmptyUnion));
+    CHECK(Relation::Coincident == relate(otherEmptyUnion, emptyUnion));
+}
+
+TEST_CASE_FIXTURE(SimplifyFixture, "read_only_props_with_disjoint_types_are_never")
+{
+    ScopedFastFlag sff{FFlag::LuauSimplifyDisjointReadProps, true};
+
+    // false? = false | nil: every option is disjoint from ~(false?).
+    TypeId falsyProp = mkTable({{"a", Property::readonly(falsyTy)}});
+    TypeId truthyProp = mkTable({{"a", Property::readonly(truthyTy)}});
+
+    CHECK(neverTy == intersect(falsyProp, truthyProp));
+    CHECK(neverTy == intersect(truthyProp, falsyProp));
+
+    TypeId numProp = mkTable({{"a", Property::readonly(numberTy)}});
+    TypeId strProp = mkTable({{"a", Property::rw(stringTy)}});
+    CHECK(neverTy == intersect(numProp, strProp));
+    CHECK(neverTy == intersect(strProp, numProp));
+
+    TypeId numOrStrProp = mkTable({{"a", Property::readonly(arena->addType(UnionType{{numberTy, stringTy}}))}});
+    TypeId boolProp = mkTable({{"a", Property::readonly(booleanTy)}});
+    CHECK(neverTy == intersect(numOrStrProp, boolProp));
+}
+
+TEST_CASE_FIXTURE(SimplifyFixture, "read_only_props_with_overlapping_types_are_not_never")
+{
+    ScopedFastFlag sff{FFlag::LuauSimplifyDisjointReadProps, true};
+
+    TypeId numProp = mkTable({{"a", Property::readonly(numberTy)}});
+    TypeId optNumProp = mkTable({{"a", Property::readonly(arena->addType(UnionType{{numberTy, nilTy}}))}});
+    CHECK(neverTy != intersect(numProp, optNumProp));
+
+    // Only some options are disjoint.
+    TypeId numOrBoolProp = mkTable({{"a", Property::readonly(arena->addType(UnionType{{numberTy, booleanTy}}))}});
+    TypeId strOrBoolProp = mkTable({{"a", Property::readonly(arena->addType(UnionType{{stringTy, booleanTy}}))}});
+    CHECK(neverTy != intersect(numOrBoolProp, strOrBoolProp));
+}
+
+TEST_CASE_FIXTURE(SimplifyFixture, "read_only_props_with_cyclic_union_terminates")
+{
+    ScopedFastFlag sff{FFlag::LuauSimplifyDisjointReadProps, true};
+
+    TypeId cyclic = arena->addType(UnionType{{numberTy, numberTy}});
+    getMutable<UnionType>(cyclic)->options[1] = cyclic;
+
+    TypeId cyclicProp = mkTable({{"a", Property::readonly(cyclic)}});
+    TypeId strProp = mkTable({{"a", Property::readonly(stringTy)}});
+    CHECK(neverTy == intersect(cyclicProp, strProp));
+
+    TypeId numProp = mkTable({{"a", Property::readonly(numberTy)}});
+    CHECK(neverTy != intersect(cyclicProp, numProp));
+}
+
+TEST_CASE_FIXTURE(SimplifyFixture, "read_only_props_with_disjoint_types_are_not_never_with_flag_off")
+{
+    ScopedFastFlag sff{FFlag::LuauSimplifyDisjointReadProps, false};
+    TypeId falsyProp = mkTable({{"a", Property::readonly(falsyTy)}});
+    TypeId truthyProp = mkTable({{"a", Property::readonly(truthyTy)}});
+    CHECK(Relation::Intersects == relate(falsyTy, truthyTy));
+    CHECK("{ read a: false? } & { read a: ~(false?) }" == intersectStr(falsyProp, truthyProp));
 }
 
 TEST_CASE_FIXTURE(SimplifyFixture, "some_tables_are_really_never")

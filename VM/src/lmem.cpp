@@ -10,6 +10,7 @@
 #include <string.h>
 
 LUAU_FASTFLAG(LuauBufferCage)
+LUAU_FASTFLAGVARIABLE(LuauToobigErrorDetails)
 
 /*
  * Luau heap uses a size-segregated page structure, with individual pages and large allocations
@@ -243,7 +244,10 @@ static_assert(offsetof(lua_Page, data) % 16 == 0, "data must be 16 byte aligned 
 
 l_noret luaM_toobig(lua_State* L, const char* msg, size_t max)
 {
-    luaG_runerror(L, "memory allocation error: %s (exceeds maximum of %zu bytes)", msg, max);
+    if (FFlag::LuauToobigErrorDetails)
+        luaG_runerror(L, "memory allocation error: %s (exceeds maximum of %zu bytes)", msg, max);
+    else
+        luaG_runerror(L, "memory allocation error: block too big");
 }
 
 template<AllocationPath path, int type>

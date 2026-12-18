@@ -109,7 +109,7 @@ static int lua_loadstring(lua_State* L)
     const char* s = luaL_checklstring(L, 1, &l);
     const char* chunkname = luaL_optstring(L, 2, s);
 
-    lua_setsafeenv(L, LUA_ENVIRONINDEX, false);
+    lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
 
     std::string bytecode = Luau::compile(std::string(s, l), copts());
     if (luau_load(L, chunkname, bytecode.data(), bytecode.size(), 0) == 0)

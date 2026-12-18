@@ -273,6 +273,7 @@ void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
     case IrCmd::MOD_NUM:
     case IrCmd::MIN_NUM:
     case IrCmd::MAX_NUM:
+    case IrCmd::CHECK_CMP_NUM:
     case IrCmd::JUMP_CMP_NUM:
         visitor.maybeUse(OP_A(inst));
         visitor.maybeUse(OP_B(inst));

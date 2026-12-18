@@ -3347,4 +3347,4 @@ end
 
 end
 
-bench.runCode(test, "sql")
+bench.runCode(test, "sql-classes")

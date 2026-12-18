@@ -17,7 +17,7 @@ class Money
 
     function refine_union(inst: Money | Dollar)
         print(inst._cents)
-        if class.isinstance(inst, Dollar) then
+        if class.isa(inst, Dollar) then
             return inst._cents
         else
             return inst._cents

@@ -32,4 +32,4 @@ bench.runCode(function()
         end
     end
 
-end, "OOP: field random access")
+end, "OOP: field random access-classes")

@@ -10028,4 +10028,4 @@ local common_hyphenatable_words = {
 
 end
 
-bench.runCode(test, "typeset")
+bench.runCode(test, "typeset-classes")

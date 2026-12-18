@@ -77,4 +77,4 @@ end
 
 end
 
-bench.runCode(test, "deflate")
+bench.runCode(test, "deflate-classes")

@@ -56,6 +56,7 @@ LUAU_FLAGVERSION(LuauExportValueTypecheck, 2)
 LUAU_FASTFLAGVARIABLE(LuauCyclicRequireTypeInference)
 LUAU_FLAGVERSION(LuauCyclicRequireTypeInference, 6)
 LUAU_FASTFLAGVARIABLE(LuauCyclicRequireTopLevelAccessError)
+LUAU_FASTFLAGVARIABLE(LuauCyclicRequireClearTypeGraphs)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 
 LUAU_FASTFLAGVARIABLE(DebugLuauForceOldSolver)
@@ -1747,6 +1748,43 @@ void Frontend::checkSCCBuildQueueItem(BuildQueueItem& item)
     {
         for (BuildQueueModuleInfo& moduleInfo : item.modules)
             errorOnCyclicTopLevelAccess(*moduleInfo.sourceModule, moduleInfo.module, scc->members);
+    }
+
+    if (FFlag::LuauCyclicRequireClearTypeGraphs && !item.options.retainFullTypeGraphs)
+    {
+        for (BuildQueueModuleInfo& moduleInfo : item.modules)
+        {
+            Module& module = *moduleInfo.module;
+
+            // copyErrors needs to allocate into interfaceTypes as it copies
+            // types out of the shared arena, so we unfreeze it here.
+            unfreeze(module.interfaceTypes);
+            copyErrors(module.errors, module.interfaceTypes, builtinTypes);
+            freeze(module.interfaceTypes);
+
+            module.defArena.allocator.clear();
+            module.keyArena.allocator.clear();
+
+            module.astTypes.clear();
+            module.astTypePacks.clear();
+            module.astExpectedTypes.clear();
+            module.astOriginalCallTypes.clear();
+            module.astOverloadResolvedTypes.clear();
+            module.astForInNextTypes.clear();
+            module.astResolvedTypes.clear();
+            module.astResolvedTypePacks.clear();
+            module.astTypeReferenceLookupFailures.clear();
+            module.astTypePackReferenceLookupFailures.clear();
+            module.astCompoundAssignResultTypes.clear();
+            if (FFlag::DebugLuauUserDefinedClasses)
+                module.astClassInstanceTypes.clear();
+            module.astScopes.clear();
+            module.upperBoundContributors.clear();
+            module.scopes.clear();
+        }
+
+        // Clear the shared arena after all modules have copied the types their errors refer to.
+        scc->sharedArena->clear();
     }
 }
 

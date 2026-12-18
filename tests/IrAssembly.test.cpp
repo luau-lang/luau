@@ -9,6 +9,10 @@
 
 #include <regex>
 
+LUAU_FASTFLAG(LuauCodegenTruthyRestore)
+
+LUAU_FASTFLAG(LuauCodegenVmRegEffects)
+
 using namespace Luau::CodeGen;
 
 static void stripLinesContaining(std::string& text, const char* needle)
@@ -901,6 +905,224 @@ bb_0:
  vmovups     xmmword ptr [rdi+010h],xmm0
  add         rdi,20h
  mov         ecx,2
+ jmp         .L7
+
+)"
+    );
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NotAnyRestoresPayloadBeforeBranch")
+{
+    ScopedFastFlag truthyRestore{FFlag::LuauCodegenTruthyRestore, true};
+    options.includeRegSpills = true;
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    build.beginBlock(entry);
+
+    IrOp tag = build.inst(IrCmd::LOAD_TAG, build.vmReg(0));
+    IrOp payload = build.inst(IrCmd::LOAD_INT, build.vmReg(0));
+    build.inst(IrCmd::INTERRUPT, build.constUint(0));
+    IrOp result = build.inst(IrCmd::NOT_ANY, tag, payload);
+    build.inst(IrCmd::STORE_INT, build.vmReg(1), result);
+    build.inst(IrCmd::STORE_INT, build.vmReg(2), payload);
+    build.inst(IrCmd::RETURN, build.vmReg(1), build.constInt(2));
+    updateUseCounts(build.function);
+
+    // The restore of %1 must be before the conditional code area
+    CHECK_EQ(
+        "\n" + lower(),
+        R"(
+; align 32 using ud2
+bb_0:
+.L11:
+  %0 = LOAD_TAG R0
+ mov         eax,dword ptr [r14+0Ch]
+  ; %0 can be restored from R0
+  %1 = LOAD_INT R0
+ mov         edx,dword ptr [r14]
+  ; %0 can no longer be restored from R0
+  ; %1 can be restored from R0
+  INTERRUPT 0u
+ mov         dword ptr [rsp+048h],eax
+  ; spill %0 (tag eax) to slot 0
+  ; evict %1 (int edx) into R0
+ mov         rax,qword ptr [r15+<offset>]
+ cmp         qword ptr [rax+<offset>],0
+ jne         .L12
+.L13:
+  %3 = NOT_ANY %0, %1
+ mov         edx,dword ptr [r14]
+  ; restore %1 (int edx) from R0
+ mov         ecx,dword ptr [rsp+048h]
+  ; restore %0 (tag ecx) from slot 0
+ cmp         ecx,0
+ je          .L14
+ cmp         ecx,1
+ jne         .L15
+ cmp         edx,0
+ je          .L14
+.L15:
+ mov         eax,0
+ jmp         .L16
+.L14:
+ mov         eax,1
+.L16:
+  STORE_INT R1, %3
+ mov         dword ptr [r14+010h],eax
+  STORE_INT R2, %1
+ mov         dword ptr [r14+020h],edx
+  RETURN R1, 2i
+ lea         rdi,[r14-010h]
+ vmovups     xmm0,xmmword ptr [r14+010h]
+ vmovups     xmmword ptr [rdi],xmm0
+ vmovups     xmm0,xmmword ptr [r14+020h]
+ vmovups     xmmword ptr [rdi+010h],xmm0
+ add         rdi,20h
+ mov         ecx,2
+ jmp         .L7
+
+)"
+    );
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "CheckTruthyRestoresPayloadBeforeBranch")
+{
+    ScopedFastFlag truthyRestore{FFlag::LuauCodegenTruthyRestore, true};
+    options.includeRegSpills = true;
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    build.beginBlock(entry);
+
+    IrOp tag = build.inst(IrCmd::LOAD_TAG, build.vmReg(0));
+    IrOp payload = build.inst(IrCmd::LOAD_INT, build.vmReg(0));
+    build.inst(IrCmd::INTERRUPT, build.constUint(0));
+    build.inst(IrCmd::CHECK_TRUTHY, tag, payload, build.vmExit(0));
+    build.inst(IrCmd::STORE_INT, build.vmReg(1), payload);
+    build.inst(IrCmd::RETURN, build.vmReg(1), build.constInt(1));
+    updateUseCounts(build.function);
+
+    // The restore of %1 must be before the conditional code area
+    CHECK_EQ(
+        "\n" + lower(),
+        R"(
+; align 32 using ud2
+bb_0:
+.L11:
+  %1 = LOAD_INT R0
+ mov         eax,dword ptr [r14]
+  ; %1 can be restored from R0
+  INTERRUPT 0u
+  ; evict %1 (int eax) into R0
+ mov         rax,qword ptr [r15+<offset>]
+ cmp         qword ptr [rax+<offset>],0
+ jne         .L12
+.L13:
+  CHECK_TRUTHY R0, %1, exit(0)
+ mov         eax,dword ptr [r14]
+  ; restore %1 (int eax) from R0
+ cmp         dword ptr [r14+0Ch],0
+ je          .L14
+ cmp         dword ptr [r14+0Ch],1
+ jne         .L15
+ cmp         eax,0
+ je          .L14
+.L15:
+  STORE_INT R1, %1
+ mov         dword ptr [r14+010h],eax
+  RETURN R1, 1i
+ vmovups     xmm0,xmmword ptr [r14+010h]
+ vmovups     xmmword ptr [r14-010h],xmm0
+ mov         rdi,r14
+ mov         ecx,1
+ jmp         .L7
+
+)"
+    );
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NoMemoryOperandAcrossLazySpill")
+{
+    ScopedFastFlag luauCodegenVmRegEffects{FFlag::LuauCodegenVmRegEffects, true};
+
+    options.includeRegSpills = true;
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    build.beginBlock(entry);
+
+    IrOp pointer = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(0), build.constDouble(1.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tnumber));
+
+    IrOp number = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(4));
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(4), pointer);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(4), build.constTag(tfunction));
+    build.inst(IrCmd::FASTCALL, build.constUint(LBF_MATH_MODF), build.vmReg(5), build.vmReg(7), build.constInt(1));
+
+    IrOp result = build.inst(IrCmd::SQRT_NUM, number);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), result);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tnumber));
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(2), pointer);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(2), build.constTag(tfunction));
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(3));
+    updateUseCounts(build.function);
+
+    // %3 load cannot be inlined into the SQRT_NUM operand
+    CHECK_EQ(
+        "\n" + lower(),
+        R"(
+; align 32 using ud2
+bb_0:
+.L11:
+  %0 = LOAD_POINTER R0
+ mov         rax,qword ptr [r14]
+  ; %0 can be restored from R0
+  STORE_DOUBLE R0, 1
+  ; %0 can no longer be restored from R0
+ vmovsd      xmm0,qword ptr [.start-8]
+ vmovsd      qword ptr [r14],xmm0
+  STORE_TAG R0, tnumber
+ mov         dword ptr [r14+0Ch],3
+  %3 = LOAD_DOUBLE R4
+ vmovsd      xmm0,qword ptr [r14+040h]
+  ; %3 can be restored from R4
+  ; %3 can no longer be restored from R4
+  ; %0 has a lazy restore location R4
+  FASTCALL 20u, R5, R7, 1i
+ vmovsd      qword ptr [rsp+048h],xmm0
+  ; spill %3 (double xmm0) to slot 0
+ vmovsd      xmm0,qword ptr [r14+070h]
+ lea         rdx,[rsp+040h]
+ mov         qword ptr [r14+040h],rax
+ mov         dword ptr [r14+04Ch],0
+  ; evict %0 (pointer rax) into R4 [lazy]
+ call        qword ptr [r13+<offset>]
+ vmovsd      xmm1,qword ptr [rsp+040h]
+ vmovsd      qword ptr [r14+050h],xmm1
+ mov         dword ptr [r14+05Ch],3
+  %7 = SQRT_NUM %3
+ vmovsd      xmm1,qword ptr [rsp+048h]
+  ; restore %3 (double xmm1) from slot 0
+ vsqrtsd     xmm0,xmm0,xmm1
+  STORE_DOUBLE R1, %7
+ vmovsd      qword ptr [r14+010h],xmm0
+  STORE_TAG R1, tnumber
+ mov         dword ptr [r14+01Ch],3
+  STORE_POINTER R2, %0
+ mov         rax,qword ptr [r14+040h]
+  ; restore %0 (pointer rax) from R4
+ mov         qword ptr [r14+020h],rax
+  STORE_TAG R2, tfunction
+ mov         dword ptr [r14+02Ch],7
+  RETURN R0, 3i
+ lea         rdi,[r14-010h]
+ vmovups     xmm0,xmmword ptr [r14]
+ vmovups     xmmword ptr [rdi],xmm0
+ vmovups     xmm0,xmmword ptr [r14+010h]
+ vmovups     xmmword ptr [rdi+010h],xmm0
+ vmovups     xmm0,xmmword ptr [r14+020h]
+ vmovups     xmmword ptr [rdi+020h],xmm0
+ add         rdi,30h
+ mov         ecx,3
  jmp         .L7
 
 )"

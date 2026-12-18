@@ -51,7 +51,7 @@ class Point
 
 end
 
-expectpass("access_with_brackets", function() 
+expectpass("access_with_brackets", function()
     local p1 = Point { x = 1, y = 2 }
     assert(p1["x"] == 1)
     assert(p1["y"] == 2)
@@ -64,38 +64,38 @@ end
 expectpass("class_first_arg_is_instance", function()
     local p1 = Point { x = 1, y = 2 }
     local p2 = Point { x = 0, y = 0 }
-    assert(class.isinstance(p1, Point))
-    assert(class.isinstance(p2, Point))
+    assert(class.isa(p1, Point))
+    assert(class.isa(p2, Point))
 end)
 
 expectpass("class_first_arg_is_not_instance", function()
     local notAPoint = NotAPoint { x = 1}
-    assert(not class.isinstance(notAPoint, Point))
+    assert(not class.isa(notAPoint, Point))
 end)
 
 expectpass("class_first_arg_is_not_instance_and_isnt_class", function()
-    assert(not class.isinstance(nil, Point))
-    assert(not class.isinstance(false, Point))
-    assert(not class.isinstance(true, Point))
-    assert(not class.isinstance("hello", Point))
-    assert(not class.isinstance(5, Point))
-    assert(not class.isinstance({}, Point))
+    assert(not class.isa(nil, Point))
+    assert(not class.isa(false, Point))
+    assert(not class.isa(true, Point))
+    assert(not class.isa("hello", Point))
+    assert(not class.isa(5, Point))
+    assert(not class.isa({}, Point))
 end)
 
-expectfail("class_second_arg_is_not_classobject", "invalid argument #2 to 'isinstance' (class expected, got string)", function()
-    class.isinstance(nil, "not a class")
+expectfail("class_second_arg_is_not_classobject", "invalid argument #2 to 'isa' (class expected, got string)", function()
+    class.isa(nil, "not a class")
 end)
 
-expectfail("class_second_arg_is_not_classobject", "invalid argument #2 to 'isinstance' (class expected, got string)", function()
-    class.isinstance(Point {x = 1, y = 2}, "not a class")
+expectfail("class_second_arg_is_not_classobject", "invalid argument #2 to 'isa' (class expected, got string)", function()
+    class.isa(Point {x = 1, y = 2}, "not a class")
 end)
 
 expectfail("classof raises on missing first argument", "missing argument #1", function()
-    class.isinstance()
+    class.isa()
 end)
 
 expectfail("classof raises on missing second argument", "missing argument #2", function()
-    class.isinstance(nil)
+    class.isa(nil)
 end)
 
 expectpass("classof returns nil for non-classinstance values", function()
@@ -119,13 +119,13 @@ expectpass("classof returns the class object for a class instance", function()
     assert(typeof(c) == "class")
 end)
 
-expectpass("classof result is usable as the second arg to isinstance", function()
+expectpass("classof result is usable as the second arg to class.isa", function()
     local p = Point { x = 3, y = 4 }
     local notAPoint = NotAPoint { x = 1 }
     -- classof(notAPoint) is NotAPoint, so a Point instance is not an instance of it.
-    assert(not class.isinstance(p, class.classof(notAPoint)))
+    assert(not class.isa(p, class.classof(notAPoint)))
     -- classof(p) is Point, so p is an instance of it.
-    assert(class.isinstance(p, class.classof(p)))
+    assert(class.isa(p, class.classof(p)))
 end)
 
 expectpass("basic printing", function ()
@@ -684,16 +684,16 @@ expectpass("class inheritance empty child", function()
     assert(tostring(ea) == "I am an animal.")
 end)
 
-expectpass("class inheritance isinstance with parent class", function()
+expectpass("class inheritance: class.isa matches the parent class", function()
     local c = Cat { species = "Felis catus", breed = "Siamese" }
-    assert(class.isinstance(c, Cat))
-    assert(class.isinstance(c, Animal))
+    assert(class.isa(c, Cat))
+    assert(class.isa(c, Animal))
 end)
 
-expectpass("class inheritance isinstance parent is not child", function()
+expectpass("class inheritance: class.isa(parent, Child) is false", function()
     local a = Animal { species = "Canis lupus" }
-    assert(class.isinstance(a, Animal))
-    assert(not class.isinstance(a, Cat))
+    assert(class.isa(a, Animal))
+    assert(not class.isa(a, Cat))
 end)
 
 expectpass("class inheritance static method accessible on child", function()
@@ -723,14 +723,14 @@ end)
 class Dog extends Animal
 end
 
-expectpass("class inheritance multi-level isinstance", function()
+expectpass("class inheritance: class.isa matches every ancestor", function()
     local k = Kitten { species = "Felis catus", breed = "Persian", name = "Whiskers" }
-    assert(class.isinstance(k, Kitten))
-    assert(class.isinstance(k, Cat))
-    assert(class.isinstance(k, Animal))
-    assert(not class.isinstance(k, Dog))
+    assert(class.isa(k, Kitten))
+    assert(class.isa(k, Cat))
+    assert(class.isa(k, Animal))
+    assert(not class.isa(k, Dog))
     local c = Cat { species = "Felis catus", breed = "Tabby" }
-    assert(not class.isinstance(c, Kitten))
+    assert(not class.isa(c, Kitten))
 end)
 
 expectpass("class inheritance multi-level classof", function()
@@ -1100,7 +1100,7 @@ class Vec
     function coords(self)
         return self._x, self._y
     end
- 
+
     function magnitude(self)
         return Vec._magnitudeOf(self._x, self._y)
     end
@@ -1456,16 +1456,16 @@ expectfail("closures stored in private fields are not callable outside the decla
     return c._cb("world")
 end)
 
-expectpass("classof and isinstance work on classes with private fields", function()
+expectpass("classof and class.isa work on classes with private fields", function()
     local p = PrivatePoint(1, 2)
     assert(typeof(p) == "object")
     assert(class.classof(p) == PrivatePoint)
-    assert(class.isinstance(p, PrivatePoint))
-    assert(not class.isinstance(p, Vec))
+    assert(class.isa(p, PrivatePoint))
+    assert(not class.isa(p, Vec))
     local d = ShadowDerived("base", "derived")
     assert(class.classof(d) == ShadowDerived)
-    assert(class.isinstance(d, ShadowDerived))
-    assert(class.isinstance(d, ShadowBase))
+    assert(class.isa(d, ShadowDerived))
+    assert(class.isa(d, ShadowBase))
 end)
 
 class PrivateBox
@@ -1655,7 +1655,7 @@ expectpass("subclasses can access private static methods of their base class", f
     BaseOther.create(DerivedOther) -- class access to private static `_secret` is allowed for derived class
 end)
 
-expectpass("nested shadowed private field", function() 
+expectpass("nested shadowed private field", function()
     local class Outer
         private _x
 
@@ -1713,7 +1713,7 @@ expectpass("private methods capture upvalues normally", function()
     assert(concat:concat() == "Mipha")
 end)
 
-expectpass("private field access on instance upvalue", function() 
+expectpass("private field access on instance upvalue", function()
     local class Outer
         private _x
 

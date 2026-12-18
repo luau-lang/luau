@@ -1,11 +1,15 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #pragma once
 
+#include "Luau/Common.h"
+
 #include <stdint.h>
 
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+
+LUAU_FASTFLAG(LuauNoOverflows)
 
 namespace Luau
 {
@@ -76,7 +80,15 @@ inline int lrotate(uint32_t u, int s)
 #ifdef _MSC_VER
     return _rotl(u, s);
 #else
-    return (u << (s & 31)) | (u >> ((32 - s) & 31));
+    if (FFlag::LuauNoOverflows)
+    {
+        unsigned n = unsigned(s) & 31;
+        return (u << n) | (u >> ((32 - n) & 31));
+    }
+    else
+    {
+        return (u << (s & 31)) | (u >> ((32 - s) & 31));
+    }
 #endif
 }
 
@@ -86,7 +98,15 @@ inline int rrotate(uint32_t u, int s)
 #ifdef _MSC_VER
     return _rotr(u, s);
 #else
-    return (u >> (s & 31)) | (u << ((32 - s) & 31));
+    if (FFlag::LuauNoOverflows)
+    {
+        unsigned n = unsigned(s) & 31;
+        return (u >> n) | (u << ((32 - n) & 31));
+    }
+    else
+    {
+        return (u >> (s & 31)) | (u << ((32 - s) & 31));
+    }
 #endif
 }
 

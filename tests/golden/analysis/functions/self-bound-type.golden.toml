@@ -1,0 +1,17 @@
+[flags-on]
+strict = '''
+./analysis/functions/self-bound-type.luau(15,5): TypeError: Property 'string' does not exist on type 'data'
+'''
+nonstrict = ""
+runtime = '''
+Warning: unrecognized flag 'LuauTypeFunctionRejectSelfReduction'.
+'''
+
+[flags-off]
+strict = '''
+./analysis/functions/self-bound-type.luau(15,5): TypeError: Property 'string' does not exist on type 'data'
+'''
+nonstrict = ""
+runtime = '''
+Warning: unrecognized flag 'LuauTypeFunctionRejectSelfReduction'.
+'''

@@ -718,6 +718,23 @@ void AstStatWhile::visit(AstVisitor* visitor)
     }
 }
 
+AstStatTryCatch::AstStatTryCatch(const Location& location, AstStatBlock* tryBody, AstLocal* catchVar, AstStatBlock* catchBody)
+    : AstStat(ClassIndex(), location)
+    , tryBody(tryBody)
+    , catchVar(catchVar)
+    , catchBody(catchBody)
+{
+}
+
+void AstStatTryCatch::visit(AstVisitor* visitor)
+{
+    if (visitor->visit(this))
+    {
+        tryBody->visit(visitor);
+        catchBody->visit(visitor);
+    }
+}
+
 AstStatRepeat::AstStatRepeat(const Location& location, AstExpr* condition, AstStatBlock* body, bool DEPRECATED_hasUntil)
     : AstStat(ClassIndex(), location)
     , condition(condition)

@@ -27,4 +27,4 @@ print("Yeah")
 
 end
 
-bench.runCode(test, "stinky-richards")
+bench.runCode(test, "stinky-richards-classes")

@@ -16,6 +16,7 @@ LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 
 namespace
 {
@@ -957,6 +958,34 @@ struct Printer
             visualizeBlock(*a->body);
             advance(a->body->location.end);
             writer.keyword("end");
+        }
+        else if (const auto& a = program.as<AstStatTryCatch>())
+        {
+            LUAU_ASSERT(FFlag::DebugLuauTryCatchSyntax);
+
+            const auto cstNode = lookupCstNode<CstStatTryCatch>(a);
+
+            writer.keyword("try");
+            visualizeBlock(*a->tryBody);
+
+            if (cstNode)
+                maybeAdvanceAndWrite(cstNode->catchPosition, "catch");
+            else
+                writer.keyword("catch");
+
+            visualize(*a->catchVar, Position::missing());
+
+            if (cstNode)
+                maybeAdvanceAndWrite(cstNode->thenPosition, "then");
+            else
+                writer.keyword("then");
+
+            visualizeBlock(*a->catchBody);
+
+            if (cstNode)
+                maybeAdvanceAndWrite(cstNode->endPosition, "end");
+            else
+                writer.keyword("end");
         }
         else if (const auto& a = program.as<AstStatRepeat>())
         {

@@ -13,6 +13,7 @@
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauBytecodeLoadbSkip)
+LUAU_FASTFLAG(LuauBytecodeLongJumpParse)
 
 namespace Luau
 {
@@ -74,8 +75,17 @@ struct BytecodeGraphParser
 
     bool isJumpTrampoline(uint32_t pc, const Instruction* code, uint32_t codesize)
     {
-        return LuauOpcode(LUAU_INSN_OP(code[pc])) == LOP_JUMP && pc + 1 < codesize && LuauOpcode(LUAU_INSN_OP(code[pc + 1])) == LOP_JUMPX &&
+        uint32_t lastPc = FFlag::LuauBytecodeLongJumpParse ? pc + 2 : pc + 1;
+        return LuauOpcode(LUAU_INSN_OP(code[pc])) == LOP_JUMP && lastPc < codesize && LuauOpcode(LUAU_INSN_OP(code[pc + 1])) == LOP_JUMPX &&
                static_cast<uint32_t>(getJumpTarget(code[pc + 2], pc + 2)) == pc + 1;
+    }
+
+    int resolveJumpTarget(const Instruction* code, uint32_t pc)
+    {
+        int target = getJumpTarget(code[pc], pc);
+        if (target >= 0 && LuauOpcode(LUAU_INSN_OP(code[target])) == LOP_JUMPX)
+            target = getJumpTarget(code[target], target);
+        return target;
     }
 
     size_t rebuildBlocks(const Instruction code[], uint32_t codesize)
@@ -87,6 +97,18 @@ struct BytecodeGraphParser
         size_t instructionCount = 0;
         while (i < codesize)
         {
+            if (FFlag::LuauBytecodeLongJumpParse && isJumpTrampoline(i, code, codesize))
+            {
+                // Execution falls through JUMP +1 into the trampolined op, but JUMPX is not a fallthrough, so add that edge here
+                i += getOpLength(LOP_JUMP) + getOpLength(LOP_JUMPX);
+                if (blockByPC.count(i) != 0)
+                {
+                    addSuccessor(currentBlock, blockByPC[i], BcBlockEdgeKind::Fallthrough);
+                    currentBlock = blockByPC[i];
+                }
+                continue;
+            }
+
             Instruction insn = code[i];
             LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insn));
             int target = getJumpTarget(insn, i);
@@ -528,6 +550,17 @@ struct BytecodeGraphParser
 
         for (uint32_t i = 0; i < codesize;)
         {
+            // Unwrap the trampoline before decoding so the trampolined op is parsed from its own instruction word
+            if (FFlag::LuauBytecodeLongJumpParse && isJumpTrampoline(i, code, codesize))
+            {
+                i += getOpLength(LOP_JUMP) + getOpLength(LOP_JUMPX);
+                if (blockByPC.count(i) > 0)
+                {
+                    finalizeBlock(currentBlock);
+                    currentBlock = blockByPC[i];
+                }
+            }
+
             Instruction insn = code[i];
             LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insn));
             int opLength = getOpLength(op);
@@ -541,6 +574,11 @@ struct BytecodeGraphParser
             node->op = op;
 
             pcs[i] = nodeOp.index;
+
+            auto jumpTarget = [&]() -> int
+            {
+                return FFlag::LuauBytecodeLongJumpParse ? resolveJumpTarget(code, i) : getJumpTarget(insn, i);
+            };
 
             auto parseJump = [&](LuauOpcode op, int jumpTarget) -> void
             {
@@ -820,7 +858,7 @@ struct BytecodeGraphParser
 
             case LOP_JUMP:
             {
-                if (isJumpTrampoline(i, code, codesize))
+                if (!FFlag::LuauBytecodeLongJumpParse && isJumpTrampoline(i, code, codesize))
                 {
                     // it is long jump trampoline
                     int longOffset = LUAU_INSN_E(code[i + 1]);
@@ -831,13 +869,13 @@ struct BytecodeGraphParser
                     parseJump(op, i + longOffset);
                 }
                 else
-                    addJumpInput(node, getJumpTarget(insn, i));
+                    addJumpInput(node, jumpTarget());
                 break;
             }
 
             case LOP_JUMPBACK:
                 // repeat .. until loops use it for back edge.
-                addJumpInput(node, getJumpTarget(insn, i));
+                addJumpInput(node, jumpTarget());
                 break;
 
             case LOP_JUMPXEQKNIL:
@@ -858,7 +896,7 @@ struct BytecodeGraphParser
             case LOP_FORGPREP_NEXT:
             case LOP_FORGPREP_INEXT:
             case LOP_FORGLOOP:
-                parseJump(op, getJumpTarget(insn, i));
+                parseJump(op, jumpTarget());
                 break;
 
             case LOP_ADD:
@@ -1043,7 +1081,7 @@ struct BytecodeGraphParser
             case LOP_CMPPROTO:
                 addVmRegInput(node, LUAU_INSN_A(insn));
                 addImmInput(node, static_cast<int32_t>(aux));
-                addJumpInput(node, getJumpTarget(insn, i));
+                addJumpInput(node, jumpTarget());
                 break;
 
             case LOP_NEWCLASSMEMBER:

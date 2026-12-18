@@ -40,8 +40,10 @@ LUAU_FASTFLAGVARIABLE(LuauExportedTypesParticipateInScc)
 LUAU_FLAGVERSION(LuauExportedTypesParticipateInScc, 3)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAGVARIABLE(LuauCompileRequireNoInline)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
+LUAU_FASTFLAG(LuauCompileNoOverflows)
 
 namespace Luau
 {
@@ -1513,7 +1515,8 @@ struct Compiler
             int fi = fc.type == Constant::Type_Number ? int(fc.valueNumber) : -1;
             int wi = wc.type == Constant::Type_Number ? int(wc.valueNumber) : -1;
 
-            if (fi >= 0 && wi > 0 && fi + wi <= 32)
+            // Cast to unsigned to avoid a signed integer overflow
+            if (fi >= 0 && wi > 0 && (FFlag::LuauCompileNoOverflows ? unsigned(fi) + wi <= 32 : fi + wi <= 32))
             {
                 int fwp = fi | ((wi - 1) << 5);
                 int32_t cid = bytecode.addConstantNumber(fwp);
@@ -5279,6 +5282,10 @@ struct Compiler
         else if (FFlag::DebugLuauUserDefinedClasses && node->is<AstStatClass>())
         {
             compileClassDeclaration(node->as<AstStatClass>());
+        }
+        else if (FFlag::DebugLuauTryCatchSyntax && node->is<AstStatTryCatch>())
+        {
+            CompileError::raise(node->location, "try/catch is not supported yet");
         }
         else
         {

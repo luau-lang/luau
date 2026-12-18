@@ -105,6 +105,12 @@ public:
     {
         return std::nullopt;
     }
+    // Used when getAlias finds no .config that defines the alias: return true to
+    // try toAliasFallback, or false to fail with "could not resolve alias".
+    virtual bool shouldFallbackOnGetAliasMiss() const
+    {
+        return false;
+    }
     virtual std::optional<std::string> getConfig() const
     {
         return std::nullopt;
