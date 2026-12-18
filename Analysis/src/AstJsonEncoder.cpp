@@ -970,7 +970,7 @@ struct AstJsonEncoder : public AstVisitor
             {
                 PROP(name);
                 PROP(nameLocation);
-                PROP(type);
+                write("annotation", node->type);
             }
         );
     }
