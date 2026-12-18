@@ -736,7 +736,7 @@ static void buildTableDefinitions(TypeDefBuilder& builder, SolverMode solverMode
     if (solverMode == SolverMode::New)
     {
         builder.declareFunction("getmetatable", {"T"}, {{"obj", "T"}}, {"getmetatable<T>"});
-        builder.declareFunction("setmetatable", {"T", "MT"}, {{"t", "T"}, {"mt", "MT"}}, {"setmetatable<T, MT"});
+        builder.declareFunction("setmetatable", {"T", "MT"}, {{"t", "T"}, {"mt", "MT"}}, {"setmetatable<T, MT>"});
     }
 
     TableLikeDefinition table = builder.declareTablePartial("table");
