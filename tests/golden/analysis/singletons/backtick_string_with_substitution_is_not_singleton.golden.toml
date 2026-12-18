@@ -1,0 +1,11 @@
+[flags-on]
+strict = '''
+./analysis/singletons/backtick_string_with_substitution_is_not_singleton.luau(2,35): TypeError: Expected this to be '"hello world"', but got 'string'
+'''
+nonstrict = ""
+
+[flags-off]
+strict = '''
+./analysis/singletons/backtick_string_with_substitution_is_not_singleton.luau(2,35): TypeError: Expected this to be '"hello world"', but got 'string'
+'''
+nonstrict = ""

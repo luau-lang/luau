@@ -53,6 +53,7 @@ LUAU_FASTFLAGVARIABLE(LuauFillInUninitializedGlobals)
 LUAU_FLAGVERSION(LuauFillInUninitializedGlobals, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalAnalysis)
 LUAU_FLAGVERSION(LuauExperimentalWhileLocalAnalysis, 2)
+LUAU_FASTFLAG(LuauBackTickStringsAreSingletons)
 
 namespace Luau
 {
@@ -3529,8 +3530,7 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExpr* expr, std::
 
 Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprConstantString* string, std::optional<TypeId> expectedType, bool forceSingleton)
 {
-
-    if (forceSingleton)
+    if (forceSingleton || (FFlag::LuauBackTickStringsAreSingletons && string->quoteStyle == AstExprConstantString::QuoteStyle::QuotedBacktick))
         return Inference{arena->addType(SingletonType{StringSingleton{std::string{string->value.data, string->value.size}}})};
 
     // Consider a table like:
