@@ -1,6 +1,27 @@
 -- This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 print('testing yields from C functions')
 
+function ecall(fn, ...)
+    local ok, err = pcall(fn, ...)
+    print(ok, err)
+    assert(not ok)
+    return err:sub(err:find(": ") + 2, #err)
+end
+
+function resume(co, ...)
+    local ok, result = coroutine.resume(co)
+    print(ok, result)
+    assert(ok)
+    return result
+end
+
+function eresume(co, ...)
+    local ok, err = coroutine.resume(co)
+    print(ok, err)
+    assert(not ok)
+    return err:sub(err:find(": ") + 2, #err)
+end
+
 -- Regular yield from a C function
 do
     local co = coroutine.wrap(singleYield)
@@ -131,5 +152,176 @@ passthroughcheckyield(passthroughCallMoreResults)
 passthroughcheckyield(passthroughCallArgReuse)
 passthroughcheckyield(passthroughCallVaradic)
 passthroughcheckyield(passthroughCallWithState)
+
+-- yieldable C function that acts as a pass-through (regular, pcall to Luau)
+local function nonyieldablepcall(x, y)
+    local status, result = pcall(nonyieldable, x, y)
+    assert(status)
+    return result
+end
+
+local function passthroughcheckpcall(f)
+    local x = f(nonyieldablepcall, 1, 2)
+    assert(x == 0.5)
+end
+
+passthroughcheckpcall(passthroughCall)
+passthroughcheckpcall(passthroughCallMoreResults)
+passthroughcheckpcall(passthroughCallArgReuse)
+passthroughcheckpcall(passthroughCallVaradic)
+passthroughcheckpcall(passthroughCallWithState)
+
+-- yieldable C function that acts as a pass-through (regular, pcall to C)
+local function nonyieldablepcallc(x, y)
+    local status, result = pcall(assert, x / y)
+    assert(status)
+    return result
+end
+
+local function passthroughcheckpcallc(f)
+    local x = f(nonyieldablepcallc, 1, 2)
+    assert(x == 0.5)
+end
+
+passthroughcheckpcallc(passthroughCall)
+passthroughcheckpcallc(passthroughCallMoreResults)
+passthroughcheckpcallc(passthroughCallArgReuse)
+passthroughcheckpcallc(passthroughCallVaradic)
+passthroughcheckpcallc(passthroughCallWithState)
+
+-- yieldable C function that acts as a pass-through (regular, direct pcall)
+local function passthroughcheckpcallcdirect(f)
+    local status, x = f(pcall, function(y) return 1 / y end, 2)
+    assert(status)
+    assert(x == 0.5)
+end
+
+-- only variadic functions are tested here because pcall returns status as well
+passthroughcheckpcallcdirect(passthroughCallVaradic)
+passthroughcheckpcallcdirect(passthroughCallWithState)
+
+-- test that error throws correctly restore C call counter
+if not limitedstack then
+	local function errf()
+		error("boom")
+	end
+
+	for i = 1, 100 do
+		local ok, err = pcall(function() passthroughCallVaradic(errf) end)
+		assert(not ok)
+		assert(string.find(err, "boom"), `iter {i}: expected boom, got {err}`)
+	end
+
+	local count = 0
+	local function foo()
+		count += 1
+		pcall(1)
+		coroutine.wrap(foo)()
+	end
+	local ok2 = pcall(foo)
+	assert(not ok2)
+	assert(count == 200, `expected count == 200 (MAXCCALLS), got {count}`)
+end
+
+local function ok_simple()
+    return 100
+end
+
+local function err_simple()
+    error("error_sync")
+end
+
+local function yield_then_ok()
+    coroutine.yield(15)
+    return 5
+end
+
+local function yield_then_err()
+    coroutine.yield(25)
+    error("error_async")
+end
+
+assert(pcallThenCall(ok_simple, ok_simple) == 100 * 100)
+assert(ecall(pcallThenCall, ok_simple, err_simple) == "error_sync")
+
+assert(pcallThenCall(err_simple, ok_simple) == -100)
+assert(ecall(pcallThenCall, err_simple, err_simple) == "error_sync")
+
+do
+    local co = coroutine.create(function() return pcallThenCall(ok_simple, yield_then_ok) end)
+    
+    assert(resume(co) == 15)
+    assert(resume(co) == 100 * 5)
+end
+
+do
+    local co = coroutine.create(function() return pcallThenCall(ok_simple, yield_then_err) end)
+    
+    assert(resume(co) == 25)
+    assert(eresume(co) == "error_async")
+end
+
+do
+    local co = coroutine.create(function() return pcallThenCall(yield_then_ok, ok_simple) end)
+
+    assert(resume(co) == 15)
+    assert(resume(co) == 5 * 100)
+end
+
+do
+    local co = coroutine.create(function() return pcallThenCall(yield_then_ok, err_simple) end)
+    
+    assert(resume(co) == 15)
+    assert(eresume(co) == "error_sync")
+end
+
+do
+    local co = coroutine.create(function() return pcallThenCall(yield_then_ok, yield_then_ok) end)
+    
+    assert(resume(co) == 15)
+    assert(resume(co) == 15)
+    assert(resume(co) == 5 * 5)
+end
+
+do
+    local co = coroutine.create(function() return pcallThenCall(yield_then_ok, yield_then_err) end)
+
+    assert(resume(co) == 15)
+    assert(resume(co) == 25)
+    assert(eresume(co) == "error_async")
+end
+
+do
+    local co = coroutine.create(function() return pcallThenCall(yield_then_err, yield_then_ok) end)
+
+    assert(resume(co) == 25)
+    assert(resume(co) == 15)
+    assert(resume(co) == -1 * 5)
+end
+
+do
+    local co = coroutine.create(function() return pcallThenCall(err_simple, yield_then_ok) end)
+
+    assert(resume(co) == 15)
+    assert(resume(co) == -1 * 5)
+end
+
+-- extra tests where second call in continuation is also protected
+do
+    local co = coroutine.create(function() return pcallThenPcall(yield_then_ok, ok_simple) end)
+
+    assert(resume(co) == 15)
+    assert(resume(co) == 5 * 100)
+end
+
+assert(pcallThenPcall(ok_simple, err_simple) == 100 * -1)
+
+do
+    local co = coroutine.create(function() return pcallThenPcall(yield_then_err, yield_then_ok) end)
+
+    assert(resume(co) == 25)
+    assert(resume(co) == 15)
+    assert(resume(co) == -1 * 5)
+end
 
 return "OK"

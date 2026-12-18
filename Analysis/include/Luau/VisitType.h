@@ -3,15 +3,16 @@
 
 #include <unordered_set>
 
+#include "Luau/Ast.h"
 #include "Luau/DenseHash.h"
 #include "Luau/RecursionCounter.h"
 #include "Luau/TypePack.h"
 #include "Luau/Type.h"
+#include "Luau/Variant.h"
 #include "Type.h"
 
 LUAU_FASTINT(LuauVisitRecursionLimit)
-LUAU_FASTFLAG(LuauSolverV2)
-LUAU_FASTFLAG(LuauSolverAgnosticVisitType)
+LUAU_FASTFLAG(LuauReduceTypeFunctionToSyntheticError)
 
 namespace Luau
 {
@@ -218,6 +219,20 @@ struct GenericTypeVisitor
 
     void traverse(TypeId ty)
     {
+        // Morally, if `skipBoundTypes` is set, then whenever we
+        // encounter a bound type we should "skip" ahead to the first
+        // non-bound type. This helps keep stack pressure in check
+        // while using bound types instead of mutating types in place
+        // elsewhere (such as in generalization).
+        //
+        // We do this check here such that we now will now treat all
+        // bound types as if they're direct pointers to some final
+        // non-bound type. If we do the check later, then we might
+        // get slightly different behavior depending on the exact
+        // entry point for cyclic types.
+        if (is<BoundType>(ty) && skipBoundTypes)
+            ty = follow(ty);
+
         RecursionLimiter limiter{visitorName, &recursionCounter, FInt::LuauVisitRecursionLimit};
 
         if (visit_detail::hasSeen(seen, ty))
@@ -228,49 +243,42 @@ struct GenericTypeVisitor
 
         if (auto btv = get<BoundType>(ty))
         {
-            if (skipBoundTypes)
-                traverse(btv->boundTo);
-            else if (visit(ty, *btv))
+            // At this point, we know that `skipBoundTypes` is false, as
+            // otherwise we would have hit the above branch.
+            LUAU_ASSERT(!skipBoundTypes);
+            if (visit(ty, *btv))
                 traverse(btv->boundTo);
         }
         else if (auto ftv = get<FreeType>(ty))
         {
-            if (FFlag::LuauSolverAgnosticVisitType)
+            if (visit(ty, *ftv))
             {
-                if (visit(ty, *ftv))
-                {
-                    // Regardless of the choice of solver, all free types are guaranteed to have
-                    // lower and upper bounds
-                    LUAU_ASSERT(ftv->lowerBound);
-                    LUAU_ASSERT(ftv->upperBound);
+                // Regardless of the choice of solver, all free types are guaranteed to have
+                // lower and upper bounds
+                LUAU_ASSERT(ftv->lowerBound);
+                LUAU_ASSERT(ftv->upperBound);
 
-                    traverse(ftv->lowerBound);
-                    traverse(ftv->upperBound);
-                }
-            }
-            else if (FFlag::LuauSolverV2)
-            {
-                if (visit(ty, *ftv))
-                {
-                    // TODO: Replace these if statements with assert()s when we
-                    // delete FFlag::LuauSolverV2.
-                    //
-                    // When the old solver is used, these pointers are always
-                    // unused. When the new solver is used, they are never null.
-                    if (ftv->lowerBound)
-                        traverse(ftv->lowerBound);
+                traverse(ftv->lowerBound);
+                traverse(ftv->upperBound);
 
-                    if (ftv->upperBound)
-                        traverse(ftv->upperBound);
-                }
+                if (ftv->primitiveType)
+                    traverse(*ftv->primitiveType);
             }
-            else
-                visit(ty, *ftv);
         }
         else if (auto gtv = get<GenericType>(ty))
             visit(ty, *gtv);
         else if (auto etv = get<ErrorType>(ty))
-            visit(ty, *etv);
+        {
+            if (FFlag::LuauReduceTypeFunctionToSyntheticError)
+            {
+                if (visit(ty, *etv) && etv->synthetic)
+                    traverse(*etv->synthetic);
+            }
+            else
+            {
+                visit(ty, *etv);
+            }
+        }
         else if (auto ptv = get<PrimitiveType>(ty))
             visit(ty, *ptv);
         else if (auto ftv = get<FunctionType>(ty))
@@ -298,20 +306,15 @@ struct GenericTypeVisitor
                 {
                     for (auto& [_name, prop] : ttv->props)
                     {
-                        if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticVisitType)
-                        {
-                            if (auto ty = prop.readTy)
-                                traverse(*ty);
+                        if (auto ty = prop.readTy)
+                            traverse(*ty);
 
-                            // In the case that the readType and the writeType
-                            // are the same pointer, just traverse once.
-                            // Traversing each property twice has pretty
-                            // significant performance consequences.
-                            if (auto ty = prop.writeTy; ty && !prop.isShared())
-                                traverse(*ty);
-                        }
-                        else
-                            traverse(prop.type_DEPRECATED());
+                        // In the case that the readType and the writeType
+                        // are the same pointer, just traverse once.
+                        // Traversing each property twice has pretty
+                        // significant performance consequences.
+                        if (auto ty = prop.writeTy; ty && !prop.isShared())
+                            traverse(*ty);
                     }
 
                     if (ttv->indexer)
@@ -336,20 +339,15 @@ struct GenericTypeVisitor
             {
                 for (const auto& [name, prop] : etv->props)
                 {
-                    if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticVisitType)
-                    {
-                        if (auto ty = prop.readTy)
-                            traverse(*ty);
+                    if (auto ty = prop.readTy)
+                        traverse(*ty);
 
-                        // In the case that the readType and the writeType are
-                        // the same pointer, just traverse once. Traversing each
-                        // property twice would have pretty significant
-                        // performance consequences.
-                        if (auto ty = prop.writeTy; ty && !prop.isShared())
-                            traverse(*ty);
-                    }
-                    else
-                        traverse(prop.type_DEPRECATED());
+                    // In the case that the readType and the writeType are
+                    // the same pointer, just traverse once. Traversing each
+                    // property twice would have pretty significant
+                    // performance consequences.
+                    if (auto ty = prop.writeTy; ty && !prop.isShared())
+                        traverse(*ty);
                 }
 
                 if (etv->parent)
@@ -362,6 +360,25 @@ struct GenericTypeVisitor
                 {
                     traverse(etv->indexer->indexType);
                     traverse(etv->indexer->indexResultType);
+                }
+
+                if (FFlag::DebugLuauUserDefinedClasses && etv->relation)
+                {
+                    Luau::visit(
+                        overloaded{
+                            [&](const Obj& obj)
+                            {
+                                traverse(obj.ty);
+                            },
+                            [&](const Klass& klass)
+                            {
+                                traverse(klass.ty);
+                            }
+                        },
+                        *etv->relation
+                    );
+                    for (const auto& [_, ty] : etv->privateProps)
+                        traverse(ty);
                 }
             }
         }
@@ -530,7 +547,7 @@ struct GenericTypeVisitor
  */
 struct TypeVisitor : GenericTypeVisitor<std::unordered_set<void*>>
 {
-    explicit TypeVisitor(const std::string visitorName, bool skipBoundTypes = false)
+    explicit TypeVisitor(const std::string visitorName, bool skipBoundTypes)
         : GenericTypeVisitor{visitorName, {}, skipBoundTypes}
     {
     }
@@ -539,8 +556,8 @@ struct TypeVisitor : GenericTypeVisitor<std::unordered_set<void*>>
 /// Visit each type under a given type.  Each type will only be checked once even if there are multiple paths to it.
 struct TypeOnceVisitor : GenericTypeVisitor<DenseHashSet<void*>>
 {
-    explicit TypeOnceVisitor(const std::string visitorName, bool skipBoundTypes = false)
-        : GenericTypeVisitor{visitorName, DenseHashSet<void*>{nullptr}, skipBoundTypes}
+    explicit TypeOnceVisitor(const std::string visitorName, bool skipBoundTypes)
+        : GenericTypeVisitor{visitorName, DenseHashSet<void*>{}, skipBoundTypes}
     {
     }
 };

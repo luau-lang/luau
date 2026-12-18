@@ -41,10 +41,10 @@ static LuauBytecodeType getType(
     const AstType* ty,
     const AstArray<AstGenericType*>& generics,
     const DenseHashMap<AstName, AstStatTypeAlias*>& typeAliases,
-    bool resolveAliases,
     const char* hostVectorType,
     const DenseHashMap<AstName, uint8_t>& userdataTypes,
-    BytecodeBuilder& bytecode
+    BytecodeBuilder& bytecode,
+    DenseHashSet<AstName>& seenAliases
 )
 {
     if (const AstTypeReference* ref = ty->as<AstTypeReference>())
@@ -54,11 +54,18 @@ static LuauBytecodeType getType(
 
         if (AstStatTypeAlias* const* alias = typeAliases.find(ref->name); alias && *alias)
         {
-            // note: we only resolve aliases to the depth of 1 to avoid dealing with recursive aliases
-            if (resolveAliases)
-                return getType((*alias)->type, (*alias)->generics, typeAliases, /* resolveAliases= */ false, hostVectorType, userdataTypes, bytecode);
-            else
+            if (seenAliases.contains((*alias)->name))
+            {
                 return LBC_TYPE_ANY;
+            }
+            else
+            {
+                seenAliases.insert(ref->name);
+                LuauBytecodeType type =
+                    getType((*alias)->type, (*alias)->generics, typeAliases, hostVectorType, userdataTypes, bytecode, seenAliases);
+                seenAliases.erase(ref->name);
+                return type;
+            }
         }
 
         if (isGeneric(ref->name, generics))
@@ -79,11 +86,11 @@ static LuauBytecodeType getType(
         // not primitive or alias or generic => host-provided, we assume userdata for now
         return LBC_TYPE_USERDATA;
     }
-    else if (const AstTypeTable* table = ty->as<AstTypeTable>())
+    else if (ty->is<AstTypeTable>())
     {
         return LBC_TYPE_TABLE;
     }
-    else if (const AstTypeFunction* func = ty->as<AstTypeFunction>())
+    else if (ty->is<AstTypeFunction>())
     {
         return LBC_TYPE_FUNCTION;
     }
@@ -94,7 +101,7 @@ static LuauBytecodeType getType(
 
         for (AstType* ty : un->types)
         {
-            LuauBytecodeType et = getType(ty, generics, typeAliases, resolveAliases, hostVectorType, userdataTypes, bytecode);
+            LuauBytecodeType et = getType(ty, generics, typeAliases, hostVectorType, userdataTypes, bytecode, seenAliases);
 
             if (et == LBC_TYPE_NIL)
             {
@@ -117,17 +124,25 @@ static LuauBytecodeType getType(
 
         return LuauBytecodeType(type | (optional && (type != LBC_TYPE_ANY) ? LBC_TYPE_OPTIONAL_BIT : 0));
     }
-    else if (const AstTypeIntersection* inter = ty->as<AstTypeIntersection>())
+    else if (ty->is<AstTypeIntersection>())
     {
         return LBC_TYPE_ANY;
     }
     else if (const AstTypeGroup* group = ty->as<AstTypeGroup>())
     {
-        return getType(group->type, generics, typeAliases, resolveAliases, hostVectorType, userdataTypes, bytecode);
+        return getType(group->type, generics, typeAliases, hostVectorType, userdataTypes, bytecode, seenAliases);
     }
-    else if (const AstTypeOptional* optional = ty->as<AstTypeOptional>())
+    else if (ty->is<AstTypeOptional>())
     {
         return LBC_TYPE_NIL;
+    }
+    else if (ty->is<AstTypeSingletonBool>())
+    {
+        return LBC_TYPE_BOOLEAN;
+    }
+    else if (ty->is<AstTypeSingletonString>())
+    {
+        return LBC_TYPE_STRING;
     }
 
     return LBC_TYPE_ANY;
@@ -155,10 +170,10 @@ static std::string getFunctionType(
     bool haveNonAnyParam = false;
     for (AstLocal* arg : func->args)
     {
-        LuauBytecodeType ty =
-            arg->annotation
-                ? getType(arg->annotation, func->generics, typeAliases, /* resolveAliases= */ true, hostVectorType, userdataTypes, bytecode)
-                : LBC_TYPE_ANY;
+        DenseHashSet<AstName> seenAliases;
+        LuauBytecodeType ty = arg->annotation
+                                  ? getType(arg->annotation, func->generics, typeAliases, hostVectorType, userdataTypes, bytecode, seenAliases)
+                                  : LBC_TYPE_ANY;
 
         if (ty != LBC_TYPE_ANY)
             haveNonAnyParam = true;
@@ -211,6 +226,7 @@ struct TypeMapVisitor : AstVisitor
     std::vector<std::pair<AstName, AstStatTypeAlias*>> typeAliasStack;
     DenseHashMap<AstLocal*, const AstType*> resolvedLocals;
     DenseHashMap<AstExpr*, const AstType*> resolvedExprs;
+    DenseHashMap<AstLocal*, const AstType*> functionReturnTypes;
 
     TypeMapVisitor(
         DenseHashMap<AstExprFunction*, std::string>& functionTypes,
@@ -234,9 +250,6 @@ struct TypeMapVisitor : AstVisitor
         , globals(globals)
         , libraryMemberTypeCb(libraryMemberTypeCb)
         , bytecode(bytecode)
-        , typeAliases(AstName())
-        , resolvedLocals(nullptr)
-        , resolvedExprs(nullptr)
     {
     }
 
@@ -267,7 +280,7 @@ struct TypeMapVisitor : AstVisitor
         }
     }
 
-    const AstType* resolveAliases(const AstType* ty)
+    const AstType* resolveAliases_DEPRECATED(const AstType* ty)
     {
         if (const AstTypeReference* ref = ty->as<AstTypeReference>())
         {
@@ -294,22 +307,24 @@ struct TypeMapVisitor : AstVisitor
 
     LuauBytecodeType recordResolvedType(AstExpr* expr, const AstType* ty)
     {
-        ty = resolveAliases(ty);
+        ty = resolveAliases_DEPRECATED(ty);
 
         resolvedExprs[expr] = ty;
 
-        LuauBytecodeType bty = getType(ty, {}, typeAliases, /* resolveAliases= */ true, hostVectorType, userdataTypes, bytecode);
+        DenseHashSet<AstName> seenAliases;
+        LuauBytecodeType bty = getType(ty, {}, typeAliases, hostVectorType, userdataTypes, bytecode, seenAliases);
         exprTypes[expr] = bty;
         return bty;
     }
 
     LuauBytecodeType recordResolvedType(AstLocal* local, const AstType* ty)
     {
-        ty = resolveAliases(ty);
+        ty = resolveAliases_DEPRECATED(ty);
 
         resolvedLocals[local] = ty;
 
-        LuauBytecodeType bty = getType(ty, {}, typeAliases, /* resolveAliases= */ true, hostVectorType, userdataTypes, bytecode);
+        DenseHashSet<AstName> seenAliases;
+        LuauBytecodeType bty = getType(ty, {}, typeAliases, hostVectorType, userdataTypes, bytecode, seenAliases);
 
         if (bty != LBC_TYPE_ANY)
             localTypes[local] = bty;
@@ -342,6 +357,13 @@ struct TypeMapVisitor : AstVisitor
         popTypeAliases(aliasStackTop);
 
         return false;
+    }
+
+    bool visit(AstStatFor* node) override
+    {
+        recordResolvedType(node->var, &builtinTypes.numberType);
+
+        return true; // Let generic visitor step into all expressions
     }
 
     // for...in statement can contain type annotations on locals (we might even infer some for ipairs/pairs/generalized iteration)
@@ -393,6 +415,20 @@ struct TypeMapVisitor : AstVisitor
         node->body->visit(this);
 
         return false;
+    }
+
+    bool visit(AstStatLocalFunction* node) override
+    {
+        if (node->func->returnAnnotation != nullptr)
+        {
+            if (AstTypePackExplicit* type = node->func->returnAnnotation->as<AstTypePackExplicit>())
+            {
+                if (type->typeList.types.size >= 1)
+                    functionReturnTypes[node->name] = type->typeList.types.data[0];
+            }
+        }
+
+        return true; // Let generic visitor step into all expressions
     }
 
     bool visit(AstExprFunction* node) override
@@ -448,6 +484,27 @@ struct TypeMapVisitor : AstVisitor
         return false;
     }
 
+    bool visit(AstStatIf* node) override
+    {
+        if (node->conditionLocal && node->conditionLocal->annotation == nullptr)
+        {
+            node->condition->visit(this);
+
+            // Propagate from the value that's being assigned
+            if (const AstType** typePtr = resolvedExprs.find(node->condition))
+                resolvedLocals[node->conditionLocal] = *typePtr;
+
+            node->thenbody->visit(this);
+
+            if (node->elsebody)
+                node->elsebody->visit(this);
+
+            return false;
+        }
+
+        return true;
+    }
+
     bool visit(AstExprIndexExpr* node) override
     {
         node->expr->visit(this);
@@ -487,6 +544,11 @@ struct TypeMapVisitor : AstVisitor
                     recordResolvedType(node, &builtinTypes.numberType);
                     return false;
                 }
+                else if (node->index == "x" || node->index == "y" || node->index == "z")
+                {
+                    recordResolvedType(node, &builtinTypes.numberType);
+                    return false;
+                }
             }
         }
 
@@ -500,7 +562,8 @@ struct TypeMapVisitor : AstVisitor
         {
             if (AstExprGlobal* object = node->expr->as<AstExprGlobal>())
             {
-                if (LuauBytecodeType ty = LuauBytecodeType(libraryMemberTypeCb(object->name.value, node->index.value)); ty != LBC_TYPE_ANY)
+                if (LuauBytecodeType ty = LuauBytecodeType(libraryMemberTypeCb(object->name.value, node->index.value));
+                    ty != LBC_TYPE_ANY && ty != LBC_TYPE_INTEGER_DEPRECATED)
                 {
                     // TODO: 'resolvedExprs' is more limited than 'exprTypes' which limits full inference of more complex types that a user
                     // callback can return
@@ -537,10 +600,10 @@ struct TypeMapVisitor : AstVisitor
 
         switch (node->op)
         {
-        case AstExprUnary::Not:
+        case AstExprUnary::Op::Not:
             recordResolvedType(node, &builtinTypes.booleanType);
             break;
-        case AstExprUnary::Minus:
+        case AstExprUnary::Op::Minus:
         {
             const AstType** typePtr = resolvedExprs.find(node->expr);
             LuauBytecodeType* bcTypePtr = exprTypes.find(node->expr);
@@ -555,7 +618,7 @@ struct TypeMapVisitor : AstVisitor
 
             break;
         }
-        case AstExprUnary::Len:
+        case AstExprUnary::Op::Len:
             recordResolvedType(node, &builtinTypes.numberType);
             break;
         }
@@ -651,6 +714,14 @@ struct TypeMapVisitor : AstVisitor
     bool visit(AstExprIfElse* node) override
     {
         node->condition->visit(this);
+
+        // propagate the condition's resolved type to the binding (unless annotated)
+        if (node->conditionLocal && node->conditionLocal->annotation == nullptr)
+        {
+            if (const AstType** typePtr = resolvedExprs.find(node->condition))
+                resolvedLocals[node->conditionLocal] = *typePtr;
+        }
+
         node->trueExpr->visit(this);
         node->falseExpr->visit(this);
 
@@ -677,6 +748,8 @@ struct TypeMapVisitor : AstVisitor
             case LBF_RAWGET:
             case LBF_TABLE_INSERT:
             case LBF_TABLE_UNPACK:
+            case LBF_TABLE_CREATE:
+            case LBF_TABLE_CLEAR:
             case LBF_SELECT_VARARG:
             case LBF_GETMETATABLE:
             case LBF_SETMETATABLE:
@@ -685,6 +758,9 @@ struct TypeMapVisitor : AstVisitor
             case LBF_BUFFER_WRITEU32:
             case LBF_BUFFER_WRITEF32:
             case LBF_BUFFER_WRITEF64:
+            case LBF_BUFFER_WRITEVECTORF32X2:
+            case LBF_BUFFER_WRITEVECTORF32X3:
+            case LBF_BUFFER_WRITEVECTORF32X4:
                 break;
             case LBF_MATH_ABS:
             case LBF_MATH_ACOS:
@@ -757,6 +833,9 @@ struct TypeMapVisitor : AstVisitor
                 recordResolvedType(node, &builtinTypes.stringType);
                 break;
 
+            case LBF_MATH_ISNAN:
+            case LBF_MATH_ISINF:
+            case LBF_MATH_ISFINITE:
             case LBF_RAWEQUAL:
                 recordResolvedType(node, &builtinTypes.booleanType);
                 break;
@@ -771,8 +850,20 @@ struct TypeMapVisitor : AstVisitor
             case LBF_VECTOR_CLAMP:
             case LBF_VECTOR_MIN:
             case LBF_VECTOR_MAX:
+            case LBF_VECTOR_LERP:
+            case LBF_BUFFER_READVECTORF32X2:
+            case LBF_BUFFER_READVECTORF32X3:
+            case LBF_BUFFER_READVECTORF32X4:
                 recordResolvedType(node, &builtinTypes.vectorType);
                 break;
+            }
+        }
+        else
+        {
+            if (AstExprLocal* local = node->func->as<AstExprLocal>())
+            {
+                if (const AstType** typePtr = functionReturnTypes.find(local->local))
+                    recordResolvedType(node, *typePtr);
             }
         }
 

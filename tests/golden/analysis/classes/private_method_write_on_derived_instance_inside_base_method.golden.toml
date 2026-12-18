@@ -1,0 +1,29 @@
+[flags-on]
+strict = '''
+./analysis/classes/private_method_write_on_derived_instance_inside_base_method.luau(20,9): TypeError: Property _helper of type 'Derived' is read-only
+./analysis/classes/private_method_write_on_derived_instance_inside_base_method.luau(25,9): TypeError: Attempt to access private property of class 'Derived' outside a method of that class
+_luau_print (21, 17): (Base) -> number
+
+_luau_print (22, 17): (Base) -> number
+
+'''
+nonstrict = ""
+runtime = '''
+./analysis/classes/private_method_write_on_derived_instance_inside_base_method.luau:20: Attempt to assign static field of a class
+stacktrace:
+'''
+
+[flags-off]
+strict = '''
+./analysis/classes/private_method_write_on_derived_instance_inside_base_method.luau(20,9): TypeError: Property _helper of type 'Derived' is read-only
+./analysis/classes/private_method_write_on_derived_instance_inside_base_method.luau(25,9): TypeError: Attempt to access private property of class 'Derived' outside a method of that class
+_luau_print (21, 17): (Base) -> number
+
+_luau_print (22, 17): (Base) -> number
+
+'''
+nonstrict = ""
+runtime = '''
+./analysis/classes/private_method_write_on_derived_instance_inside_base_method.luau:20: Attempt to assign static field of a class
+stacktrace:
+'''

@@ -8,21 +8,14 @@
 
 #include "doctest.h"
 
-LUAU_FASTFLAG(LuauSolverV2)
-LUAU_FASTFLAG(DebugLuauEqSatSimplification)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
-LUAU_FASTFLAG(LuauFunctionCallsAreNotNilable)
-LUAU_FASTFLAG(LuauSimplificationTableExternType)
-LUAU_FASTFLAG(LuauBetterCannotCallFunctionPrimitive)
-LUAU_FASTFLAG(LuauStuckTypeFunctionsStillDispatch)
-LUAU_FASTFLAG(LuauNormalizationIntersectTablesPreservesExternTypes)
-LUAU_FASTFLAG(LuauNormalizationReorderFreeTypeIntersect)
-LUAU_FASTFLAG(LuauRefineTablesWithReadType)
-LUAU_FASTFLAG(LuauRefineNoRefineAlways)
-LUAU_FASTFLAG(LuauDoNotPrototypeTableIndex)
-LUAU_FASTFLAG(LuauForceSimplifyConstraint2)
-LUAU_FASTFLAG(LuauTableLiteralSubtypeSpecificCheck2)
-LUAU_FASTFLAG(LuauSimplifyOutOfLine2)
+LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(DebugLuauAssertOnForcedConstraint)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(DebugLuauCFG)
+LUAU_FASTFLAG(LuauDoesCallErrorUnwrapsGroups)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 
 using namespace Luau;
 
@@ -52,7 +45,7 @@ struct MagicInstanceIsA final : MagicFunction
             return std::nullopt;
 
         ModulePtr module = typeChecker.currentModule;
-        TypePackId booleanPack = module->internalTypes.addTypePack({typeChecker.booleanType});
+        TypePackId booleanPack = module->internalTypes->addTypePack({typeChecker.booleanType});
         return WithPredicate<TypePackId>{booleanPack, {IsAPredicate{std::move(*lvalue), expr.location, tfun->type}}};
     }
 
@@ -88,47 +81,53 @@ struct MagicInstanceIsA final : MagicFunction
 
 struct RefinementExternTypeFixture : BuiltinsFixture
 {
-    RefinementExternTypeFixture()
+    RefinementExternTypeFixture() = default;
+
+    Frontend& getFrontend() override
     {
+        if (frontend)
+            return *frontend;
+
+        Frontend& f = BuiltinsFixture::getFrontend();
         TypeArena& arena = getFrontend().globals.globalTypes;
         NotNull<Scope> scope{getFrontend().globals.globalScope.get()};
 
-        std::optional<TypeId> rootSuper = std::make_optional(getBuiltins()->externType);
+        std::optional<TypeId> rootSuper = std::make_optional(f.builtinTypes->externType);
 
         unfreeze(arena);
         TypeId vec3 = arena.addType(ExternType{"Vector3", {}, rootSuper, std::nullopt, {}, nullptr, "Test", {}});
         getMutable<ExternType>(vec3)->props = {
-            {"X", Property{getBuiltins()->numberType}},
-            {"Y", Property{getBuiltins()->numberType}},
-            {"Z", Property{getBuiltins()->numberType}},
+            {"X", Property{f.builtinTypes->numberType}},
+            {"Y", Property{f.builtinTypes->numberType}},
+            {"Z", Property{f.builtinTypes->numberType}},
         };
 
         TypeId inst = arena.addType(ExternType{"Instance", {}, rootSuper, std::nullopt, {}, nullptr, "Test", {}});
 
-        TypePackId isAParams = arena.addTypePack({inst, getBuiltins()->stringType});
-        TypePackId isARets = arena.addTypePack({getBuiltins()->booleanType});
+        TypePackId isAParams = arena.addTypePack({inst, f.builtinTypes->stringType});
+        TypePackId isARets = arena.addTypePack({f.builtinTypes->booleanType});
         TypeId isA = arena.addType(FunctionType{isAParams, isARets});
         getMutable<FunctionType>(isA)->magic = std::make_shared<MagicInstanceIsA>();
 
         getMutable<ExternType>(inst)->props = {
-            {"Name", Property{getBuiltins()->stringType}},
+            {"Name", Property{f.builtinTypes->stringType}},
             {"IsA", Property{isA}},
         };
 
         TypeId scriptConnection = arena.addType(ExternType("ExternScriptConnection", {}, inst, std::nullopt, {}, nullptr, "Test", {}));
         TypePackId disconnectArgs = arena.addTypePack({scriptConnection});
-        TypeId disconnect = arena.addType(FunctionType{disconnectArgs, getBuiltins()->emptyTypePack});
+        TypeId disconnect = arena.addType(FunctionType{disconnectArgs, f.builtinTypes->emptyTypePack});
         getMutable<ExternType>(scriptConnection)->props = {
             {"Disconnect", Property{disconnect}},
         };
 
-        TypeId folder = getFrontend().globals.globalTypes.addType(ExternType{"Folder", {}, inst, std::nullopt, {}, nullptr, "Test", {}});
-        TypeId part = getFrontend().globals.globalTypes.addType(ExternType{"Part", {}, inst, std::nullopt, {}, nullptr, "Test", {}});
+        TypeId folder = f.globals.globalTypes.addType(ExternType{"Folder", {}, inst, std::nullopt, {}, nullptr, "Test", {}});
+        TypeId part = f.globals.globalTypes.addType(ExternType{"Part", {}, inst, std::nullopt, {}, nullptr, "Test", {}});
         getMutable<ExternType>(part)->props = {
             {"Position", Property{vec3}},
         };
 
-        TypeId optionalPart = arena.addType(UnionType{{part, getBuiltins()->nilType}});
+        TypeId optionalPart = arena.addType(UnionType{{part, f.builtinTypes->nilType}});
         TypeId weldConstraint =
             getFrontend().globals.globalTypes.addType(ExternType{"WeldConstraint", {}, inst, std::nullopt, {}, nullptr, "Test", {}});
         getMutable<ExternType>(weldConstraint)->props = {
@@ -136,18 +135,19 @@ struct RefinementExternTypeFixture : BuiltinsFixture
             {"Part1", Property{optionalPart}},
         };
 
-        getFrontend().globals.globalScope->exportedTypeBindings["Vector3"] = TypeFun{{}, vec3};
-        getFrontend().globals.globalScope->exportedTypeBindings["Instance"] = TypeFun{{}, inst};
-        getFrontend().globals.globalScope->exportedTypeBindings["ExternScriptConnection"] = TypeFun{{}, scriptConnection};
-        getFrontend().globals.globalScope->exportedTypeBindings["Folder"] = TypeFun{{}, folder};
-        getFrontend().globals.globalScope->exportedTypeBindings["Part"] = TypeFun{{}, part};
-        getFrontend().globals.globalScope->exportedTypeBindings["WeldConstraint"] = TypeFun{{}, weldConstraint};
+        f.globals.globalScope->exportedTypeBindings["Vector3"] = TypeFun{{}, vec3};
+        f.globals.globalScope->exportedTypeBindings["Instance"] = TypeFun{{}, inst};
+        f.globals.globalScope->exportedTypeBindings["ExternScriptConnection"] = TypeFun{{}, scriptConnection};
+        f.globals.globalScope->exportedTypeBindings["Folder"] = TypeFun{{}, folder};
+        f.globals.globalScope->exportedTypeBindings["Part"] = TypeFun{{}, part};
+        f.globals.globalScope->exportedTypeBindings["WeldConstraint"] = TypeFun{{}, weldConstraint};
 
-        for (const auto& [name, ty] : getFrontend().globals.globalScope->exportedTypeBindings)
+        for (const auto& [name, ty] : f.globals.globalScope->exportedTypeBindings)
             persist(ty.type);
-        getFrontend().setLuauSolverSelectionFromWorkspace(FFlag::LuauSolverV2 ? SolverMode::New : SolverMode::Old);
+        f.setLuauSolverMode(!FFlag::DebugLuauForceOldSolver ? SolverMode::New : SolverMode::Old);
 
         freeze(getFrontend().globals.globalTypes);
+        return *frontend;
     }
 };
 } // namespace
@@ -298,7 +298,7 @@ TEST_CASE_FIXTURE(Fixture, "a_and_b_or_a_and_c")
 
     CHECK_EQ("string", toString(requireTypeAtPosition({3, 28})));
     CHECK_EQ("number?", toString(requireTypeAtPosition({4, 28})));
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("boolean", toString(requireTypeAtPosition({5, 28})));
     else
         CHECK_EQ("true", toString(requireTypeAtPosition({5, 28}))); // oh no! :(
@@ -321,7 +321,7 @@ TEST_CASE_FIXTURE(Fixture, "type_assertion_expr_carry_its_constraints")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK_EQ("number?", toString(requireTypeAtPosition({3, 26})));
         CHECK_EQ("string?", toString(requireTypeAtPosition({4, 26})));
@@ -350,7 +350,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "typeguard_in_if_condition_position")
     LUAU_REQUIRE_NO_ERRORS(result);
 
     // DCR changes refinements to preserve error suppression.
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("*error-type* | number", toString(requireTypeAtPosition({3, 26})));
     else
         CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
@@ -369,10 +369,113 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "typeguard_in_assert_position")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
-        CHECK("<a>(a) -> a & number" == toString(requireType("f")));
+    if (!FFlag::DebugLuauForceOldSolver)
+        CHECK("<T>(T) -> T & number" == toString(requireType("f")));
     else
-        CHECK("<a>(a) -> number" == toString(requireType("f")));
+        CHECK("<T>(T) -> number" == toString(requireType("f")));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "assert_call_refines_return_type_through_grouping")
+{
+    ScopedFastFlag sff{FFlag::LuauDoesCallErrorUnwrapsGroups, true};
+
+    CheckResult result = check(R"(
+        local function ungrouped(x: number?)
+            assert(x)
+            return x
+        end
+
+        local function assertnotnil(x: number?)
+            (assert)(x)
+            return x
+        end
+
+        local function nested(x: number?)
+            ((assert))(x)
+            return x
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("(number?) -> number", toString(requireType("ungrouped")));
+    CHECK_EQ("(number?) -> number", toString(requireType("assertnotnil")));
+    CHECK_EQ("(number?) -> number", toString(requireType("nested")));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "error_call_refines_return_type_through_grouping")
+{
+    ScopedFastFlag sff{FFlag::LuauDoesCallErrorUnwrapsGroups, true};
+
+    CheckResult result = check(R"(
+        local function ungrouped(x: number?)
+            if not x then
+                error(x)
+            end
+            return x
+        end
+
+        local function erroronnil(x: number?)
+            if not x then
+                (error)(x)
+            end
+            return x
+        end
+
+        local function nested(x: number?)
+            if not x then
+                ((error))(x)
+            end
+            return x
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("(number?) -> number", toString(requireType("ungrouped")));
+    CHECK_EQ("(number?) -> number", toString(requireType("erroronnil")));
+    CHECK_EQ("(number?) -> number", toString(requireType("nested")));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "grouped_calls_to_shadowed_builtins_do_not_refine_return_types")
+{
+    ScopedFastFlag sff{FFlag::LuauDoesCallErrorUnwrapsGroups, true};
+
+    CheckResult result = check(R"(
+        local assert = function(_: number?) end
+        local error = function(_: number?) end
+
+        local function assertnotnil(x: number?)
+            (assert)(x)
+            return x
+        end
+
+        local function nestedassert(x: number?)
+            ((assert))(x)
+            return x
+        end
+
+        local function erroronnil(x: number?)
+            if not x then
+                (error)(x)
+            end
+            return x
+        end
+
+        local function nestederror(x: number?)
+            if not x then
+                ((error))(x)
+            end
+            return x
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("(number?) -> number?", toString(requireType("assertnotnil")));
+    CHECK_EQ("(number?) -> number?", toString(requireType("nestedassert")));
+    CHECK_EQ("(number?) -> number?", toString(requireType("erroronnil")));
+    CHECK_EQ("(number?) -> number?", toString(requireType("nestederror")));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_test_a_prop")
@@ -389,7 +492,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_test_a_prop")
         end
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         LUAU_REQUIRE_NO_ERRORS(result);
     else
     {
@@ -402,6 +505,39 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_test_a_prop")
             REQUIRE_EQ("unknown", toString(up->table));
         }
     }
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "indexing_unknown_refined_to_table_reports_missing_indexer")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        local empty: {} = {}
+        print(empty[1])
+
+        const function refinedWithType(object: unknown)
+            if type(object) ~= `table` then
+                return nil
+            end
+
+            print(object[1])
+            return nil
+        end
+
+        const function refinedWithTypeof(object: unknown)
+            if typeof(object) ~= `table` then
+                return nil
+            end
+
+            print(object[1])
+            return nil
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(3, result);
+    CHECK_EQ(toString(result.errors[0]), "Cannot add indexer to table '{  }'");
+    CHECK_EQ(toString(result.errors[1]), "Cannot add indexer to table 'table'");
+    CHECK_EQ(toString(result.errors[2]), "Cannot add indexer to table 'table'");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_test_a_nested_prop")
@@ -419,7 +555,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_test_a_nested_p
         end
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_ERROR_COUNT(1, result);
         const UnknownProperty* up = get<UnknownProperty>(result.errors[0]);
@@ -453,7 +589,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_test_a_tested_n
         end
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         LUAU_REQUIRE_NO_ERRORS(result);
     else
     {
@@ -466,6 +602,33 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_test_a_tested_n
             REQUIRE_EQ("unknown", toString(up->table));
         }
     }
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "call_to_undefined_method_is_not_a_refinement")
+{
+    ScopedFastFlag sff[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    CheckResult result = check(R"(
+        local function f(x: unknown)
+            if typeof(x) == "table" then
+                if x.foo() then
+                end
+            end
+            return (nil :: never)
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+
+    auto unknownProp = get<UnknownProperty>(result.errors[0]);
+    REQUIRE_MESSAGE(unknownProp, "Expected UnknownProperty but got " << result.errors[0]);
+    CHECK("foo" == unknownProp->key);
+    CHECK("table" == toString(unknownProp->table));
+
+    CHECK(Position{3, 19} == result.errors[0].location.begin);
+    CHECK(Position{3, 24} == result.errors[0].location.end);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "call_an_incompatible_function_after_using_typeguard")
@@ -488,13 +651,23 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "call_an_incompatible_function_after_using_ty
         end
     )");
 
-    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
 
-    CHECK("Type 'string' could not be converted into 'number'" == toString(result.errors[0]));
-    CHECK(Location{{7, 18}, {7, 19}} == result.errors[0].location);
+        CHECK("Expected this to be 'number', but got 'string'" == toString(result.errors[0]));
+        CHECK(Location{{7, 18}, {7, 19}} == result.errors[0].location);
+    }
+    else
+    {
+        LUAU_REQUIRE_ERROR_COUNT(2, result);
 
-    CHECK("Type 'string' could not be converted into 'number'" == toString(result.errors[1]));
-    CHECK(Location{{13, 18}, {13, 19}} == result.errors[1].location);
+        CHECK("Expected this to be 'number', but got 'string'" == toString(result.errors[0]));
+        CHECK(Location{{7, 18}, {7, 19}} == result.errors[0].location);
+
+        CHECK("Expected this to be 'number', but got 'string'" == toString(result.errors[1]));
+        CHECK(Location{{13, 18}, {13, 19}} == result.errors[1].location);
+    }
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "impossible_type_narrow_is_not_an_error")
@@ -516,8 +689,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "impossible_type_narrow_is_not_an_error")
 
 TEST_CASE_FIXTURE(Fixture, "truthy_constraint_on_properties")
 {
-    ScopedFastFlag _{FFlag::LuauRefineTablesWithReadType, true};
-
     CheckResult result = check(R"(
         local t: {x: number?} = {x = 1}
 
@@ -531,16 +702,9 @@ TEST_CASE_FIXTURE(Fixture, "truthy_constraint_on_properties")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
-        if (FFlag::DebugLuauEqSatSimplification)
-        {
-            CHECK("{ x: number }" == toString(requireTypeAtPosition({4, 23})));
-        }
-        else
-        {
-            CHECK("{ read x: number, write x: number? }" == toString(requireTypeAtPosition({4, 23})));
-        }
+        CHECK("{ read x: number, write x: number? }" == toString(requireTypeAtPosition({4, 23})));
         CHECK("number" == toString(requireTypeAtPosition({5, 26})));
     }
 
@@ -624,7 +788,7 @@ TEST_CASE_FIXTURE(Fixture, "term_is_equal_to_an_lvalue")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK_EQ(toString(requireTypeAtPosition({3, 28})), R"("hello")");                         // a == "hello"
         CHECK_EQ(toString(requireTypeAtPosition({5, 28})), R"(((string & ~"hello") | number)?)"); // a ~= "hello"
@@ -651,7 +815,7 @@ TEST_CASE_FIXTURE(Fixture, "lvalue_is_not_nil")
     LUAU_REQUIRE_NO_ERRORS(result);
 
     CHECK_EQ(toString(requireTypeAtPosition({3, 28})), "number | string"); // a ~= nil
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ(toString(requireTypeAtPosition({5, 28})), "nil"); // a == nil :)
     else
         CHECK_EQ(toString(requireTypeAtPosition({5, 28})), "(number | string)?"); // a == nil
@@ -659,12 +823,6 @@ TEST_CASE_FIXTURE(Fixture, "lvalue_is_not_nil")
 
 TEST_CASE_FIXTURE(Fixture, "free_type_is_equal_to_an_lvalue")
 {
-    ScopedFastFlag sff[] = {
-        {FFlag::LuauEagerGeneralization4, true},
-        {FFlag::LuauStuckTypeFunctionsStillDispatch, true},
-        {FFlag::LuauNormalizationReorderFreeTypeIntersect, true},
-    };
-
     CheckResult result = check(R"(
         local function f(a, b: string?)
             if a == b then
@@ -675,19 +833,22 @@ TEST_CASE_FIXTURE(Fixture, "free_type_is_equal_to_an_lvalue")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK(toString(requireTypeAtPosition({3, 33})) == "unknown"); // a == b
 
         // FIXME: This type either comes out as string? or (string?) & unknown
         // depending on which tests are run and in which order. I'm not sure
         // where the nondeterminism is coming from.
-        // CHECK(toString(requireTypeAtPosition({3, 36})) == "string?"); // a == b
-        CHECK(canonicalize(requireTypeAtPosition({3, 36})) == "string?"); // a == b
+        TypeArena arena;
+        UnifierSharedState state{NotNull{&ice}};
+        Normalizer normalizer{&arena, getBuiltins(), NotNull{&state}, SolverMode::New};
+        auto a = normalizer.normalize(requireTypeAtPosition({3, 36}));
+        CHECK(toString(normalizer.typeFromNormal(*a)) == "string?"); // a == b
     }
     else
     {
-        CHECK_EQ(toString(requireTypeAtPosition({3, 33})), "a"); // a == b
+        CHECK_EQ(toString(requireTypeAtPosition({3, 33})), "T");       // a == b
         CHECK_EQ(toString(requireTypeAtPosition({3, 36})), "string?"); // a == b
     }
 }
@@ -704,11 +865,8 @@ TEST_CASE_FIXTURE(Fixture, "unknown_lvalue_is_not_synonymous_with_other_on_not_e
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    CHECK_EQ(toString(requireTypeAtPosition({3, 33})), "any"); // a ~= b
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(requireTypeAtPosition({3, 36})), "{ x: number }?"); // a ~= b
-    else
-        CHECK_EQ(toString(requireTypeAtPosition({3, 36})), "{| x: number |}?"); // a ~= b
+    CHECK_EQ(toString(requireTypeAtPosition({3, 33})), "any");            // a ~= b
+    CHECK_EQ(toString(requireTypeAtPosition({3, 36})), "{ x: number }?"); // a ~= b
 }
 
 TEST_CASE_FIXTURE(Fixture, "string_not_equal_to_string_or_nil")
@@ -761,14 +919,25 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_narrow_to_vector")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ("never", toString(requireTypeAtPosition({3, 28})));
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
+        if (FFlag::DebugLuauCFG)
+        {
+            CHECK_EQ("vector", toString(requireTypeAtPosition({3, 28})));
+        }
+        else
+        {
+            CHECK_EQ("unknown & vector", toString(requireTypeAtPosition({3, 28})));
+        }
+    }
     else
         CHECK_EQ("*error-type*", toString(requireTypeAtPosition({3, 28})));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "nonoptional_type_can_narrow_to_nil_if_sense_is_true")
 {
+    ScopedFastFlag _{FFlag::DebugLuauAssertOnForcedConstraint, true};
+
     CheckResult result = check(R"(
         local t = {"hello"}
         local v = t[2]
@@ -787,22 +956,19 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "nonoptional_type_can_narrow_to_nil_if_sense_
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauEagerGeneralization4)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
-        CHECK("nil & string & unknown & unknown" == toString(requireTypeAtPosition({4, 24})));  // type(v) == "nil"
-        CHECK("string & unknown & unknown & ~nil" == toString(requireTypeAtPosition({6, 24}))); // type(v) ~= "nil"
-
-        CHECK("nil & string & unknown & unknown" == toString(requireTypeAtPosition({10, 24})));  // equivalent to type(v) == "nil"
-        CHECK("string & unknown & unknown & ~nil" == toString(requireTypeAtPosition({12, 24}))); // equivalent to type(v) ~= "nil"
+        CHECK("nil & string" == toString(requireTypeAtPosition({4, 24})));  // type(v) == "nil"
+        CHECK("string & ~nil" == toString(requireTypeAtPosition({6, 24}))); // type(v) ~= "nil"
     }
     else
     {
         CHECK_EQ("nil", toString(requireTypeAtPosition({4, 24})));    // type(v) == "nil"
         CHECK_EQ("string", toString(requireTypeAtPosition({6, 24}))); // type(v) ~= "nil"
-
-        CHECK_EQ("nil", toString(requireTypeAtPosition({10, 24})));    // equivalent to type(v) == "nil"
-        CHECK_EQ("string", toString(requireTypeAtPosition({12, 24}))); // equivalent to type(v) ~= "nil"
     }
+
+    CHECK_EQ("nil", toString(requireTypeAtPosition({10, 24})));    // equivalent to type(v) == "nil"
+    CHECK_EQ("string", toString(requireTypeAtPosition({12, 24}))); // equivalent to type(v) ~= "nil"
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "typeguard_not_to_be_string")
@@ -837,11 +1003,8 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "typeguard_narrows_for_table")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ("{ x: number } | { y: boolean }", toString(requireTypeAtPosition({3, 28}))); // type(x) == "table"
-    else
-        CHECK_EQ("{| x: number |} | {| y: boolean |}", toString(requireTypeAtPosition({3, 28}))); // type(x) == "table"
-    CHECK_EQ("string", toString(requireTypeAtPosition({5, 28})));                                 // type(x) ~= "table"
+    CHECK_EQ("{ x: number } | { y: boolean }", toString(requireTypeAtPosition({3, 28}))); // type(x) == "table"
+    CHECK_EQ("string", toString(requireTypeAtPosition({5, 28})));                         // type(x) ~= "table"
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "typeguard_narrows_for_functions")
@@ -879,10 +1042,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_guard_can_filter_for_intersection_of_ta
 
     ToStringOptions opts;
     opts.exhaustive = true;
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ("{ x: number } & { y: number }", toString(requireTypeAtPosition({4, 28}), opts));
-    else
-        CHECK_EQ("{| x: number |} & {| y: number |}", toString(requireTypeAtPosition({4, 28}), opts));
+    CHECK_EQ("{ x: number } & { y: number }", toString(requireTypeAtPosition({4, 28}), opts));
     CHECK_EQ("nil", toString(requireTypeAtPosition({6, 28})));
 }
 
@@ -920,7 +1080,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_guard_narrowed_into_nothingness")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         // CLI-115281 Types produced by refinements do not consistently get simplified
         CHECK_EQ("{ x: number } & ~table", toString(requireTypeAtPosition({3, 28})));
@@ -1012,7 +1172,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "either_number_or_string")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("*error-type* | number | string", toString(requireTypeAtPosition({3, 28})));
     else
         CHECK_EQ("number | string", toString(requireTypeAtPosition({3, 28})));
@@ -1021,8 +1181,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "either_number_or_string")
 
 TEST_CASE_FIXTURE(Fixture, "not_t_or_some_prop_of_t")
 {
-    ScopedFastFlag _{FFlag::LuauRefineTablesWithReadType, true};
-
     CheckResult result = check(R"(
         local function f(t: {x: boolean}?)
             if not t or t.x then
@@ -1033,7 +1191,7 @@ TEST_CASE_FIXTURE(Fixture, "not_t_or_some_prop_of_t")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         // CLI-115281 Types produced by refinements do not consistently get simplified: we are minting a type like:
         //
@@ -1045,7 +1203,7 @@ TEST_CASE_FIXTURE(Fixture, "not_t_or_some_prop_of_t")
         CHECK_EQ("({ read x: ~(false?) } & { x: boolean })?", toString(requireTypeAtPosition({3, 28})));
     }
     else
-        CHECK_EQ("{| x: boolean |}?", toString(requireTypeAtPosition({3, 28})));
+        CHECK_EQ("{ x: boolean }?", toString(requireTypeAtPosition({3, 28})));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "assert_a_to_be_truthy_then_assert_a_to_be_number")
@@ -1147,7 +1305,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_comparison_ifelse_expression")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK_EQ("*error-type* | number", toString(requireTypeAtPosition({6, 49})));
         CHECK_EQ("*error-type* | ~number", toString(requireTypeAtPosition({6, 66})));
@@ -1159,7 +1317,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_comparison_ifelse_expression")
     }
 
     CHECK_EQ("number", toString(requireTypeAtPosition({10, 49})));
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("~number", toString(requireTypeAtPosition({10, 66})));
     else
         CHECK_EQ("unknown", toString(requireTypeAtPosition({10, 66})));
@@ -1275,8 +1433,6 @@ TEST_CASE_FIXTURE(Fixture, "apply_refinements_on_astexprindexexpr_whose_subscrip
 
 TEST_CASE_FIXTURE(Fixture, "discriminate_from_truthiness_of_x")
 {
-    ScopedFastFlag _{FFlag::LuauRefineTablesWithReadType, true};
-
     CheckResult result = check(R"(
         type T = {tag: "missing", x: nil} | {tag: "exists", x: string}
 
@@ -1291,15 +1447,15 @@ TEST_CASE_FIXTURE(Fixture, "discriminate_from_truthiness_of_x")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK(R"({ tag: "exists", x: string })" == toString(requireTypeAtPosition({5, 28})));
         CHECK(R"({ tag: "missing", x: nil })" == toString(requireTypeAtPosition({7, 28})));
     }
     else
     {
-        CHECK_EQ(R"({| tag: "exists", x: string |})", toString(requireTypeAtPosition({5, 28})));
-        CHECK_EQ(R"({| tag: "exists", x: string |} | {| tag: "missing", x: nil |})", toString(requireTypeAtPosition({7, 28})));
+        CHECK_EQ(R"({ tag: "exists", x: string })", toString(requireTypeAtPosition({5, 28})));
+        CHECK_EQ(R"({ tag: "exists", x: string } | { tag: "missing", x: nil })", toString(requireTypeAtPosition({7, 28})));
     }
 }
 
@@ -1426,23 +1582,15 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "discriminate_from_isa_of_x")
     LUAU_REQUIRE_NO_ERRORS(result);
 
 
-    if (FFlag::LuauSolverV2)
-    {
-        CHECK(R"({ tag: "Part", x: Part })" == toString(requireTypeAtPosition({5, 28})));
-        CHECK(R"({ tag: "Folder", x: Folder })" == toString(requireTypeAtPosition({7, 28})));
-    }
-    else
-    {
-        CHECK_EQ(R"({| tag: "Part", x: Part |})", toString(requireTypeAtPosition({5, 28})));
-        CHECK_EQ(R"({| tag: "Folder", x: Folder |})", toString(requireTypeAtPosition({7, 28})));
-    }
+    CHECK(R"({ tag: "Part", x: Part })" == toString(requireTypeAtPosition({5, 28})));
+    CHECK(R"({ tag: "Folder", x: Folder })" == toString(requireTypeAtPosition({7, 28})));
 }
 
 TEST_CASE_FIXTURE(RefinementExternTypeFixture, "typeguard_cast_free_table_to_vector")
 {
     // CLI-115286 - Refining via type(x) == 'vector' does not work in the new solver
     DOES_NOT_PASS_NEW_SOLVER_GUARD();
-    getFrontend().setLuauSolverSelectionFromWorkspace(FFlag::LuauSolverV2 ? SolverMode::New : SolverMode::Old);
+
     CheckResult result = check(R"(
         local function f(vec)
             local X, Y, Z = vec.X, vec.Y, vec.Z
@@ -1463,7 +1611,7 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "typeguard_cast_free_table_to_vec
 
     CHECK_EQ("never", toString(requireTypeAtPosition({7, 28}))); // typeof(vec) == "Instance"
 
-    CHECK_EQ("{+ X: a, Y: b, Z: c +}", toString(requireTypeAtPosition({9, 28}))); // type(vec) ~= "vector" and typeof(vec) ~= "Instance"
+    CHECK_EQ("{+ X: T, Y: U, Z: V +}", toString(requireTypeAtPosition({9, 28}))); // type(vec) ~= "vector" and typeof(vec) ~= "Instance"
 }
 
 TEST_CASE_FIXTURE(RefinementExternTypeFixture, "typeguard_cast_instance_or_vector3_to_vector")
@@ -1516,7 +1664,7 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "type_narrow_but_the_discriminant
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK_EQ("never", toString(requireTypeAtPosition({3, 28})));
         CHECK_EQ("Instance | Vector3 | number | string", toString(requireTypeAtPosition({5, 28})));
@@ -1567,7 +1715,7 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "narrow_from_subclasses_of_instan
 TEST_CASE_FIXTURE(RefinementExternTypeFixture, "x_as_any_if_x_is_instance_elseif_x_is_table")
 {
     // CLI-117136 - this code doesn't finish constraint solving and has blocked types in the output
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         return;
     CheckResult result = check(R"(
         --!nonstrict
@@ -1583,7 +1731,7 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "x_as_any_if_x_is_instance_elseif
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK_EQ("Folder & Instance & {-  -}", toString(requireTypeAtPosition({5, 28})));
         CHECK_EQ("(~Folder | ~Instance) & {-  -} & never", toString(requireTypeAtPosition({7, 28})));
@@ -1633,8 +1781,6 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "refine_param_of_type_folder_or_p
 
 TEST_CASE_FIXTURE(RefinementExternTypeFixture, "isa_type_refinement_must_be_known_ahead_of_time")
 {
-    ScopedFastFlag sff{FFlag::LuauSimplificationTableExternType, true};
-
     CheckResult result = check(R"(
         local function f(x): Instance
             if x:IsA("Folder") then
@@ -1649,10 +1795,10 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "isa_type_refinement_must_be_know
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
-        CHECK_EQ("t1 where t1 = Instance & { read IsA: (t1, string) -> (unknown, ...unknown) }", toString(requireTypeAtPosition({3, 28})));
-        CHECK_EQ("t1 where t1 = Instance & { read IsA: (t1, string) -> (unknown, ...unknown) }", toString(requireTypeAtPosition({5, 28})));
+        CHECK_EQ("t1 where t1 = Instance & { read IsA: (t1, string) -> (T, U...) }", toString(requireTypeAtPosition({3, 28})));
+        CHECK_EQ("t1 where t1 = Instance & { read IsA: (t1, string) -> (T, U...) }", toString(requireTypeAtPosition({5, 28})));
     }
     else
     {
@@ -1673,24 +1819,17 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "asserting_optional_properties_sh
         local pos = part1.Position
     )");
 
-    if (FFlag::LuauSolverV2 && !FFlag::LuauNormalizationIntersectTablesPreservesExternTypes)
-    {
-        // CLI-142467: this is a major regression that we need to address.
-        CHECK_EQ("never", toString(requireTypeAtPosition({3, 15})));
-        CHECK_EQ("any", toString(requireTypeAtPosition({6, 29})));
-    }
-    else
-    {
-        LUAU_REQUIRE_NO_ERRORS(result);
+    LUAU_REQUIRE_NO_ERRORS(result);
 
+    if (!FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ("WeldConstraint & { read Part1: ~(false?) }", toString(requireTypeAtPosition({3, 15})));
+    else
         CHECK_EQ("WeldConstraint", toString(requireTypeAtPosition({3, 15})));
-        CHECK_EQ("Vector3", toString(requireTypeAtPosition({6, 29})));
-    }
+    CHECK_EQ("Vector3", toString(requireTypeAtPosition({6, 29})));
 }
 
 TEST_CASE_FIXTURE(RefinementExternTypeFixture, "asserting_non_existent_properties_should_not_refine_extern_types_to_never")
 {
-
     CheckResult result = check(R"(
         local weld: WeldConstraint = nil :: any
         assert(weld.Part8)
@@ -1701,30 +1840,14 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "asserting_non_existent_propertie
     )");
 
     LUAU_REQUIRE_ERRORS(result);
-    CHECK_EQ(toString(result.errors[0]), "Key 'Part8' not found in class 'WeldConstraint'");
+    CHECK_EQ(toString(result.errors[0]), "Key 'Part8' not found in external type 'WeldConstraint'");
 
-    if (FFlag::LuauSolverV2 && !FFlag::LuauNormalizationIntersectTablesPreservesExternTypes)
-    {
-        // CLI-142467: this is a major regression that we need to address.
-        CHECK_EQ("never", toString(requireTypeAtPosition({3, 15})));
-        CHECK_EQ("any", toString(requireTypeAtPosition({6, 29})));
-    }
-    else
-    {
-        CHECK_EQ("WeldConstraint", toString(requireTypeAtPosition({3, 15})));
-        if (FFlag::LuauSolverV2)
-            CHECK_EQ("any", toString(requireTypeAtPosition({6, 29})));
-        else
-            CHECK_EQ("*error-type*", toString(requireTypeAtPosition({6, 29})));
-    }
+    CHECK_EQ("WeldConstraint", toString(requireTypeAtPosition({3, 15})));
+    CHECK_EQ("*error-type*", toString(requireTypeAtPosition({6, 29})));
 }
 
 TEST_CASE_FIXTURE(RefinementExternTypeFixture, "x_is_not_instance_or_else_not_part")
 {
-    // CLI-117135 - RefinementTests.x_is_not_instance_or_else_not_part not correctly applying refinements to a function parameter
-    if (FFlag::LuauSolverV2)
-        return;
-
     CheckResult result = check(R"(
         local function f(x: Part | Folder | string)
             if typeof(x) ~= "Instance" or not x:IsA("Part") then
@@ -1772,7 +1895,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknowns")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK_EQ("string", toString(requireTypeAtPosition({3, 28})));
         CHECK_EQ("~string", toString(requireTypeAtPosition({5, 28})));
@@ -1910,7 +2033,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_take_the_length
         end
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_NO_ERRORS(result);
         CHECK_EQ("table", toString(requireTypeAtPosition({3, 29})));
@@ -1932,7 +2055,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table_then_clone_it")
         end
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_NO_ERRORS(result);
     }
@@ -1977,7 +2100,7 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "refine_a_param_that_got_resolved
 
     LUAU_REQUIRE_NO_ERRORS(result);
     CHECK_EQ("Part", toString(requireTypeAtPosition({5, 28})));
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("Instance & ~Part", toString(requireTypeAtPosition({7, 28})));
     else
         CHECK_EQ("Instance", toString(requireTypeAtPosition({7, 28})));
@@ -1993,7 +2116,7 @@ TEST_CASE_FIXTURE(Fixture, "refine_a_property_of_some_global")
         end
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_ERROR_COUNT(1, result);
         CHECK_EQ("number", toString(requireTypeAtPosition({4, 30})));
@@ -2035,7 +2158,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "dataflow_analysis_can_tell_refinements_when_
     CHECK_EQ("nil", toString(requireTypeAtPosition({12, 28})));
     CHECK_EQ("string", toString(requireTypeAtPosition({14, 28})));
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         // CLI-115281 - Types produced by refinements don't always get simplified
         CHECK_EQ("nil & string", toString(requireTypeAtPosition({18, 28})));
@@ -2132,7 +2255,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_annotations_arent_relevant_when_doing_d
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "function_call_with_colon_after_refining_not_to_be_nil")
 {
-    ScopedFastFlag sff{FFlag::LuauSolverV2, true};
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         --!strict
@@ -2195,7 +2318,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "many_refinements_on_val")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table")
 {
-    ScopedFastFlag sff{FFlag::LuauSolverV2, true};
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
     // this test is DCR-only as an instance of DCR fixing a bug in the old solver
 
     CheckResult result = check(R"(
@@ -2217,7 +2340,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_unknown_to_table")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "conditional_refinement_should_stay_error_suppressing")
 {
-    ScopedFastFlag sff{FFlag::LuauSolverV2, true};
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local function test(element: any?)
@@ -2238,7 +2361,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "globals_can_be_narrowed_too")
         end
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         // CLI-114134
         CHECK("string & typeof(string)" == toString(requireTypeAtPosition(Position{2, 24})));
@@ -2250,10 +2373,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "globals_can_be_narrowed_too")
 TEST_CASE_FIXTURE(BuiltinsFixture, "luau_polyfill_isindexkey_refine_conjunction")
 {
     ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauEagerGeneralization4, true},
-        {FFlag::LuauStuckTypeFunctionsStillDispatch, true},
-        {FFlag::LuauForceSimplifyConstraint2, true},
+        {FFlag::DebugLuauForceOldSolver, false},
     };
 
     CheckResult result = check(R"(
@@ -2265,11 +2385,23 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "luau_polyfill_isindexkey_refine_conjunction"
         end
     )");
 
-    LUAU_REQUIRE_ERROR_COUNT(3, result);
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
 
-    // For some reason we emit three error here.
-    for (const auto& e : result.errors)
-        CHECK(get<ExplicitFunctionAnnotationRecommended>(e));
+TEST_CASE_FIXTURE(BuiltinsFixture, "check_refinement_to_primitive_and_compare")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    CheckResult result = check(R"(
+        local function comesAfterLuau(word)
+            return type(word) == "string" and word > "luau"
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("(unknown) -> boolean", toString(requireType("comesAfterLuau")));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "luau_polyfill_isindexkey_refine_conjunction_variant")
@@ -2284,6 +2416,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "luau_polyfill_isindexkey_refine_conjunction_
                 and math.floor(k) == k -- no float keys
         end
     )");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -2351,7 +2484,10 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "ensure_t_after_return_references_all_reachab
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    CHECK_EQ("{ [string]: number }", toString(requireTypeAtPosition({8, 12}), {true}));
+    if (!FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ("{ [string]: number }", toString(requireTypeAtPosition({8, 12}), {true}));
+    else
+        CHECK_EQ("{| [string]: number |}", toString(requireTypeAtPosition({8, 12}), {true}));
 }
 
 TEST_CASE_FIXTURE(Fixture, "long_disjunction_of_refinements_should_not_trip_recursion_counter")
@@ -2456,7 +2592,7 @@ end)
 )"));
 }
 
-TEST_CASE_FIXTURE(Fixture, "refinements_table_intersection_limits" * doctest::timeout(1.5))
+TEST_CASE_FIXTURE(Fixture, "refinements_table_intersection_limits" * doctest::timeout(LUAU_TIMEOUT))
 {
     CheckResult result = check(R"(
 --!strict
@@ -2553,28 +2689,6 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "typeof_instance_isa_refinement")
     CHECK_EQ("string", toString(requireTypeAtPosition({8, 28})));
 }
 
-TEST_CASE_FIXTURE(BuiltinsFixture, "remove_recursive_upper_bound_when_generalizing")
-{
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::DebugLuauEqSatSimplification, true},
-    };
-
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
-        local t = {"hello"}
-        local v = t[2]
-        if type(v) == "nil" then
-            local foo = v
-        end
-    )"));
-
-    if (FFlag::LuauEagerGeneralization4)
-        // FIXME CLI-114134.  We need to simplify types more consistently.
-        CHECK_EQ("nil & string & unknown", toString(requireTypeAtPosition({4, 24})));
-    else
-        CHECK_EQ("nil", toString(requireTypeAtPosition({4, 24})));
-}
-
 TEST_CASE_FIXTURE(BuiltinsFixture, "nonnil_refinement_on_generic")
 {
     CheckResult result = check(R"(
@@ -2588,7 +2702,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "nonnil_refinement_on_generic")
     )");
 
     LUAU_REQUIRE_NO_ERRORS(result);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("T & ~nil", toString(requireTypeAtPosition({3, 31})));
     else
         CHECK_EQ("T", toString(requireTypeAtPosition({3, 31})));
@@ -2607,7 +2721,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "truthy_refinement_on_generic")
     )");
 
     LUAU_REQUIRE_NO_ERRORS(result);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("T & ~(false?)", toString(requireTypeAtPosition({3, 31})));
     else
         CHECK_EQ("T", toString(requireTypeAtPosition({3, 31})));
@@ -2689,7 +2803,7 @@ TEST_CASE_FIXTURE(Fixture, "oss_1687_equality_shouldnt_leak_nil")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "oss_1451")
 {
-    ScopedFastFlag _{FFlag::LuauSolverV2, true};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     LUAU_REQUIRE_NO_ERRORS(check(R"(
         type Part = {
@@ -2710,11 +2824,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "oss_1451")
 
 TEST_CASE_FIXTURE(RefinementExternTypeFixture, "cannot_call_a_function_single")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauBetterCannotCallFunctionPrimitive, true},
-        {FFlag::LuauRefineTablesWithReadType, true},
-    };
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local function invokeDisconnect(d: unknown)
@@ -2728,13 +2838,26 @@ TEST_CASE_FIXTURE(RefinementExternTypeFixture, "cannot_call_a_function_single")
     CHECK_EQ("The type function is not precise enough for us to determine the appropriate result type of this call.", toString(result.errors[0]));
 }
 
+TEST_CASE_FIXTURE(RefinementExternTypeFixture, "cli_140033_refine_union_of_extern_types")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        --!strict
+        local function getImageLabel(vars: { Instance }): Folder | Part | nil
+            for _, item in vars do
+                if item:IsA("Folder") or item:IsA("Part") then
+                    return item
+                end
+            end
+            return nil
+        end
+    )"));
+
+    CHECK_EQ("Folder | Part", toString(requireTypeAtPosition({5, 28})));
+}
+
 TEST_CASE_FIXTURE(RefinementExternTypeFixture, "cannot_call_a_function_union")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauBetterCannotCallFunctionPrimitive, true},
-        {FFlag::LuauRefineTablesWithReadType, true},
-    };
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         type Disconnectable = {
@@ -2795,9 +2918,9 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "oss_1835")
     CHECK(get<OptionalValueAccess>(result.errors[0]));
 }
 
-TEST_CASE_FIXTURE(Fixture, "limit_complexity_of_arithmetic_type_functions" * doctest::timeout(0.5))
+TEST_CASE_FIXTURE(Fixture, "limit_complexity_of_arithmetic_type_functions" * doctest::timeout(LUAU_TIMEOUT))
 {
-    ScopedFastFlag _{FFlag::LuauSolverV2, true};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local Hermite = {}
@@ -2830,8 +2953,11 @@ TEST_CASE_FIXTURE(Fixture, "limit_complexity_of_arithmetic_type_functions" * doc
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "refine_by_no_refine_should_always_reduce")
 {
-    ScopedFastFlag _{FFlag::LuauSolverV2, true};
-    ScopedFastFlag refineNoRefineAlways{FFlag::LuauRefineNoRefineAlways, true};
+    // NOTE: Previously this only required two flags, but clipping a flag around
+    // how we report constraint solving incomplete errors revealed that this
+    // test would always fail to solve all constraints, except under eager
+    // generalization.
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         function foo(t): boolean return true end
@@ -2860,10 +2986,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "refine_by_no_refine_should_always_reduce")
 
 TEST_CASE_FIXTURE(Fixture, "table_name_index_without_prior_assignment_from_branch")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauDoNotPrototypeTableIndex, true},
-    };
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     // The important part of this test case is:
     // - `CharEntry` is represented as a phi node in the data flow graph;
@@ -2886,8 +3009,6 @@ TEST_CASE_FIXTURE(Fixture, "table_name_index_without_prior_assignment_from_branc
 
 TEST_CASE_FIXTURE(Fixture, "cli_120460_table_access_on_phi_node")
 {
-    ScopedFastFlag _{FFlag::LuauDoNotPrototypeTableIndex, true};
-
     LUAU_REQUIRE_NO_ERRORS(check(R"(
         --!strict
         local function foo(bar: string): string
@@ -2902,14 +3023,39 @@ TEST_CASE_FIXTURE(Fixture, "cli_120460_table_access_on_phi_node")
     )"));
 }
 
-TEST_CASE_FIXTURE(Fixture, "force_simplify_constraint_doesnt_drop_blocked_type")
+TEST_CASE_FIXTURE(BuiltinsFixture, "refinements_from_and_should_not_refine_to_never")
 {
     ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauTableLiteralSubtypeSpecificCheck2, true},
-        {FFlag::LuauForceSimplifyConstraint2, true},
-        {FFlag::LuauSimplifyOutOfLine2, true},
+        {FFlag::DebugLuauForceOldSolver, false},
     };
+
+    loadDefinition(R"(
+        declare extern type Config with
+            KeyboardEnabled: boolean
+            MouseEnabled: boolean
+        end
+    )");
+
+    CheckResult results = check(R"(
+        local config: Config
+        local function serialize()
+            if config.KeyboardEnabled and config.MouseEnabled then
+                return 0
+            else
+                print(config)
+                return 1
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK_EQ("(Config & { read KeyboardEnabled: false? }) | (Config & { read MouseEnabled: false? })", toString(requireTypeAtPosition({6, 24})));
+}
+
+TEST_CASE_FIXTURE(Fixture, "force_simplify_constraint_doesnt_drop_blocked_type")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
 
     CheckResult results = check(R"(
         local function track(instance): boolean
@@ -2918,15 +3064,1094 @@ TEST_CASE_FIXTURE(Fixture, "force_simplify_constraint_doesnt_drop_blocked_type")
             if not isBasePart then
                 isCharacter = instance:FindFirstChildOfClass("Humanoid") and instance:FindFirstChild("HumanoidRootPart")
             end
-            -- A verison of `SimplifyConstraint` mucked up the fact that this
-            -- is `boolean | and<unknown, unknown>`, and claimed it was only
-            -- `boolean`.
             return isCharacter
         end
     )");
+    LUAU_REQUIRE_NO_ERRORS(results);
+}
 
-    LUAU_REQUIRE_ERROR_COUNT(1, results);
-    REQUIRE(get<TypeMismatch>(results.errors[0]));
+TEST_CASE_FIXTURE(Fixture, "len_operator_in_if_is_just_a_proposition")
+{
+    ScopedFastFlag _[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    CheckResult result = check(R"(
+type Pool = { x : number }
+local pool = p :: Pool
+if #pool then
+    local y = pool
+end
+)");
+    TypeId ty = requireTypeAtPosition({4, 14});
+    CHECK(toString(ty) != "never");
+}
+
+TEST_CASE_FIXTURE(Fixture, "unm_operator_is_just_a_proposition")
+{
+    ScopedFastFlag _[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    CheckResult result = check(R"(
+type Pool = { x : number }
+local pool = p :: Pool
+if -pool then
+    local y = pool
+end
+)");
+    TypeId ty = requireTypeAtPosition({4, 14});
+    CHECK(toString(ty) != "never");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "inline_if_conditional_context")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        --!strict
+
+        type Value<T> = {
+            kind: "value",
+            value: T
+        }
+
+        local function peek<T>(state: Value<T> | T): T
+            return if typeof(state) == "table" and state.kind == "value"
+                then (state :: Value<T>).value :: T
+                else state :: T
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(Fixture, "oss_1517_equality_doesnt_add_nil")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        type MyType = {
+            data: any
+        }
+
+        local function createMyType(): MyType
+            local obj = { data = {} }
+            return obj
+        end
+
+        local function testTypeInference()
+            local a: MyType = createMyType()
+            local b: MyType = createMyType()
+
+            if a == b then
+                local c: MyType = b
+                local value = b.data
+            end
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "typeof_refinement_context")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
+
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        --!strict
+
+        local x = {} :: unknown
+
+        if typeof(x) == "table" then
+            if typeof(x.transform) == "function" then
+            	local y = x.transform
+            end
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "assert_and_typeof_refinement_context")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
+
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        --!strict
+
+        local x = {} :: unknown
+
+        if typeof(x) == "table" then
+            assert(typeof(x.transform) == "function")
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "grouped_assert_and_typeof_refinement_context")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauDoesCallErrorUnwrapsGroups, true},
+    };
+
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        --!strict
+
+        local x = {} :: unknown
+        local y = {} :: unknown
+
+        if typeof(x) == "table" then
+            (assert)(typeof(x.transform) == "function")
+        end
+
+        if typeof(y) == "table" then
+            ((assert))(typeof(y.transform) == "function")
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "foo_call_should_not_refine")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        --!strict
+
+        local x = {} :: unknown
+        local function foo(_: boolean) end
+
+        if typeof(x) == "table" then
+            foo(typeof(x.transform) == "function")
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Type 'table' does not have key 'transform'", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "assert_call_should_not_refine_despite_typeof")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        --!strict
+        local function foo(_: any)
+            return true
+        end
+
+        local function f(x: unknown)
+            if typeof(x) == "table" then
+                assert(foo(typeof(x.bar)))
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Type 'table' does not have key 'bar'", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "non_conditional_context_in_if_should_not_refine")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        local function bing(_: any) end
+        local function foobar(x: unknown)
+            assert(typeof(x) == "table")
+            if bing(x.foo) then
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Type 'table' does not have key 'foo'", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(Fixture, "type_function_reduction_with_union_type_application" * doctest::timeout(LUAU_TIMEOUT))
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauAssertOnForcedConstraint, true},
+    };
+
+    CheckResult result = check(R"(
+        local lastTick = 0
+        local jumpAnimTime = 0
+        local toolAnimTime = 0
+
+        function move(time, tool, animStringValueObject)
+            local deltaTime = time - lastTick
+            lastTick = time
+
+            if jumpAnimTime > 0 then
+                jumpAnimTime = jumpAnimTime - deltaTime
+            end
+
+            if animStringValueObject then
+                toolAnimTime = time + .3
+            end
+
+            if time > toolAnimTime then
+            end
+        end
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "refine_any_and_unknown_should_still_be_any")
+{
+    CheckResult result = check(R"(
+        local REACT_FRAGMENT_TYPE = (nil :: any)
+        local function typeOf(object: any)
+            local __type = object.type
+
+            if __type == REACT_FRAGMENT_TYPE then
+                return __type
+            else
+                return __type
+                    and typeof(__type) == "table"
+                    and __type["$$typeof"]
+            end
+        end
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "cli_181100_fast_track_refinement_against_unknown")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauAssertOnForcedConstraint, true},
+    };
+
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        --!strict
+
+        local Class = {}
+        Class.__index = Class
+
+        type Class = setmetatable<{ A: number }, typeof(Class)>
+
+        function Class.Foo(x: Class, y: Class, z: Class)
+            if y == z then
+                return
+            end
+            local bar = y.A
+            print(bar)
+        end
+    )"));
+
+    CHECK_EQ("number", toString(requireTypeAtPosition({13, 19})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "cli_181549_refined_string_should_be_subtype_of_string")
+{
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
+
+    LUAU_REQUIRE_NO_ERRORS(check(Mode::Nonstrict, R"(
+      local hello : string = "world"
+
+      if hello == "" then
+          return
+      end
+
+      string.find(hello, "bye")
+    )"));
+}
+
+TEST_CASE_FIXTURE(Fixture, "cli_184413_refinement_of_union_of_read_types_is_read_type")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        export type States = "Closed" | "Closing" | "Opening" | "Open"
+        export type MyType<A = any> = {
+            State: States,
+            IsOpen: boolean,
+            Open: (self: MyType<A>) -> (),
+        }
+
+        local value = {} :: MyType
+
+        function value:Open()
+            if self.IsOpen == true then
+            elseif self.State == "Closing" or self.State == "Opening" then
+                -- Prior, this line errored as we were erroneously refining
+                -- `self` with `{ State: "Closing" | "Opening" }` rather
+                -- than `{ read State: "Closing" | "Opening" }
+                self:Open()
+            end
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "type_vector_refine")
+{
+    ScopedFastFlag _[] = {{FFlag::DebugLuauForceOldSolver, false}};
+
+    CheckResult result = check(R"(
+        function foo(x: unknown)
+            if type(x) == "vector" then
+                local y = x.y
+                local z = y.bad
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    REQUIRE(get<UnknownProperty>(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "indexing_into_error_gives_error")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        local function keyExtractor(item: any, index: number): string
+            if typeof(item) == "table" and item.key ~= nil then
+                return item.key
+            end
+            if typeof(item) == "table" and item.id ~= nil then
+                return item.id
+            end
+            return tostring(index)
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(Fixture, "cli_181894_refinement_cancelled_by_for_loop")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        --!strict
+        type LightingChanger = { [string]: number, Instances: LightingChanger }
+
+        local lightingChangers: { LightingChanger } = nil :: any
+
+        local closestChanger: LightingChanger?
+        if #lightingChangers == 1 then
+            closestChanger = lightingChangers[1]
+        end
+        if closestChanger == nil then
+            return
+        end
+
+        for _, _ in closestChanger do
+        end
+
+        local _ = closestChanger.Instances
+    )"));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "unification_with_refinements_doesnt_impact_freevars")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    ScopedFastFlag _{FFlag::DebugLuauAssertOnForcedConstraint, true};
+
+    CheckResult result = check(R"(
+        local keys: { unknown } = {}
+
+        local function sorter(a, b): boolean
+            if type(a) == "number" and type(b) == "number" then
+                return a < b
+            end
+
+            return tostring(a) < tostring(b)
+        end
+
+        table.sort(keys, sorter)
+    )");
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(Fixture, "unification_inferring_never_for_refined_param")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        local function __remove(__: number?) end
+
+        function __removeItem(self, itemId: number)
+            local index = self.getItem(itemId)
+            if index then
+               __remove(index)
+            end
+        end
+    )"));
+
+    // CLI-168953: `getItem` returning `never` is clearly incorrect.
+
+    CHECK_EQ("({ read getItem: (number) -> (never, ...unknown) }, number) -> ()", toString(requireType("__removeItem")));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_narrows_to_truthy")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: string?)
+            if local x = v then
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_basic_typecheck")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            if local x = v then
+                local y = x + 1
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_binding_not_visible_after_block")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        if local x = math.random() then
+            print(x)
+        end
+        print(x)
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Unknown global 'x'; consider assigning to it first", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_refines_unannotated_to_truthy")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            if local x = v then
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_refines_annotated_type")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            if local x: number? = v then
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    // `x` is annotated `number?`, but the then-branch still refines it by `truthy` down to `number`.
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_binding_keeps_declared_type")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            if local x = v then
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_annotated_binding_keeps_annotated_type")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number)
+            if local x: number? = v then
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_expression_binding_keeps_declared_type")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            local y = if local x = v then x + 1 else 0
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("number", toString(requireTypeAtPosition({2, 42})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_statement_annotation_with_typeof_is_visited")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local x = 1
+        if local y: typeof(x) = 2 then
+            local s = y
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_expression_annotation_with_typeof_is_visited")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local x = 1
+        local r = if local b: typeof(x) = 1 then b else 0
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_const_narrows_to_truthy")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            if const x = v then
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_binding_not_visible_in_else")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        if local x = math.random() then
+            print(x)
+        else
+            print(x)
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Unknown global 'x'; consider assigning to it first", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_binding_not_visible_in_elseif_condition")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        if local x = math.random() then
+            print(x)
+        elseif x then
+            print("no x here")
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Unknown global 'x'; consider assigning to it first", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_elseif_independent_bindings_are_narrowed")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(a: number?, b: string?)
+            if local x = a then
+                local s = x
+            elseif local y = b then
+                local t = y
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+    CHECK_EQ("string", toString(requireTypeAtPosition({5, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_narrows_nested_table_field")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(user: { name: string? })
+            if local n = user.name then
+                local s: string = n
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("string", toString(requireTypeAtPosition({3, 34})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_uses_annotated_type")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            if local x: string = v then
+                print(x)
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR(result, TypeMismatch);
+    auto tm = get<TypeMismatch>(result.errors[0]);
+    CHECK_EQ("string", toString(tm->wantedType));
+    CHECK_EQ("number?", toString(tm->givenType));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_table_annotation_mismatch")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: { x: number })
+            if local y: { x: string } = v then
+                print(y)
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR(result, TypeMismatch);
+    auto tm = get<TypeMismatch>(result.errors[0]);
+    CHECK_EQ("{ x: string }", toString(tm->wantedType));
+    CHECK_EQ("{ x: number }", toString(tm->givenType));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_visits_malformed_annotation")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            if local y: IDoNotExist = v then
+                print(y)
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR(result, UnknownSymbol);
+    auto us = get<UnknownSymbol>(result.errors[0]);
+    CHECK_EQ("IDoNotExist", us->name);
+    CHECK(us->context == UnknownSymbol::Context::Type);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_visits_malformed_annotation_qualified")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    fileResolver.source["game/Foo"] = R"(
+        export type Baz = number
+        return {}
+    )";
+
+    fileResolver.source["game/Main"] = R"(
+        local Foo = require(game.Foo)
+        local function f(v: number?)
+            if local y: Foo.Bar = v then
+                print(y)
+            end
+        end
+    )";
+
+    CheckResult result = getFrontend().check("game/Main");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(get<UnknownSymbol>(result.errors[0]) != nullptr);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_bidirectional_table_annotation")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        if local y: { x: number? } = { x = 42 } then
+            print(y)
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_bidirectional_table_annotation_mismatch")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        if local y: { x: number? } = { x = true } then
+            print(y)
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR(result, TypeMismatch);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_expression_narrows_to_truthy")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            local y = if local x = v then x + 1 else 0
+            return y
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_const_expression_narrows_to_truthy")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            local y = if const x = v then x + 1 else 0
+            return y
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_expression_binding_not_visible_in_else")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            return if local x = v then x else x
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Unknown global 'x'; consider assigning to it first", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "elseif_local_expression_independent_bindings_are_narrowed")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(a: number?, b: string?)
+            return if local x = a then x + 1 elseif local y = b then #y else 0
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("number", toString(requireTypeAtPosition({2, 39}))); // `x` in `x + 1`
+    CHECK_EQ("string", toString(requireTypeAtPosition({2, 70}))); // `y` in `#y`
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_expression_uses_annotated_type")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            return if local x: string = v then x else "default"
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR(result, TypeMismatch);
+    auto tm = get<TypeMismatch>(result.errors[0]);
+    CHECK_EQ("string", toString(tm->wantedType));
+    CHECK_EQ("number?", toString(tm->givenType));
+}
+
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_expression_visits_malformed_annotation")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            return if local y: IDoNotExist = v then y else 0
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR(result, UnknownSymbol);
+    auto us = get<UnknownSymbol>(result.errors[0]);
+    CHECK_EQ("IDoNotExist", us->name);
+    CHECK(us->context == UnknownSymbol::Context::Type);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_expression_bidirectional_table_annotation")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local r = if local y: { x: number? } = { x = 42 } then y.x else nil
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "if_local_expression_bidirectional_table_annotation_mismatch")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true},
+        {FFlag::LuauExperimentalIfLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local r = if local y: { x: number? } = { x = true } then y.x else nil
+    )");
+
+    LUAU_REQUIRE_ERROR(result, TypeMismatch);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "refine_not_nil_waits_for_blocked_target")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    ScopedFastFlag sff{FFlag::DebugLuauAssertOnForcedConstraint, true};
+
+    CheckResult result = check(R"(
+        local M = {}
+        function M.id<T>(v: T): T
+            return v
+        end
+
+        local s = M.id({} :: { a: string?, b: string? })
+        local w = if true then s.a else nil
+        local u = if true then s.a or s.b else nil
+        if w ~= nil then
+            local x = w
+        end
+        if u ~= nil then
+            local y = u
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("string", toString(requireTypeAtPosition({10, 22})));
+    CHECK_EQ("string", toString(requireTypeAtPosition({13, 22})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "while_local_narrows_to_truthy_both_solvers")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalWhileLocalSyntax, true},
+        {FFlag::LuauExperimentalWhileLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            while local x = v do
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    // The binding narrows from `number?` to `number` inside the loop body under both solvers.
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "while_local_binding_keeps_declared_type")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalWhileLocalSyntax, true},
+        {FFlag::LuauExperimentalWhileLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            while local x = v do
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "while_local_annotated_binding_keeps_annotated_type")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalWhileLocalSyntax, true},
+        {FFlag::LuauExperimentalWhileLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number)
+            while local x: number? = v do
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "while_const_narrows_to_truthy")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalWhileLocalSyntax, true},
+        {FFlag::LuauExperimentalWhileLocalAnalysis, true},
+    };
+
+    CheckResult result = check(R"(
+        local function f(v: number?)
+            while const x = v do
+                local s = x
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("number", toString(requireTypeAtPosition({3, 26})));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "while_local_doesnt_visit_annotation_1")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalWhileLocalSyntax, true},
+        {FFlag::LuauExperimentalWhileLocalAnalysis, true},
+    };
+
+    // Prior this would assert as `y` was missing a refinement key.
+    CheckResult result = check(R"(
+        while local x: typeof(y) = nil :: any
+        end
+    )");
+
+    LUAU_REQUIRE_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "while_local_doesnt_visit_annotation_2")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalWhileLocalSyntax, true},
+        {FFlag::LuauExperimentalWhileLocalAnalysis, true},
+    };
+
+    // Prior this would assert as `y` was missing a refinement key.
+    CheckResult result = check(R"(
+        y = {1,2,3}
+        while local x: typeof(y) = {} do
+            print("hi")
+        end
+
+    )");
+
+    LUAU_REQUIRE_ERRORS(result);
 }
 
 TEST_SUITE_END();

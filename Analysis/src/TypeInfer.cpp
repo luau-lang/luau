@@ -2,8 +2,8 @@
 #include "Luau/TypeInfer.h"
 
 #include "Luau/ApplyTypeFunction.h"
-#include "Luau/Cancellation.h"
 #include "Luau/Common.h"
+#include "Luau/Error.h"
 #include "Luau/Instantiation.h"
 #include "Luau/ModuleResolver.h"
 #include "Luau/Normalize.h"
@@ -13,7 +13,6 @@
 #include "Luau/Substitution.h"
 #include "Luau/TimeTrace.h"
 #include "Luau/TopoSortStatements.h"
-#include "Luau/ToString.h"
 #include "Luau/ToString.h"
 #include "Luau/Type.h"
 #include "Luau/TypePack.h"
@@ -32,9 +31,12 @@ LUAU_FASTINTVARIABLE(LuauVisitRecursionLimit, 500)
 LUAU_FASTFLAG(LuauKnowsTheDataModel3)
 LUAU_FASTFLAGVARIABLE(DebugLuauFreezeDuringUnification)
 LUAU_FASTFLAG(LuauInstantiateInSubtyping)
-LUAU_FASTFLAG(LuauUseWorkspacePropToChooseSolver)
-
-LUAU_FASTFLAGVARIABLE(LuauReduceCheckBinaryExprStackPressure)
+LUAU_FASTFLAG(LuauExportValueSyntax)
+LUAU_FASTFLAG(LuauExportValueTypecheck)
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAGVARIABLE(LuauDoesCallErrorUnwrapsGroups)
+LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 
 namespace Luau
 {
@@ -63,7 +65,10 @@ void resetPrintLine()
 
 bool doesCallError(const AstExprCall* call)
 {
-    const AstExprGlobal* global = call->func->as<AstExprGlobal>();
+    // The callee may be wrapped in any number of grouping expressions, as in `(error)("oops")`.
+    const AstExpr* func = FFlag::LuauDoesCallErrorUnwrapsGroups ? unwrapGroup(call->func) : call->func;
+
+    const AstExprGlobal* global = func->as<AstExprGlobal>();
     if (!global)
         return false;
 
@@ -224,7 +229,7 @@ TypeChecker::TypeChecker(const ScopePtr& globalScope, ModuleResolver* resolver, 
     , anyTypePack(builtinTypes->anyTypePack)
     , neverTypePack(builtinTypes->neverTypePack)
     , uninhabitableTypePack(builtinTypes->uninhabitableTypePack)
-    , duplicateTypeAliases{{false, {}}}
+    , duplicateTypeAliases{}
 {
 }
 
@@ -247,10 +252,10 @@ ModulePtr TypeChecker::checkWithoutRecursionCheck(const SourceModule& module, Mo
     LUAU_TIMETRACE_ARGUMENT("module", module.name.c_str());
     LUAU_TIMETRACE_ARGUMENT("name", module.humanReadableName.c_str());
 
-    currentModule.reset(new Module);
+    currentModule = std::make_shared<Module>(std::make_shared<TypeArena>());
     currentModule->name = module.name;
     currentModule->humanReadableName = module.humanReadableName;
-    currentModule->internalTypes.owningModule = currentModule.get();
+    currentModule->internalTypes->owningModule = currentModule.get();
     currentModule->interfaceTypes.owningModule = currentModule.get();
     currentModule->type = module.type;
     currentModule->allocator = module.allocator;
@@ -258,7 +263,7 @@ ModulePtr TypeChecker::checkWithoutRecursionCheck(const SourceModule& module, Mo
     currentModule->root = module.root;
 
     iceHandler->moduleName = module.name;
-    normalizer.arena = &currentModule->internalTypes;
+    normalizer.arena = currentModule->internalTypes.get();
 
     unifierState.counters.recursionLimit = FInt::LuauTypeInferRecursionLimit;
     unifierState.counters.iterationLimit = unifierIterationLimit ? *unifierIterationLimit : FInt::LuauTypeInferIterationLimit;
@@ -288,6 +293,9 @@ ModulePtr TypeChecker::checkWithoutRecursionCheck(const SourceModule& module, Mo
         currentModule->cancelled = true;
     }
 
+    if (FFlag::LuauExportValueSyntax && FFlag::LuauExportValueTypecheck && !currentModule->timeout && !currentModule->cancelled)
+        synthesizeExportReturn(builtinTypes, NotNull{currentModule.get()});
+
     if (get<FreeTypePack>(follow(moduleScope->returnType)))
         moduleScope->returnType = addTypePack(TypePack{{}, std::nullopt});
     else
@@ -300,19 +308,16 @@ ModulePtr TypeChecker::checkWithoutRecursionCheck(const SourceModule& module, Mo
 
     prepareErrorsForDisplay(currentModule->errors);
 
-    // Clear the normalizer caches, since they contain types from the internal type surface
+    // Clear the normalizer caches, since they contain typeArguments from the internal type surface
     normalizer.clearCaches();
     normalizer.arena = nullptr;
 
-    if (FFlag::LuauUseWorkspacePropToChooseSolver)
-        currentModule->clonePublicInterface(builtinTypes, *iceHandler, SolverMode::Old);
-    else
-        currentModule->clonePublicInterface_DEPRECATED(builtinTypes, *iceHandler);
+    currentModule->clonePublicInterface(builtinTypes, *iceHandler, SolverMode::Old);
 
-    freeze(currentModule->internalTypes);
+    freeze(*currentModule->internalTypes);
     freeze(currentModule->interfaceTypes);
 
-    // Clear unifier cache since it's keyed off internal types that get deallocated
+    // Clear unifier cache since it's keyed off internal typeArguments that get deallocated
     // This avoids fake cross-module cache hits and keeps cache size at bay when typechecking large module graphs.
     unifierState.cachedUnify.clear();
     unifierState.cachedUnifyError.clear();
@@ -400,6 +405,11 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStat& program)
         // we don't think the type errors will be useful most of the time.
         currentModule->errors.resize(oldSize);
 
+        return ControlFlow::None;
+    }
+    else if (FFlag::DebugLuauUserDefinedClasses && program.is<AstStatClass>())
+    {
+        reportError(program.as<AstStatClass>()->location, GenericError{"class keyword is illegal here"});
         return ControlFlow::None;
     }
     else
@@ -542,7 +552,7 @@ ControlFlow TypeChecker::checkBlockWithoutRecursionCheck(const ScopePtr& scope, 
         // ```
         // These both call each other, so `f` will be ordered before `g`, so the call to `g`
         // is typechecked before `g` has had its body checked. For this reason, there's three
-        // types for each function: before its body is checked, during checking its body,
+        // typeArguments for each function: before its body is checked, during checking its body,
         // and after its body is checked.
         //
         // We currently treat the before-type and the during-type as the same,
@@ -554,7 +564,7 @@ ControlFlow TypeChecker::checkBlockWithoutRecursionCheck(const ScopePtr& scope, 
         // function g(x) return f(x) end
         // ```
         // The before-type of g is `(X)->Y...` but during type-checking of `f` we will
-        // unify that with `(number)->number`. The types end up being
+        // unify that with `(number)->number`. The typeArguments end up being
         // ```
         // function f<a>(x:a):a local x: number = g(37) return x end
         // function g(x:number):number return f(x) end
@@ -699,11 +709,51 @@ static std::optional<Predicate> tryGetTypeGuardPredicate(const AstExprBinary& ex
     return predicate;
 }
 
+WithPredicate<TypeId> TypeChecker::checkLocalBinding(
+    const ScopePtr& scope,
+    const ScopePtr& bindingScope,
+    AstLocal* local,
+    const WithPredicate<TypeId>& result,
+    std::optional<TypeId> expectedType
+)
+{
+    LUAU_ASSERT(FFlag::LuauExperimentalIfLocalAnalysis || FFlag::LuauExperimentalWhileLocalAnalysis);
+    LUAU_ASSERT(local);
+
+    TypeId lhs = nullptr;
+    if (expectedType)
+    {
+        lhs = *expectedType;
+        if (get<ErrorType>(follow(lhs)))
+            lhs = nullptr;
+    }
+
+    lhs = lhs ? lhs : isNonstrictMode() ? anyType : freshType(scope);
+    LUAU_ASSERT(lhs);
+
+    Unifier state = mkUnifier(scope, local->location);
+    state.ctx = CountMismatch::ExprListResult;
+    state.tryUnify(result.type, lhs);
+    reportErrors(state.errors);
+    state.log.commit();
+    bindingScope->bindings[local] = Binding{lhs, local->location};
+    return {lhs, {TruthyPredicate{Symbol{local}, local->location}}};
+}
+
 ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatIf& statement)
 {
-    WithPredicate<TypeId> result = checkExpr(scope, *statement.condition);
-
+    std::optional<TypeId> expectedType = std::nullopt;
+    if (FFlag::LuauExperimentalIfLocalAnalysis && statement.conditionLocal && statement.conditionLocal->annotation)
+        expectedType.emplace(resolveType(scope, *statement.conditionLocal->annotation));
+    WithPredicate<TypeId> result = checkExpr(scope, *statement.condition, expectedType);
     ScopePtr thenScope = childScope(scope, statement.thenbody->location);
+
+    if (FFlag::LuauExperimentalIfLocalAnalysis && statement.conditionLocal != nullptr)
+    {
+        WithPredicate<TypeId> bindingPred = checkLocalBinding(scope, thenScope, statement.conditionLocal, result, expectedType);
+        resolve(bindingPred.predicates, thenScope, true);
+    }
+
     resolve(result.predicates, thenScope, true);
 
     ScopePtr elseScope = childScope(scope, statement.elsebody ? statement.elsebody->location : statement.location);
@@ -746,9 +796,20 @@ ErrorVec TypeChecker::canUnify(TypePackId subTy, TypePackId superTy, const Scope
 
 ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatWhile& statement)
 {
-    WithPredicate<TypeId> result = checkExpr(scope, *statement.condition);
+    std::optional<TypeId> expectedType = std::nullopt;
+    if (FFlag::LuauExperimentalWhileLocalAnalysis && statement.conditionLocal && statement.conditionLocal->annotation)
+        expectedType.emplace(resolveType(scope, *statement.conditionLocal->annotation));
+
+    WithPredicate<TypeId> result = checkExpr(scope, *statement.condition, expectedType);
 
     ScopePtr whileScope = childScope(scope, statement.body->location);
+
+    if (FFlag::LuauExperimentalWhileLocalAnalysis && statement.conditionLocal != nullptr)
+    {
+        WithPredicate<TypeId> bindingPred = checkLocalBinding(scope, whileScope, statement.conditionLocal, result, expectedType);
+        resolve(bindingPred.predicates, whileScope, true);
+    }
+
     resolve(result.predicates, whileScope, true);
     check(whileScope, *statement.body);
 
@@ -846,7 +907,7 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatReturn& retur
         }
     }
 
-    Demoter demoter{&currentModule->internalTypes, builtinTypes};
+    Demoter demoter{currentModule->internalTypes.get(), builtinTypes};
     demoter.demote(expectedTypes);
 
     TypePackId retPack = checkExprList(scope, return_.location, return_.list, false, {}, expectedTypes).type;
@@ -874,12 +935,12 @@ ErrorVec TypeChecker::tryUnify_(Id subTy, Id superTy, const ScopePtr& scope, con
     Unifier state = mkUnifier(scope, location);
 
     if (FFlag::DebugLuauFreezeDuringUnification)
-        freeze(currentModule->internalTypes);
+        freeze(*currentModule->internalTypes);
 
     state.tryUnify(subTy, superTy);
 
     if (FFlag::DebugLuauFreezeDuringUnification)
-        unfreeze(currentModule->internalTypes);
+        unfreeze(*currentModule->internalTypes);
 
     if (state.errors.empty())
         state.log.commit();
@@ -1136,7 +1197,7 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatLocal& local)
                         scope->importedTypeBindings[name] = module->exportedTypeBindings;
                         scope->importedModules[name] = moduleInfo->name;
 
-                        // Imported types of requires that transitively refer to current module have to be replaced with 'any'
+                        // Imported typeArguments of requires that transitively refer to current module have to be replaced with 'any'
                         for (const auto& [location, path] : requireCycles)
                         {
                             if (!path.empty() && path.front() == moduleInfo->name)
@@ -1216,7 +1277,7 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatForIn& forin)
 
     // next is a function that takes Table<K, V> and an optional index of type K
     //      next<K, V>(t: Table<K, V>, index: K | nil) -> (K?, V)
-    // however, pairs and ipairs are quite messy, but they both share the same types
+    // however, pairs and ipairs are quite messy, but they both share the same typeArguments
     // pairs returns 'next, t, nil', thus the type would be
     //      pairs<K, V>(t: Table<K, V>) -> ((Table<K, V>, K | nil) -> (K?, V), Table<K, V>, K | nil)
     // ipairs returns 'next, t, 0', thus ipairs will also share the same type as pairs, except K = number
@@ -1267,7 +1328,7 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatForIn& forin)
     {
         // if __iter metamethod is present, it will be called and the results are going to be called as if they are functions
         // TODO: this needs to typecheck all returned values by __iter as if they were for loop arguments
-        // the structure of the function makes it difficult to do this especially since we don't have actual expressions, only types
+        // the structure of the function makes it difficult to do this especially since we don't have actual expressions, only typeArguments
         for (TypeId var : varTypes)
             unify(anyType, var, scope, forin.location);
 
@@ -1318,7 +1379,7 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatForIn& forin)
         if (firstValue->is<AstExprCall>())
         {
             // Extract the remaining return values of the call
-            // and check them against the parameter types of the iterator function.
+            // and check them against the parameter typeArguments of the iterator function.
             auto [types, tail] = flatten(callRetPack);
 
             if (!types.empty())
@@ -1353,7 +1414,9 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatForIn& forin)
 
         Position start = firstValue->location.begin;
         Position end = values[forin.values.size - 1]->location.end;
-        AstExprCall exprCall{Location(start, end), firstValue, arguments, /* self= */ false, Location()};
+        AstExprCall exprCall{
+            Location(start, end), firstValue, arguments, /* self= */ false, /* tableCall= */ false, AstArray<AstTypeOrPack>{}, Location()
+        };
 
         retPack = checkExprPack(scope, exprCall).type;
     }
@@ -1450,7 +1513,7 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, TypeId ty, const ScopePtr&
 
         checkFunctionBody(funScope, ty, *function.func);
 
-        InplaceDemoter demoter{funScope->level, &currentModule->internalTypes};
+        InplaceDemoter demoter{funScope->level, currentModule->internalTypes.get()};
         demoter.traverse(ty);
 
         if (ttv && ttv->state != TableState::Sealed)
@@ -1533,8 +1596,8 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatTypeAlias& ty
     if (auto ttv = getMutable<TableType>(follow(ty)))
     {
         // If the table is already named and we want to rename the type function, we have to bind new alias to a copy
-        // Additionally, we can't modify types that come from other modules
-        if (ttv->name || follow(ty)->owningArena != &currentModule->internalTypes)
+        // Additionally, we can't modify typeArguments that come from other modules
+        if (ttv->name || follow(ty)->owningArena != currentModule->internalTypes.get())
         {
             bool sameTys = std::equal(
                 ttv->instantiatedTypeParams.begin(),
@@ -1590,8 +1653,8 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatTypeAlias& ty
     }
     else if (auto mtv = getMutable<MetatableType>(follow(ty)))
     {
-        // We can't modify types that come from other modules
-        if (follow(ty)->owningArena == &currentModule->internalTypes)
+        // We can't modify typeArguments that come from other modules
+        if (follow(ty)->owningArena == currentModule->internalTypes.get())
             mtv->syntheticName = name;
     }
 
@@ -1690,7 +1753,7 @@ void TypeChecker::prototype(const ScopePtr& scope, const AstStatDeclareExternTyp
             return;
         }
 
-        // We don't have generic extern types, so this assertion _should_ never be hit.
+        // We don't have generic extern typeArguments, so this assertion _should_ never be hit.
         LUAU_ASSERT(lookupType->typeParams.size() == 0 && lookupType->typePackParams.size() == 0);
         superTy = lookupType->type;
 
@@ -1749,7 +1812,7 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatDeclareExtern
         bool assignToMetatable = isMetamethod(propName);
         Luau::ExternType::Props& assignTo = assignToMetatable ? metatable->props : etv->props;
 
-        // Function types always take 'self', but this isn't reflected in the
+        // Function typeArguments always take 'self', but this isn't reflected in the
         // parsed annotation. Add it here.
         if (prop.isMethod)
         {
@@ -1780,7 +1843,7 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatDeclareExtern
             TypeId currentTy = prop.type_DEPRECATED();
 
             // We special-case this logic to keep the intersection flat; otherwise we
-            // would create a ton of nested intersection types.
+            // would create a ton of nested intersection typeArguments.
             if (const IntersectionType* itv = get<IntersectionType>(currentTy))
             {
                 std::vector<TypeId> options = itv->parts;
@@ -1854,6 +1917,13 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatDeclareFuncti
     for (const auto& el : global.paramNames)
         ftv->argNames.push_back(FunctionArgument{el.first.value, el.second});
 
+    AstAttr* deprecatedAttr = global.getAttribute(AstAttr::Type::Deprecated);
+    ftv->isDeprecatedFunction = deprecatedAttr != nullptr;
+    if (deprecatedAttr)
+    {
+        ftv->deprecatedInfo = std::make_shared<AstAttr::DeprecatedInfo>(deprecatedAttr->deprecatedInfo());
+    }
+
     Name fnName(global.name.value);
 
     currentModule->declaredGlobals[fnName] = fnType;
@@ -1912,7 +1982,7 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
     else if (auto a = expr.as<AstExprUnary>())
         result = checkExpr(scope, *a);
     else if (auto a = expr.as<AstExprBinary>())
-        result = FFlag::LuauReduceCheckBinaryExprStackPressure ? checkExpr(scope, *a, expectedType) : checkExpr_DEPRECATED(scope, *a, expectedType);
+        result = checkExpr(scope, *a, expectedType);
     else if (auto a = expr.as<AstExprTypeAssertion>())
         result = checkExpr(scope, *a);
     else if (auto a = expr.as<AstExprError>())
@@ -1920,6 +1990,8 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
     else if (auto a = expr.as<AstExprIfElse>())
         result = checkExpr(scope, *a, expectedType);
     else if (auto a = expr.as<AstExprInterpString>())
+        result = checkExpr(scope, *a);
+    else if (auto a = expr.as<AstExprInstantiate>())
         result = checkExpr(scope, *a);
     else
         ice("Unhandled AstExpr?");
@@ -2002,7 +2074,7 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
     {
         return {pack->head.empty() ? nilType : pack->head[0], std::move(result.predicates)};
     }
-    else if (const FreeTypePack* ftp = get<FreeTypePack>(retPack))
+    else if (get<FreeTypePack>(retPack))
     {
         TypeId head = freshType(scope->level);
         TypePackId pack = addTypePack(TypePackVar{TypePack{{head}, freshTypePack(scope->level)}});
@@ -2041,7 +2113,7 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
 std::optional<TypeId> TypeChecker::findTablePropertyRespectingMeta(TypeId lhsType, Name name, const Location& location, bool addErrors)
 {
     ErrorVec errors;
-    auto result = Luau::findTablePropertyRespectingMeta(builtinTypes, errors, lhsType, name, location);
+    auto result = Luau::findTablePropertyRespectingMeta(builtinTypes, errors, lhsType, name, location, /* useNewSolver */ false);
     if (addErrors)
         reportErrors(errors);
     return result;
@@ -2152,7 +2224,7 @@ std::optional<TypeId> TypeChecker::getIndexTypeFromTypeImpl(
         {
             RecursionLimiter _rl("TypeInfer::UnionType", &recursionCount, FInt::LuauTypeInferRecursionLimit);
 
-            // Not needed when we normalize types.
+            // Not needed when we normalize typeArguments.
             if (get<AnyType>(follow(t)))
                 return t;
 
@@ -2308,7 +2380,7 @@ TypeId TypeChecker::checkExprTable(
 
         auto [keyType, valueType] = fieldTypes[i];
 
-        if (item.kind == AstExprTable::Item::List)
+        if (item.kind == AstExprTable::Item::Kind::List)
         {
             if (expectedTable && !indexer)
                 indexer = expectedTable->indexer;
@@ -2321,7 +2393,7 @@ TypeId TypeChecker::checkExprTable(
             else
                 indexer = TableIndexer{numberType, anyIfNonstrict(valueType)};
         }
-        else if (item.kind == AstExprTable::Item::Record || item.kind == AstExprTable::Item::General)
+        else if (item.kind == AstExprTable::Item::Kind::Record || item.kind == AstExprTable::Item::Kind::General)
         {
             if (auto key = k->as<AstExprConstantString>())
             {
@@ -2419,12 +2491,12 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
         std::optional<TypeId> expectedResultType;
         bool isIndexedItem = false;
 
-        if (item.kind == AstExprTable::Item::List)
+        if (item.kind == AstExprTable::Item::Kind::List)
         {
             expectedResultType = expectedIndexResultType;
             isIndexedItem = true;
         }
-        else if (item.kind == AstExprTable::Item::Record || item.kind == AstExprTable::Item::General)
+        else if (item.kind == AstExprTable::Item::Kind::Record || item.kind == AstExprTable::Item::Kind::General)
         {
             if (auto key = item.key->as<AstExprConstantString>())
             {
@@ -2481,9 +2553,9 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
 
     switch (expr.op)
     {
-    case AstExprUnary::Not:
+    case AstExprUnary::Op::Not:
         return {booleanType, {NotPredicate{std::move(result.predicates)}}};
-    case AstExprUnary::Minus:
+    case AstExprUnary::Op::Minus:
     {
         const bool operandIsAny = get<AnyType>(operandType) || get<ErrorType>(operandType) || get<NeverType>(operandType);
 
@@ -2522,7 +2594,7 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
         reportErrors(tryUnify(operandType, numberType, scope, expr.location));
         return WithPredicate{numberType};
     }
-    case AstExprUnary::Len:
+    case AstExprUnary::Op::Len:
     {
         tablify(operandType);
 
@@ -2532,7 +2604,7 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
         if (get<AnyType>(operandType) || get<ErrorType>(operandType) || get<NeverType>(operandType))
             return WithPredicate{numberType};
 
-        DenseHashSet<TypeId> seen{nullptr};
+        DenseHashSet<TypeId> seen;
 
         if (typeCouldHaveMetatable(operandType))
         {
@@ -2638,12 +2710,12 @@ static std::optional<std::string> getIdentifierOfBaseVar(AstExpr* node)
     return std::nullopt;
 }
 
-/** Return true if comparison between the types a and b should be permitted with
+/** Return true if comparison between the typeArguments a and b should be permitted with
  * the == or ~= operators.
  *
- * Two types are considered eligible for equality testing if it is possible for
+ * Two typeArguments are considered eligible for equality testing if it is possible for
  * the test to ever succeed.  In other words, we test to see whether the two
- * types have any overlap at all.
+ * typeArguments have any overlap at all.
  *
  * In order to make things work smoothly with the greedy solver, this function
  * exempts any and FreeTypes from this requirement.
@@ -2731,7 +2803,7 @@ TypeId TypeChecker::checkRelationalOperation(
     const bool lhsIsAny = get<AnyType>(lhsType) || get<ErrorType>(lhsType) || get<NeverType>(lhsType);
 
     // Peephole check for `cond and a or b -> type(a)|type(b)`
-    // TODO: Kill this when singleton types arrive. :(
+    // TODO: Kill this when singleton typeArguments arrive. :(
     if (AstExprBinary* subexp = expr.left->as<AstExprBinary>())
     {
         if (expr.op == AstExprBinary::Or && subexp->op == AstExprBinary::And)
@@ -2771,9 +2843,9 @@ TypeId TypeChecker::checkRelationalOperation(
             // Unless either type is free or any, an equality comparison is only
             // valid when the intersection of the two operands is non-empty.
             //
-            // eg it is okay to compare string? == number? because the two types
+            // eg it is okay to compare string? == number? because the two typeArguments
             // have nil in common, but string == number is not allowed.
-            std::optional<bool> eqTestResult = areEqComparable(NotNull{&currentModule->internalTypes}, NotNull{&normalizer}, lhsType, rhsType);
+            std::optional<bool> eqTestResult = areEqComparable(NotNull{currentModule->internalTypes.get()}, NotNull{&normalizer}, lhsType, rhsType);
             if (!eqTestResult)
             {
                 reportErrorCodeTooComplex(expr.location);
@@ -2955,7 +3027,7 @@ TypeId TypeChecker::checkRelationalOperation(
             if (get<FreeType>(lhsType))
                 return unionOfTypes(addType(UnionType{{nilType, singletonType(false)}}), rhsType, scope, expr.location, false);
 
-            auto [oty, notNever] = pickTypesFromSense(lhsType, false, neverType); // Filter out falsy types
+            auto [oty, notNever] = pickTypesFromSense(lhsType, false, neverType); // Filter out falsy typeArguments
 
             if (notNever)
             {
@@ -2981,7 +3053,7 @@ TypeId TypeChecker::checkRelationalOperation(
         }
         else
         {
-            auto [oty, notNever] = pickTypesFromSense(lhsType, true, neverType); // Filter out truthy types
+            auto [oty, notNever] = pickTypesFromSense(lhsType, true, neverType); // Filter out truthy typeArguments
 
             if (notNever)
             {
@@ -3079,7 +3151,7 @@ TypeId TypeChecker::checkBinaryOperation(
             if (hasErrors)
             {
                 // If there are unification errors, the return type may still be unknown
-                // so we loosen the argument types to see if that helps.
+                // so we loosen the argument typeArguments to see if that helps.
                 TypePackId fallbackArguments = freshTypePack(scope);
                 TypeId fallbackFunctionType = addType(FunctionType(scope->level, fallbackArguments, retTypePack));
                 state.errors.clear();
@@ -3203,64 +3275,7 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
     }
     else
     {
-        // Expected types are not useful for other binary operators.
-        WithPredicate<TypeId> lhs = checkExpr(scope, *expr.left);
-        WithPredicate<TypeId> rhs = checkExpr(scope, *expr.right);
-
-        // Intentionally discarding predicates with other operators.
-        return WithPredicate{checkBinaryOperation(scope, expr, lhs.type, rhs.type, lhs.predicates)};
-    }
-}
-
-WithPredicate<TypeId> TypeChecker::checkExpr_DEPRECATED(const ScopePtr& scope, const AstExprBinary& expr, std::optional<TypeId> expectedType)
-{
-    if (expr.op == AstExprBinary::And)
-    {
-        auto [lhsTy, lhsPredicates] = checkExpr(scope, *expr.left, expectedType);
-
-        ScopePtr innerScope = childScope(scope, expr.location);
-        resolve(lhsPredicates, innerScope, true);
-
-        auto [rhsTy, rhsPredicates] = checkExpr(innerScope, *expr.right, expectedType);
-
-        return {checkBinaryOperation(scope, expr, lhsTy, rhsTy), {AndPredicate{std::move(lhsPredicates), std::move(rhsPredicates)}}};
-    }
-    else if (expr.op == AstExprBinary::Or)
-    {
-        auto [lhsTy, lhsPredicates] = checkExpr(scope, *expr.left, expectedType);
-
-        ScopePtr innerScope = childScope(scope, expr.location);
-        resolve(lhsPredicates, innerScope, false);
-
-        auto [rhsTy, rhsPredicates] = checkExpr(innerScope, *expr.right, expectedType);
-
-        // Because of C++, I'm not sure if lhsPredicates was not moved out by the time we call checkBinaryOperation.
-        TypeId result = checkBinaryOperation(scope, expr, lhsTy, rhsTy, lhsPredicates);
-        return {result, {OrPredicate{std::move(lhsPredicates), std::move(rhsPredicates)}}};
-    }
-    else if (expr.op == AstExprBinary::CompareEq || expr.op == AstExprBinary::CompareNe)
-    {
-        // For these, passing expectedType is worse than simply forcing them, because their implementation
-        // may inadvertently check if expectedTypes exist first and use it, instead of forceSingleton first.
-        WithPredicate<TypeId> lhs = checkExpr(scope, *expr.left, std::nullopt, /*forceSingleton=*/true);
-        WithPredicate<TypeId> rhs = checkExpr(scope, *expr.right, std::nullopt, /*forceSingleton=*/true);
-        if (auto predicate = tryGetTypeGuardPredicate(expr))
-            return {booleanType, {std::move(*predicate)}};
-
-        PredicateVec predicates;
-        if (auto lvalue = tryGetLValue(*expr.left))
-            predicates.push_back(EqPredicate{std::move(*lvalue), rhs.type, expr.location});
-        if (auto lvalue = tryGetLValue(*expr.right))
-            predicates.push_back(EqPredicate{std::move(*lvalue), lhs.type, expr.location});
-
-        if (!predicates.empty() && expr.op == AstExprBinary::CompareNe)
-            predicates = {NotPredicate{std::move(predicates)}};
-
-        return {checkBinaryOperation(scope, expr, lhs.type, rhs.type), std::move(predicates)};
-    }
-    else
-    {
-        // Expected types are not useful for other binary operators.
+        // Expected typeArguments are not useful for other binary operators.
         WithPredicate<TypeId> lhs = checkExpr(scope, *expr.left);
         WithPredicate<TypeId> rhs = checkExpr(scope, *expr.right);
 
@@ -3301,9 +3316,18 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
 
 WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExprIfElse& expr, std::optional<TypeId> expectedType)
 {
-    WithPredicate<TypeId> result = checkExpr(scope, *expr.condition);
+    std::optional<TypeId> bindingExpectedType = std::nullopt;
+    if (FFlag::LuauExperimentalIfLocalAnalysis && expr.conditionLocal && expr.conditionLocal->annotation)
+        bindingExpectedType.emplace(resolveType(scope, *expr.conditionLocal->annotation));
+
+    WithPredicate<TypeId> result = checkExpr(scope, *expr.condition, bindingExpectedType);
 
     ScopePtr trueScope = childScope(scope, expr.trueExpr->location);
+    if (FFlag::LuauExperimentalIfLocalAnalysis && expr.conditionLocal != nullptr)
+    {
+        WithPredicate<TypeId> bindingPred = checkLocalBinding(scope, trueScope, expr.conditionLocal, result, bindingExpectedType);
+        resolve(bindingPred.predicates, trueScope, true);
+    }
     resolve(result.predicates, trueScope, true);
     WithPredicate<TypeId> trueType = checkExpr(trueScope, *expr.trueExpr, expectedType);
 
@@ -3327,6 +3351,137 @@ WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExp
 
     return WithPredicate{stringType};
 }
+
+WithPredicate<TypeId> TypeChecker::checkExpr(const ScopePtr& scope, const AstExprInstantiate& explicitTypeInstantiation)
+{
+    WithPredicate<TypeId> baseType = checkExpr(scope, *explicitTypeInstantiation.expr);
+
+    return WithPredicate{instantiateTypeParameters(
+        scope, baseType.type, explicitTypeInstantiation.typeArguments, explicitTypeInstantiation.expr, explicitTypeInstantiation.expr->location
+    )};
+}
+
+TypeId TypeChecker::instantiateTypeParameters(
+    const ScopePtr& scope,
+    TypeId baseType,
+    const AstArray<AstTypeOrPack>& explicitTypes,
+    const AstExpr* functionExpr,
+    const Location& location
+)
+{
+    baseType = follow(baseType);
+    const FunctionType* functionType = get<FunctionType>(baseType);
+
+    if (!functionType)
+    {
+        InstantiateGenericsOnNonFunction::InterestingEdgeCase interestingEdgeCase = InstantiateGenericsOnNonFunction::InterestingEdgeCase::None;
+
+        if (get<IntersectionType>(baseType))
+        {
+            interestingEdgeCase = InstantiateGenericsOnNonFunction::InterestingEdgeCase::Intersection;
+        }
+        else if (const MetatableType* mttv = get<MetatableType>(baseType))
+        {
+            if (getIndexTypeFromType(scope, mttv->metatable, "__call", location, /* addErrors= */ false).has_value())
+            {
+                interestingEdgeCase = InstantiateGenericsOnNonFunction::InterestingEdgeCase::MetatableCall;
+            }
+        }
+
+        reportError(
+            location,
+            InstantiateGenericsOnNonFunction{
+                interestingEdgeCase,
+            }
+        );
+
+        return baseType;
+    }
+
+    ScopePtr aliasScope = childScope(scope, location);
+    aliasScope->level = scope->level.incr();
+
+    std::vector<TypeId> typeParams;
+    typeParams.reserve(functionType->generics.size());
+    for (size_t i = 0; i < functionType->generics.size(); ++i)
+    {
+        typeParams.push_back(freshType(scope));
+    }
+
+    auto typeParamsIter = typeParams.begin();
+
+    std::vector<TypePackId> typePackParams;
+    typePackParams.reserve(functionType->genericPacks.size());
+    for (size_t i = 0; i < functionType->genericPacks.size(); ++i)
+    {
+        typePackParams.push_back(freshTypePack(scope));
+    }
+
+    auto typePackParamsIter = typePackParams.begin();
+
+    size_t typeParamCount = 0;
+    size_t typePackParamCount = 0;
+
+    for (const AstTypeOrPack& typeOrPack : explicitTypes)
+    {
+        if (typeOrPack.type)
+        {
+            ++typeParamCount;
+
+            if (typeParamsIter == typeParams.end())
+            {
+                continue;
+            }
+
+            *typeParamsIter++ = resolveType(scope, *typeOrPack.type);
+        }
+        else
+        {
+            LUAU_ASSERT(typeOrPack.typePack);
+            ++typePackParamCount;
+
+            if (typePackParamsIter == typePackParams.end())
+            {
+                continue;
+            }
+
+            *typePackParamsIter++ = resolveTypePack(scope, *typeOrPack.typePack);
+        }
+    }
+
+    if (typeParamCount > functionType->generics.size() || typePackParamCount > functionType->genericPacks.size())
+    {
+        reportError(
+            location,
+            TypeInstantiationCountMismatch{
+                getFunctionNameAsString(*functionExpr),
+                baseType,
+                typeParamCount,
+                functionType->generics.size(),
+                typePackParamCount,
+                functionType->genericPacks.size()
+            }
+        );
+    }
+
+    TypeFun baseFun;
+    baseFun.type = baseType;
+
+    baseFun.typeParams.reserve(functionType->generics.size());
+    for (TypeId genericId : functionType->generics)
+    {
+        baseFun.typeParams.push_back({genericId, std::nullopt});
+    }
+
+    baseFun.typePackParams.reserve(functionType->genericPacks.size());
+    for (TypePackId genericPackId : functionType->genericPacks)
+    {
+        baseFun.typePackParams.push_back({genericPackId, std::nullopt});
+    }
+
+    return instantiateTypeFun(scope, baseFun, typeParams, typePackParams, location);
+}
+
 
 TypeId TypeChecker::checkLValue(const ScopePtr& scope, const AstExpr& expr, ValueContext ctx)
 {
@@ -3549,7 +3704,7 @@ TypeId TypeChecker::checkLValueBinding(const ScopePtr& scope, const AstExprIndex
             }
         }
 
-        if (const ExternType* exprExternType = get<ExternType>(exprType))
+        if (get<ExternType>(exprType))
         {
             if (isNonstrictMode())
                 return unknownType;
@@ -3614,7 +3769,7 @@ TypeId TypeChecker::checkLValueBinding(const ScopePtr& scope, const AstExprIndex
 
         if (value)
         {
-            DenseHashSet<TypeId> propTypes{{}};
+            DenseHashSet<TypeId> propTypes;
 
             for (auto table : tableTypes)
             {
@@ -3655,7 +3810,7 @@ TypeId TypeChecker::checkLValueBinding(const ScopePtr& scope, const AstExprIndex
             }
         }
 
-        DenseHashSet<TypeId> resultTypes{{}};
+        DenseHashSet<TypeId> resultTypes;
 
         for (auto table : tableTypes)
         {
@@ -3780,13 +3935,13 @@ TypeId TypeChecker::checkFunctionName(const ScopePtr& scope, AstExpr& funName, T
 // This returns a pair `[funType, funScope]` where
 // - funType is the prototype type of the function
 // - funScope is the scope for the function, which is a child scope with bindings added for
-//   parameters (and generic types if there were explicit generic annotations).
+//   parameters (and generic typeArguments if there were explicit generic annotations).
 //
-// The function type is a prototype, in that it may be missing some generic types which
+// The function type is a prototype, in that it may be missing some generic typeArguments which
 // can only be inferred from type inference after typechecking the function body.
 // For example the function `function id(x) return x end` has prototype
 // `(X) -> Y...`, but after typechecking the body, we cam unify `Y...` with `X`
-// to get type `(X) -> X`, then we quantify the free types to get the final
+// to get type `(X) -> X`, then we quantify the free typeArguments to get the final
 // generic type `<a>(a) -> a`.
 std::pair<TypeId, ScopePtr> TypeChecker::checkFunctionSignature(
     const ScopePtr& scope,
@@ -3811,7 +3966,7 @@ std::pair<TypeId, ScopePtr> TypeChecker::checkFunctionSignature(
         }
         else if (auto utv = get<UnionType>(follow(*expectedType)))
         {
-            // Look for function type in a union. Other types can be ignored since current expression is a function
+            // Look for function type in a union. Other typeArguments can be ignored since current expression is a function
             for (auto option : utv)
             {
                 if (auto ftv = get<FunctionType>(follow(option)))
@@ -3822,7 +3977,7 @@ std::pair<TypeId, ScopePtr> TypeChecker::checkFunctionSignature(
                     }
                     else
                     {
-                        // Do not infer argument types when multiple overloads are expected
+                        // Do not infer argument typeArguments when multiple overloads are expected
                         expectedFunctionType = nullptr;
                         break;
                     }
@@ -3989,6 +4144,13 @@ std::pair<TypeId, ScopePtr> TypeChecker::checkFunctionSignature(
     for (AstLocal* local : expr.args)
         ftv->argNames.push_back(FunctionArgument{local->name.value, local->location});
 
+    AstAttr* deprecatedAttr = expr.getAttribute(AstAttr::Type::Deprecated);
+    ftv->isDeprecatedFunction = deprecatedAttr != nullptr;
+    if (deprecatedAttr)
+    {
+        ftv->deprecatedInfo = std::make_shared<AstAttr::DeprecatedInfo>(deprecatedAttr->deprecatedInfo());
+    }
+
     return std::make_pair(funTy, funScope);
 }
 
@@ -4127,12 +4289,14 @@ void TypeChecker::checkArgumentList(
             namePath = *path;
 
         auto [minParams, optMaxParams] = getParameterExtents(&state.log, paramPack);
-        state.reportError(TypeError{
-            location,
-            CountMismatch{
-                minParams, optMaxParams, std::distance(begin(argPack), end(argPack)), CountMismatch::Context::Arg, false, std::move(namePath)
+        state.reportError(
+            TypeError{
+                location,
+                CountMismatch{
+                    minParams, optMaxParams, std::distance(begin(argPack), end(argPack)), CountMismatch::Context::Arg, false, std::move(namePath)
+                }
             }
-        });
+        );
     };
 
     while (true)
@@ -4180,7 +4344,7 @@ void TypeChecker::checkArgumentList(
                 TypePackId tail = *argIter.tail();
                 if (state.log.getMutable<ErrorTypePack>(tail))
                 {
-                    // Unify remaining parameters so we don't leave any free-types hanging around.
+                    // Unify remaining parameters so we don't leave any free-typeArguments hanging around.
                     while (paramIter != endIter)
                     {
                         state.tryUnify(errorRecoveryType(anyType), *paramIter);
@@ -4249,10 +4413,12 @@ void TypeChecker::checkArgumentList(
                     if (std::optional<std::string> path = getFunctionNameAsString(funName))
                         namePath = *path;
 
-                    state.reportError(TypeError{
-                        funName.location,
-                        CountMismatch{minParams, optMaxParams, paramIndex, CountMismatch::Context::Arg, isVariadic, std::move(namePath)}
-                    });
+                    state.reportError(
+                        TypeError{
+                            funName.location,
+                            CountMismatch{minParams, optMaxParams, paramIndex, CountMismatch::Context::Arg, isVariadic, std::move(namePath)}
+                        }
+                    );
                     return;
                 }
                 ++paramIter;
@@ -4315,7 +4481,7 @@ void TypeChecker::checkArgumentList(
             {
                 loopCount = 0;
 
-                // Create a type pack out of the remaining argument types
+                // Create a type pack out of the remaining argument typeArguments
                 // and unify it with the tail.
                 std::vector<TypeId> rest;
                 rest.reserve(std::distance(argIter, endIter));
@@ -4362,9 +4528,9 @@ WithPredicate<TypePackId> TypeChecker::checkExprPackHelper(const ScopePtr& scope
 {
     // evaluate type of function
     // decompose an intersection into its component overloads
-    // Compute types of parameters
+    // Compute typeArguments of parameters
     // For each overload
-    //     Compare parameter and argument types
+    //     Compare parameter and argument typeArguments
     //     Report any errors (also speculate dot vs colon warnings!)
     //     Return the resulting return type (even if there are errors)
     // If there are no matching overloads, unify with (a...) -> (b...) and return b...
@@ -4385,7 +4551,11 @@ WithPredicate<TypePackId> TypeChecker::checkExprPackHelper(const ScopePtr& scope
         if (std::optional<TypeId> propTy = getIndexTypeFromType(scope, selfType, indexExpr->index.value, expr.location, /* addErrors= */ true))
         {
             functionType = *propTy;
-            actualFunctionType = instantiate(scope, functionType, expr.func->location);
+            actualFunctionType = instantiate(
+                scope,
+                expr.typeArguments.size ? instantiateTypeParameters(scope, functionType, expr.typeArguments, expr.func, expr.location) : functionType,
+                expr.func->location
+            );
         }
         else
         {
@@ -4532,7 +4702,7 @@ std::vector<std::optional<TypeId>> TypeChecker::getExpectedTypesForCall(const st
         }
     }
 
-    Demoter demoter{&currentModule->internalTypes, builtinTypes};
+    Demoter demoter{currentModule->internalTypes.get(), builtinTypes};
     demoter.demote(expectedTypes);
 
     return expectedTypes;
@@ -4575,7 +4745,7 @@ std::unique_ptr<WithPredicate<TypePackId>> TypeChecker::checkCallOverload(
     if (get<NeverType>(fn))
         return std::make_unique<WithPredicate<TypePackId>>(uninhabitableTypePack);
 
-    if (auto ftv = get<FreeType>(fn))
+    if (get<FreeType>(fn))
     {
         // fn is one of the overloads of actualFunctionType, which
         // has been instantiated, so is a monotype. We can therefore
@@ -4639,7 +4809,7 @@ std::unique_ptr<WithPredicate<TypePackId>> TypeChecker::checkCallOverload(
 
     Unifier state = mkUnifier(scope, expr.location);
 
-    // Unify return types
+    // Unify return typeArguments
     checkArgumentList(scope, *expr.func, state, retPack, ftv->retTypes, /*argLocations*/ {});
     if (!state.errors.empty())
     {
@@ -4669,12 +4839,14 @@ std::unique_ptr<WithPredicate<TypePackId>> TypeChecker::checkCallOverload(
         else
             overloadsThatDont.push_back(fn);
 
-        errors.push_back(OverloadErrorEntry{
-            std::move(state.log),
-            std::move(state.errors),
-            args->head,
-            ftv,
-        });
+        errors.push_back(
+            OverloadErrorEntry{
+                std::move(state.log),
+                std::move(state.errors),
+                args->head,
+                ftv,
+            }
+        );
     }
     else
     {
@@ -4824,7 +4996,7 @@ void TypeChecker::reportOverloadResolutionError(
         TypeId overload = follow(overloadTypes[i]);
         Unifier state = mkUnifier(scope, expr.location);
 
-        // Unify return types
+        // Unify return typeArguments
         if (const FunctionType* ftv = get<FunctionType>(overload))
         {
             checkArgumentList(scope, *expr.func, state, retPack, ftv->retTypes, {});
@@ -4857,7 +5029,7 @@ WithPredicate<TypePackId> TypeChecker::checkExprList(
     const Location& location,
     const AstArray<AstExpr*>& exprs,
     bool substituteFreeForNil,
-    const std::vector<bool>& instantiateGenerics,
+    const std::vector<bool>& annotatedTypeArguments,
     const std::vector<std::optional<TypeId>>& expectedTypes
 )
 {
@@ -4928,7 +5100,7 @@ WithPredicate<TypePackId> TypeChecker::checkExprList(
 
             if (!FFlag::LuauInstantiateInSubtyping)
             {
-                if (instantiateGenerics.size() > i && instantiateGenerics[i])
+                if (annotatedTypeArguments.size() > i && annotatedTypeArguments[i])
                     actualType = instantiate(scope, actualType, expr->location);
             }
 
@@ -5151,7 +5323,7 @@ TypeId TypeChecker::instantiate(const ScopePtr& scope, TypeId ty, Location locat
 
     std::optional<TypeId> instantiated;
 
-    reusableInstantiation.resetState(log, &currentModule->internalTypes, builtinTypes, scope->level, /*scope*/ nullptr);
+    reusableInstantiation.resetState(log, currentModule->internalTypes.get(), builtinTypes, scope->level, /*scope*/ nullptr);
 
     if (instantiationChildLimit)
         reusableInstantiation.childLimit = *instantiationChildLimit;
@@ -5169,7 +5341,7 @@ TypeId TypeChecker::instantiate(const ScopePtr& scope, TypeId ty, Location locat
 
 TypeId TypeChecker::anyify(const ScopePtr& scope, TypeId ty, Location location)
 {
-    Anyification anyification{&currentModule->internalTypes, scope, builtinTypes, iceHandler, anyType, anyTypePack};
+    Anyification anyification{currentModule->internalTypes.get(), scope, builtinTypes, iceHandler, anyType, anyTypePack};
     std::optional<TypeId> any = anyification.substitute(ty);
     if (anyification.normalizationTooComplex)
         reportError(location, NormalizationTooComplex{});
@@ -5184,7 +5356,7 @@ TypeId TypeChecker::anyify(const ScopePtr& scope, TypeId ty, Location location)
 
 TypePackId TypeChecker::anyify(const ScopePtr& scope, TypePackId ty, Location location)
 {
-    Anyification anyification{&currentModule->internalTypes, scope, builtinTypes, iceHandler, anyType, anyTypePack};
+    Anyification anyification{currentModule->internalTypes.get(), scope, builtinTypes, iceHandler, anyType, anyTypePack};
     std::optional<TypePackId> any = anyification.substitute(ty);
     if (any.has_value())
         return *any;
@@ -5391,7 +5563,7 @@ TypeId TypeChecker::freshType(const ScopePtr& scope)
 
 TypeId TypeChecker::freshType(TypeLevel level)
 {
-    return currentModule->internalTypes.freshType(builtinTypes, level);
+    return currentModule->internalTypes->freshType(builtinTypes, level);
 }
 
 TypeId TypeChecker::singletonType(bool value)
@@ -5401,8 +5573,8 @@ TypeId TypeChecker::singletonType(bool value)
 
 TypeId TypeChecker::singletonType(std::string value)
 {
-    // TODO: cache singleton types
-    return currentModule->internalTypes.addType(Type(SingletonType(StringSingleton{std::move(value)})));
+    // TODO: cache singleton typeArguments
+    return currentModule->internalTypes->addType(Type(SingletonType(StringSingleton{std::move(value)})));
 }
 
 TypeId TypeChecker::errorRecoveryType(const ScopePtr& scope)
@@ -5471,12 +5643,12 @@ std::pair<std::optional<TypeId>, bool> TypeChecker::pickTypesFromSense(TypeId ty
 
 TypeId TypeChecker::addTV(Type&& tv)
 {
-    return currentModule->internalTypes.addType(std::move(tv));
+    return currentModule->internalTypes->addType(std::move(tv));
 }
 
 TypePackId TypeChecker::addTypePack(TypePackVar&& tv)
 {
-    return currentModule->internalTypes.addTypePack(std::move(tv));
+    return currentModule->internalTypes->addTypePack(std::move(tv));
 }
 
 TypePackId TypeChecker::addTypePack(TypePack&& tp)
@@ -5621,7 +5793,7 @@ TypeId TypeChecker::resolveTypeWorker(const ScopePtr& scope, const AstType& anno
                 if (typePackParams.empty() && !extraTypes.empty())
                     typePackParams.push_back(addTypePack(extraTypes));
 
-                // If we need more regular types, we can use single element type packs to fill those in
+                // If we need more regular typeArguments, we can use single element type packs to fill those in
                 if (typeParams.size() < tf->typeParams.size() && size(tp) == 1 && finite(tp) && first(tp))
                     typeParams.push_back(*first(tp));
                 else
@@ -5629,7 +5801,7 @@ TypeId TypeChecker::resolveTypeWorker(const ScopePtr& scope, const AstType& anno
             }
         }
 
-        // If we still haven't meterialized an implicit type pack, do it now
+        // If we still haven't materialized an implicit type pack, do it now
         if (typePackParams.empty() && !extraTypes.empty())
             typePackParams.push_back(addTypePack(extraTypes));
 
@@ -5646,8 +5818,8 @@ TypeId TypeChecker::resolveTypeWorker(const ScopePtr& scope, const AstType& anno
         // Add default type and type pack parameters if that's required and it's possible
         if (notEnoughParameters && hasDefaultParameters)
         {
-            // 'applyTypeFunction' is used to substitute default types that reference previous generic types
-            ApplyTypeFunction applyTypeFunction{&currentModule->internalTypes};
+            // 'applyTypeFunction' is used to substitute default typeArguments that reference previous generic typeArguments
+            ApplyTypeFunction applyTypeFunction{currentModule->internalTypes.get()};
 
             for (size_t i = 0; i < typesProvided; ++i)
                 applyTypeFunction.typeArguments[tf->typeParams[i].ty] = typeParams[i];
@@ -5700,7 +5872,7 @@ TypeId TypeChecker::resolveTypeWorker(const ScopePtr& scope, const AstType& anno
             }
         }
 
-        // If we didn't combine regular types into a type pack and we're still one type pack short, provide an empty type pack
+        // If we didn't combine regular typeArguments into a type pack and we're still one type pack short, provide an empty type pack
         if (extraTypes.empty() && typePackParams.size() + 1 == tf->typePackParams.size())
             typePackParams.push_back(addTypePack({}));
 
@@ -5711,7 +5883,7 @@ TypeId TypeChecker::resolveTypeWorker(const ScopePtr& scope, const AstType& anno
                     TypeError{annotation.location, IncorrectGenericParameterCount{lit->name.value, *tf, typeParams.size(), typePackParams.size()}}
                 );
 
-            // Pad the types out with error recovery types
+            // Pad the typeArguments out with error recovery typeArguments
             while (typeParams.size() < tf->typeParams.size())
                 typeParams.push_back(errorRecoveryType(scope));
             while (typePackParams.size() < tf->typePackParams.size())
@@ -5825,6 +5997,13 @@ TypeId TypeChecker::resolveTypeWorker(const ScopePtr& scope, const AstType& anno
                 ftv->argNames.push_back(FunctionArgument{el->first.value, el->second});
             else
                 ftv->argNames.push_back(std::nullopt);
+        }
+
+        AstAttr* deprecatedAttr = func->getAttribute(AstAttr::Type::Deprecated);
+        ftv->isDeprecatedFunction = deprecatedAttr != nullptr;
+        if (deprecatedAttr)
+        {
+            ftv->deprecatedInfo = std::make_shared<AstAttr::DeprecatedInfo>(deprecatedAttr->deprecatedInfo());
         }
 
         return fnType;
@@ -5956,7 +6135,7 @@ TypeId TypeChecker::instantiateTypeFun(
     if (tf.typeParams.empty() && tf.typePackParams.empty())
         return tf.type;
 
-    ApplyTypeFunction applyTypeFunction{&currentModule->internalTypes};
+    ApplyTypeFunction applyTypeFunction{currentModule->internalTypes.get()};
 
     for (size_t i = 0; i < tf.typeParams.size(); ++i)
         applyTypeFunction.typeArguments[tf.typeParams[i].ty] = typeParams[i];
@@ -5972,7 +6151,8 @@ TypeId TypeChecker::instantiateTypeFun(
     }
     if (applyTypeFunction.encounteredForwardedType)
     {
-        reportError(TypeError{location, GenericError{"Recursive type being used with different parameters"}});
+        reportError(TypeError{location, RecursiveRestraintViolation{}});
+
         return errorRecoveryType(scope);
     }
 
@@ -6040,7 +6220,7 @@ GenericTypeDefinitions TypeChecker::createGenericTypes(
         Name n = generic->name.value;
 
         // These generics are the only thing that will ever be added to scope, so we can be certain that
-        // a collision can only occur when two generic types have the same name.
+        // a collision can only occur when two generic typeArguments have the same name.
         if (scope->privateTypeBindings.count(n) || scope->privateTypePackBindings.count(n))
         {
             // TODO(jhuelsman): report the exact span of the generic type parameter whose name is a duplicate.
@@ -6076,7 +6256,7 @@ GenericTypeDefinitions TypeChecker::createGenericTypes(
         Name n = genericPack->name.value;
 
         // These generics are the only thing that will ever be added to scope, so we can be certain that
-        // a collision can only occur when two generic types have the same name.
+        // a collision can only occur when two generic typeArguments have the same name.
         if (scope->privateTypePackBindings.count(n) || scope->privateTypeBindings.count(n))
         {
             // TODO(jhuelsman): report the exact span of the generic type parameter whose name is a duplicate.
@@ -6359,7 +6539,7 @@ void TypeChecker::resolve(const IsAPredicate& isaP, RefinementMap& refis, const 
         // If both are subtypes, then we're in one of the two situations:
         //   1. Instance₁ <: Instance₂ ∧ Instance₂ <: Instance₁
         //   2. any <: Instance ∧ Instance <: any
-        // Right now, we have to look at the types to see if they were undecidables.
+        // Right now, we have to look at the typeArguments to see if they were undecidable.
         // By this point, we also know free tables are also subtypes and supertypes.
         if (optionIsSubtype && targetIsSubtype)
         {
@@ -6500,7 +6680,7 @@ void TypeChecker::resolve(const EqPredicate& eqP, RefinementMap& refis, const Sc
     std::vector<TypeId> rhs = options(eqP.type);
 
     if (sense && std::any_of(rhs.begin(), rhs.end(), isUndecidable))
-        return; // Optimization: the other side has unknown types, so there's probably an overlap. Refining is no-op here.
+        return; // Optimization: the other side has unknown typeArguments, so there's probably an overlap. Refining is no-op here.
 
     auto predicate = [&](TypeId option) -> std::optional<TypeId>
     {
@@ -6574,7 +6754,7 @@ std::vector<TypeId> TypeChecker::unTypePack(const ScopePtr& scope, TypePackId tp
     unify(tp, expectedTypePack, scope, location);
 
     // HACK: tryUnify would undo the changes to the expectedTypePack if the length mismatches, but
-    // we want to tie up free types to be error types, so we do this instead.
+    // we want to tie up free typeArguments to be error typeArguments, so we do this instead.
     currentModule->errors.resize(oldErrorsSize);
 
     for (TypeId& tp : expectedPack->head)

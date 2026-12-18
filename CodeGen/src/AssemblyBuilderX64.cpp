@@ -37,7 +37,8 @@ static_assert(sizeof(cmovTextForCondition) / sizeof(cmovTextForCondition[0]) == 
 #define OP_PLUS_CC(op, cc) ((op) + uint8_t(cc))
 
 #define REX_W_BIT(value) (value ? 0x8 : 0x0)
-#define REX_W(reg) REX_W_BIT((reg).size == SizeX64::qword || ((reg).size == SizeX64::byte && (reg).index >= 4))
+#define REX_W(reg) REX_W_BIT((reg).size == SizeX64::qword)
+#define REX_FORCE(reg) (((reg).size == SizeX64::byte && (reg).index >= 4) ? 0x40 : 0x00)
 #define REX_R(reg) (((reg).index & 0x8) >> 1)
 #define REX_X(reg) (((reg).index & 0x8) >> 2)
 #define REX_B(reg) (((reg).index & 0x8) >> 3)
@@ -77,11 +78,11 @@ static ABIX64 getCurrentX64ABI()
 #endif
 }
 
-AssemblyBuilderX64::AssemblyBuilderX64(bool logText, ABIX64 abi)
-    : logText(logText)
-    , abi(abi)
-    , constCache32(~0u)
-    , constCache64(~0ull)
+AssemblyBuilderX64::AssemblyBuilderX64(LogBuilder* logger, ABIX64 abi, unsigned int features)
+    : abi(abi)
+    , features(features)
+    , logger(logger)
+    , logText(logger != nullptr)
 {
     data.resize(4096);
     dataPos = data.size(); // data is filled backwards
@@ -91,8 +92,8 @@ AssemblyBuilderX64::AssemblyBuilderX64(bool logText, ABIX64 abi)
     codeEnd = code.data() + code.size();
 }
 
-AssemblyBuilderX64::AssemblyBuilderX64(bool logText)
-    : AssemblyBuilderX64(logText, getCurrentX64ABI())
+AssemblyBuilderX64::AssemblyBuilderX64(LogBuilder* logger, unsigned int features)
+    : AssemblyBuilderX64(logger, getCurrentX64ABI(), features)
 {
 }
 
@@ -170,21 +171,22 @@ void AssemblyBuilderX64::mov(OperandX64 lhs, OperandX64 rhs)
     {
         SizeX64 size = lhs.base.size;
 
-        placeRex(lhs.base);
-
         if (size == SizeX64::byte)
         {
+            placeRex(lhs.base);
             place(OP_PLUS_REG(0xb0, lhs.base.index));
             placeImm8(rhs.imm);
         }
         else if (size == SizeX64::word)
         {
             place(0x66);
+            placeRex(lhs.base);
             place(OP_PLUS_REG(0xb8, lhs.base.index));
             placeImm16(rhs.imm);
         }
         else if (size == SizeX64::dword)
         {
+            placeRex(lhs.base);
             place(OP_PLUS_REG(0xb8, lhs.base.index));
             placeImm32(rhs.imm);
         }
@@ -192,6 +194,7 @@ void AssemblyBuilderX64::mov(OperandX64 lhs, OperandX64 rhs)
         {
             CODEGEN_ASSERT(size == SizeX64::qword);
 
+            placeRex(lhs.base);
             place(OP_PLUS_REG(0xb8, lhs.base.index));
             placeImm64(rhs.imm);
         }
@@ -200,10 +203,9 @@ void AssemblyBuilderX64::mov(OperandX64 lhs, OperandX64 rhs)
     {
         SizeX64 size = lhs.memSize;
 
-        placeRex(lhs);
-
         if (size == SizeX64::byte)
         {
+            placeRex(lhs);
             place(0xc6);
             placeModRegMem(lhs, 0, /*extraCodeBytes=*/1);
             placeImm8(rhs.imm);
@@ -211,6 +213,7 @@ void AssemblyBuilderX64::mov(OperandX64 lhs, OperandX64 rhs)
         else if (size == SizeX64::word)
         {
             place(0x66);
+            placeRex(lhs);
             place(0xc7);
             placeModRegMem(lhs, 0, /*extraCodeBytes=*/2);
             placeImm16(rhs.imm);
@@ -219,6 +222,7 @@ void AssemblyBuilderX64::mov(OperandX64 lhs, OperandX64 rhs)
         {
             CODEGEN_ASSERT(size == SizeX64::dword || size == SizeX64::qword);
 
+            placeRex(lhs);
             place(0xc7);
             placeModRegMem(lhs, 0, /*extraCodeBytes=*/4);
             placeImm32(rhs.imm);
@@ -244,7 +248,7 @@ void AssemblyBuilderX64::mov64(RegisterX64 lhs, int64_t imm)
 {
     if (logText)
     {
-        text.append(" mov         ");
+        logger->append(" mov         ");
         log(lhs);
         logAppend(",%llXh\n", (unsigned long long)imm);
     }
@@ -262,11 +266,12 @@ void AssemblyBuilderX64::movsx(RegisterX64 lhs, OperandX64 rhs)
     if (logText)
         log("movsx", lhs, rhs);
 
-    CODEGEN_ASSERT(rhs.memSize == SizeX64::byte || rhs.memSize == SizeX64::word);
+    SizeX64 size = rhs.cat == CategoryX64::reg ? rhs.base.size : rhs.memSize;
+    CODEGEN_ASSERT(size == SizeX64::byte || size == SizeX64::word);
 
     placeRex(lhs, rhs);
     place(0x0f);
-    place(rhs.memSize == SizeX64::byte ? 0xbe : 0xbf);
+    place(size == SizeX64::byte ? 0xbe : 0xbf);
     placeRegAndModRegMem(lhs, rhs);
     commit();
 }
@@ -276,11 +281,12 @@ void AssemblyBuilderX64::movzx(RegisterX64 lhs, OperandX64 rhs)
     if (logText)
         log("movzx", lhs, rhs);
 
-    CODEGEN_ASSERT(rhs.memSize == SizeX64::byte || rhs.memSize == SizeX64::word);
+    SizeX64 size = rhs.cat == CategoryX64::reg ? rhs.base.size : rhs.memSize;
+    CODEGEN_ASSERT(size == SizeX64::byte || size == SizeX64::word);
 
     placeRex(lhs, rhs);
     place(0x0f);
-    place(rhs.memSize == SizeX64::byte ? 0xb6 : 0xb7);
+    place(size == SizeX64::byte ? 0xb6 : 0xb7);
     placeRegAndModRegMem(lhs, rhs);
     commit();
 }
@@ -528,6 +534,25 @@ void AssemblyBuilderX64::ud2()
     place(0x0b);
 }
 
+void AssemblyBuilderX64::cqo()
+{
+    if (logText)
+        log("cqo");
+
+    place(0x48); // REX.W
+    place(0x99);
+    commit();
+}
+
+void AssemblyBuilderX64::cdq()
+{
+    if (logText)
+        log("cdq");
+
+    place(0x99);
+    commit();
+}
+
 void AssemblyBuilderX64::bsr(RegisterX64 dst, OperandX64 src)
 {
     if (logText)
@@ -553,6 +578,21 @@ void AssemblyBuilderX64::bsf(RegisterX64 dst, OperandX64 src)
     place(0x0f);
     place(0xbc);
     placeRegAndModRegMem(dst, src);
+    commit();
+}
+
+void AssemblyBuilderX64::bts(OperandX64 dst, RegisterX64 src)
+{
+    if (logText)
+        log("bts", dst, src);
+
+    CODEGEN_ASSERT(src.size == SizeX64::dword || src.size == SizeX64::qword);
+    CODEGEN_ASSERT(dst.cat == CategoryX64::reg ? dst.base.size == src.size : dst.memSize == src.size);
+
+    placeRex(src, dst);
+    place(0x0f);
+    place(0xab);
+    placeRegAndModRegMem(src, dst);
     commit();
 }
 
@@ -740,6 +780,11 @@ void AssemblyBuilderX64::vsubsd(OperandX64 dst, OperandX64 src1, OperandX64 src2
     placeAvx("vsubsd", dst, src1, src2, 0x5c, false, AVX_0F, AVX_F2);
 }
 
+void AssemblyBuilderX64::vsubss(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vsubss", dst, src1, src2, 0x5c, false, AVX_0F, AVX_F3);
+}
+
 void AssemblyBuilderX64::vsubps(OperandX64 dst, OperandX64 src1, OperandX64 src2)
 {
     placeAvx("vsubps", dst, src1, src2, 0x5c, false, AVX_0F, AVX_NP);
@@ -750,6 +795,11 @@ void AssemblyBuilderX64::vmulsd(OperandX64 dst, OperandX64 src1, OperandX64 src2
     placeAvx("vmulsd", dst, src1, src2, 0x59, false, AVX_0F, AVX_F2);
 }
 
+void AssemblyBuilderX64::vmulss(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vmulss", dst, src1, src2, 0x59, false, AVX_0F, AVX_F3);
+}
+
 void AssemblyBuilderX64::vmulps(OperandX64 dst, OperandX64 src1, OperandX64 src2)
 {
     placeAvx("vmulps", dst, src1, src2, 0x59, false, AVX_0F, AVX_NP);
@@ -758,6 +808,11 @@ void AssemblyBuilderX64::vmulps(OperandX64 dst, OperandX64 src1, OperandX64 src2
 void AssemblyBuilderX64::vdivsd(OperandX64 dst, OperandX64 src1, OperandX64 src2)
 {
     placeAvx("vdivsd", dst, src1, src2, 0x5e, false, AVX_0F, AVX_F2);
+}
+
+void AssemblyBuilderX64::vdivss(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vdivss", dst, src1, src2, 0x5e, false, AVX_0F, AVX_F3);
 }
 
 void AssemblyBuilderX64::vdivps(OperandX64 dst, OperandX64 src1, OperandX64 src2)
@@ -780,6 +835,11 @@ void AssemblyBuilderX64::vandnpd(OperandX64 dst, OperandX64 src1, OperandX64 src
     placeAvx("vandnpd", dst, src1, src2, 0x55, false, AVX_0F, AVX_66);
 }
 
+void AssemblyBuilderX64::vxorps(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vxorps", dst, src1, src2, 0x57, false, AVX_0F, AVX_NP);
+}
+
 void AssemblyBuilderX64::vxorpd(OperandX64 dst, OperandX64 src1, OperandX64 src2)
 {
     placeAvx("vxorpd", dst, src1, src2, 0x57, false, AVX_0F, AVX_66);
@@ -800,6 +860,11 @@ void AssemblyBuilderX64::vucomisd(OperandX64 src1, OperandX64 src2)
     placeAvx("vucomisd", src1, src2, 0x2e, false, AVX_0F, AVX_66);
 }
 
+void AssemblyBuilderX64::vucomiss(OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vucomiss", src1, src2, 0x2e, false, AVX_0F, AVX_NP);
+}
+
 void AssemblyBuilderX64::vcvttsd2si(OperandX64 dst, OperandX64 src)
 {
     placeAvx("vcvttsd2si", dst, src, 0x2c, dst.base.size == SizeX64::qword, AVX_0F, AVX_F2);
@@ -808,6 +873,11 @@ void AssemblyBuilderX64::vcvttsd2si(OperandX64 dst, OperandX64 src)
 void AssemblyBuilderX64::vcvtsi2sd(OperandX64 dst, OperandX64 src1, OperandX64 src2)
 {
     placeAvx("vcvtsi2sd", dst, src1, src2, 0x2a, (src2.cat == CategoryX64::reg ? src2.base.size : src2.memSize) == SizeX64::qword, AVX_0F, AVX_F2);
+}
+
+void AssemblyBuilderX64::vcvtsi2ss(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vcvtsi2ss", dst, src1, src2, 0x2a, (src2.cat == CategoryX64::reg ? src2.base.size : src2.memSize) == SizeX64::qword, AVX_0F, AVX_F3);
 }
 
 void AssemblyBuilderX64::vcvtsd2ss(OperandX64 dst, OperandX64 src1, OperandX64 src2)
@@ -833,6 +903,25 @@ void AssemblyBuilderX64::vcvtss2sd(OperandX64 dst, OperandX64 src1, OperandX64 s
 void AssemblyBuilderX64::vroundsd(OperandX64 dst, OperandX64 src1, OperandX64 src2, RoundingModeX64 roundingMode)
 {
     placeAvx("vroundsd", dst, src1, src2, uint8_t(roundingMode) | kRoundingPrecisionInexact, 0x0b, false, AVX_0F3A, AVX_66);
+}
+
+void AssemblyBuilderX64::vroundss(OperandX64 dst, OperandX64 src1, OperandX64 src2, RoundingModeX64 roundingMode)
+{
+    placeAvx("vroundss", dst, src1, src2, uint8_t(roundingMode) | kRoundingPrecisionInexact, 0x0a, false, AVX_0F3A, AVX_66);
+}
+
+void AssemblyBuilderX64::vroundps(OperandX64 dst, OperandX64 src, RoundingModeX64 roundingMode)
+{
+    // 'placeAvx' wrapper doesn't have an overload for this archetype (opcode r/m, reg, imm8)
+    if (logText)
+        log("vroundps", dst, src, uint8_t(roundingMode) | kRoundingPrecisionInexact);
+
+    placeVex(dst, noreg, src, false, AVX_0F3A, AVX_66);
+    place(0x08);
+    placeRegAndModRegMem(dst, src, /*extraCodeBytes=*/1);
+    placeImm8(uint8_t(roundingMode) | kRoundingPrecisionInexact);
+
+    commit();
 }
 
 void AssemblyBuilderX64::vsqrtpd(OperandX64 dst, OperandX64 src)
@@ -915,14 +1004,34 @@ void AssemblyBuilderX64::vmovq(OperandX64 dst, OperandX64 src)
     }
 }
 
+void AssemblyBuilderX64::vmaxps(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vmaxps", dst, src1, src2, 0x5f, false, AVX_0F, AVX_NP);
+}
+
 void AssemblyBuilderX64::vmaxsd(OperandX64 dst, OperandX64 src1, OperandX64 src2)
 {
     placeAvx("vmaxsd", dst, src1, src2, 0x5f, false, AVX_0F, AVX_F2);
 }
 
+void AssemblyBuilderX64::vmaxss(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vmaxss", dst, src1, src2, 0x5f, false, AVX_0F, AVX_F3);
+}
+
+void AssemblyBuilderX64::vminps(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vminps", dst, src1, src2, 0x5d, false, AVX_0F, AVX_NP);
+}
+
 void AssemblyBuilderX64::vminsd(OperandX64 dst, OperandX64 src1, OperandX64 src2)
 {
     placeAvx("vminsd", dst, src1, src2, 0x5d, false, AVX_0F, AVX_F2);
+}
+
+void AssemblyBuilderX64::vminss(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vminss", dst, src1, src2, 0x5d, false, AVX_0F, AVX_F3);
 }
 
 void AssemblyBuilderX64::vcmpeqsd(OperandX64 dst, OperandX64 src1, OperandX64 src2)
@@ -935,10 +1044,26 @@ void AssemblyBuilderX64::vcmpltsd(OperandX64 dst, OperandX64 src1, OperandX64 sr
     placeAvx("vcmpltsd", dst, src1, src2, 0x01, 0xc2, false, AVX_0F, AVX_F2);
 }
 
-void AssemblyBuilderX64::vblendvpd(RegisterX64 dst, RegisterX64 src1, OperandX64 mask, RegisterX64 src3)
+void AssemblyBuilderX64::vcmpltss(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vcmpltss", dst, src1, src2, 0x01, 0xc2, false, AVX_0F, AVX_F3);
+}
+
+void AssemblyBuilderX64::vcmpeqps(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vcmpeqps", dst, src1, src2, 0x00, 0xc2, false, AVX_0F, AVX_NP);
+}
+
+void AssemblyBuilderX64::vblendvps(RegisterX64 dst, RegisterX64 src1, OperandX64 src2, RegisterX64 mask)
 {
     // bits [7:4] of imm8 are used to select register for operand 4
-    placeAvx("vblendvpd", dst, src1, mask, src3.index << 4, 0x4b, false, AVX_0F3A, AVX_66);
+    placeAvx("vblendvps", dst, src1, src2, mask.index << 4, 0x4a, false, AVX_0F3A, AVX_66);
+}
+
+void AssemblyBuilderX64::vblendvpd(RegisterX64 dst, RegisterX64 src1, OperandX64 src2, RegisterX64 mask)
+{
+    // bits [7:4] of imm8 are used to select register for operand 4
+    placeAvx("vblendvpd", dst, src1, src2, mask.index << 4, 0x4b, false, AVX_0F3A, AVX_66);
 }
 
 void AssemblyBuilderX64::vpshufps(RegisterX64 dst, RegisterX64 src1, OperandX64 src2, uint8_t shuffle)
@@ -951,9 +1076,33 @@ void AssemblyBuilderX64::vpinsrd(RegisterX64 dst, RegisterX64 src1, OperandX64 s
     placeAvx("vpinsrd", dst, src1, src2, offset, 0x22, false, AVX_0F3A, AVX_66);
 }
 
+void AssemblyBuilderX64::vpextrd(RegisterX64 dst, RegisterX64 src, uint8_t offset)
+{
+    // 'placeAvx' wrapper doesn't have an overload for this archetype (opcode r/m, reg, imm8)
+    if (logText)
+        log("vpextrd", dst, src, offset);
+
+    placeVex(src, noreg, dst, false, AVX_0F3A, AVX_66);
+    place(0x16);
+    placeRegAndModRegMem(src, dst, /*extraCodeBytes=*/1);
+    placeImm8(offset);
+
+    commit();
+}
+
 void AssemblyBuilderX64::vdpps(OperandX64 dst, OperandX64 src1, OperandX64 src2, uint8_t mask)
 {
     placeAvx("vdpps", dst, src1, src2, mask, 0x40, false, AVX_0F3A, AVX_66);
+}
+
+void AssemblyBuilderX64::vfmadd213ps(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vfmadd213ps", dst, src1, src2, 0xA8, false, AVX_0F38, AVX_66);
+}
+
+void AssemblyBuilderX64::vfmadd213pd(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vfmadd213pd", dst, src1, src2, 0xA8, true, AVX_0F38, AVX_66);
 }
 
 bool AssemblyBuilderX64::finalize()
@@ -1129,12 +1278,10 @@ OperandX64 AssemblyBuilderX64::bytes(const void* ptr, size_t size, size_t align)
 
 void AssemblyBuilderX64::logAppend(const char* fmt, ...)
 {
-    char buf[256];
     va_list args;
     va_start(args, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, args);
+    logger->vformatAppend(fmt, args);
     va_end(args);
-    text.append(buf);
 }
 
 uint32_t AssemblyBuilderX64::getCodeSize() const
@@ -1324,7 +1471,10 @@ void AssemblyBuilderX64::placeAvx(
     uint8_t prefix
 )
 {
-    CODEGEN_ASSERT((dst.cat == CategoryX64::mem && src.cat == CategoryX64::reg) || (dst.cat == CategoryX64::reg && src.cat == CategoryX64::mem));
+    CODEGEN_ASSERT(
+        (dst.cat == CategoryX64::mem && src.cat == CategoryX64::reg) || (dst.cat == CategoryX64::reg && src.cat == CategoryX64::mem) ||
+        (dst.cat == CategoryX64::reg && src.cat == CategoryX64::reg)
+    );
 
     if (logText)
         log(name, dst, src);
@@ -1378,7 +1528,12 @@ void AssemblyBuilderX64::
     CODEGEN_ASSERT(src2.cat == CategoryX64::reg || src2.cat == CategoryX64::mem);
 
     if (logText)
-        log(name, dst, src1, src2, imm8);
+    {
+        if (src1.base == noreg)
+            log(name, src2, dst, imm8);
+        else
+            log(name, dst, src1, src2, imm8);
+    }
 
     placeVex(dst, src1, src2, setW, mode, prefix);
     place(code);
@@ -1390,7 +1545,7 @@ void AssemblyBuilderX64::
 
 void AssemblyBuilderX64::placeRex(RegisterX64 op)
 {
-    uint8_t code = REX_W(op) | REX_B(op);
+    uint8_t code = REX_W(op) | REX_B(op) | REX_FORCE(op);
 
     if (code != 0)
         place(code | 0x40);
@@ -1401,7 +1556,7 @@ void AssemblyBuilderX64::placeRex(OperandX64 op)
     uint8_t code = 0;
 
     if (op.cat == CategoryX64::reg)
-        code = REX_W(op.base) | REX_B(op.base);
+        code = REX_W(op.base) | REX_B(op.base) | REX_FORCE(op.base);
     else if (op.cat == CategoryX64::mem)
         code = REX_W_BIT(op.memSize == SizeX64::qword) | REX_X(op.index) | REX_B(op.base);
     else
@@ -1428,12 +1583,12 @@ void AssemblyBuilderX64::placeRexNoW(OperandX64 op)
 
 void AssemblyBuilderX64::placeRex(RegisterX64 lhs, OperandX64 rhs)
 {
-    uint8_t code = REX_W(lhs);
+    uint8_t code = REX_W(lhs) | REX_FORCE(lhs);
 
     if (rhs.cat == CategoryX64::imm)
         code |= REX_B(lhs);
     else
-        code |= REX_R(lhs) | REX_X(rhs.index) | REX_B(rhs.base);
+        code |= REX_R(lhs) | REX_X(rhs.index) | REX_B(rhs.base) | REX_FORCE(lhs) | REX_FORCE(rhs.base);
 
     if (code != 0)
         place(code | 0x40);
@@ -1656,40 +1811,41 @@ void AssemblyBuilderX64::log(const char* opcode, OperandX64 op)
 {
     logAppend(" %-12s", opcode);
     log(op);
-    text.append("\n");
+
+    logger->append("\n");
 }
 
 void AssemblyBuilderX64::log(const char* opcode, OperandX64 op1, OperandX64 op2)
 {
     logAppend(" %-12s", opcode);
     log(op1);
-    text.append(",");
+    logger->append(",");
     log(op2);
-    text.append("\n");
+    logger->append("\n");
 }
 
 void AssemblyBuilderX64::log(const char* opcode, OperandX64 op1, OperandX64 op2, OperandX64 op3)
 {
     logAppend(" %-12s", opcode);
     log(op1);
-    text.append(",");
+    logger->append(",");
     log(op2);
-    text.append(",");
+    logger->append(",");
     log(op3);
-    text.append("\n");
+    logger->append("\n");
 }
 
 void AssemblyBuilderX64::log(const char* opcode, OperandX64 op1, OperandX64 op2, OperandX64 op3, OperandX64 op4)
 {
     logAppend(" %-12s", opcode);
     log(op1);
-    text.append(",");
+    logger->append(",");
     log(op2);
-    text.append(",");
+    logger->append(",");
     log(op3);
-    text.append(",");
+    logger->append(",");
     log(op4);
-    text.append("\n");
+    logger->append("\n");
 }
 
 void AssemblyBuilderX64::log(Label label)
@@ -1706,7 +1862,7 @@ void AssemblyBuilderX64::log(const char* opcode, RegisterX64 reg, Label label)
 {
     logAppend(" %-12s", opcode);
     log(reg);
-    text.append(",");
+    logger->append(",");
     logAppend(".L%d\n", label.id);
 }
 
@@ -1750,7 +1906,7 @@ void AssemblyBuilderX64::log(OperandX64 op)
                 logAppend("-0%Xh", -op.imm);
         }
 
-        text.append("]");
+        logger->append("]");
         break;
     case CategoryX64::imm:
         if (op.imm >= 0 && op.imm <= 9)
@@ -1763,7 +1919,7 @@ void AssemblyBuilderX64::log(OperandX64 op)
     }
 }
 
-const char* AssemblyBuilderX64::getSizeName(SizeX64 size) const
+const char* AssemblyBuilderX64::getSizeName(SizeX64 size)
 {
     static const char* sizeNames[] = {"none", "byte", "word", "dword", "qword", "xmmword", "ymmword"};
 
@@ -1771,7 +1927,7 @@ const char* AssemblyBuilderX64::getSizeName(SizeX64 size) const
     return sizeNames[unsigned(size)];
 }
 
-const char* AssemblyBuilderX64::getRegisterName(RegisterX64 reg) const
+const char* AssemblyBuilderX64::getRegisterName(RegisterX64 reg)
 {
     static const char* names[][16] = {
         {"rip", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""},

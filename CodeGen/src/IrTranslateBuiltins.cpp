@@ -4,9 +4,12 @@
 #include "Luau/Bytecode.h"
 #include "Luau/IrBuilder.h"
 
+#include "Luau/IrData.h"
 #include "lstate.h"
 
 #include <math.h>
+
+LUAU_FASTFLAGVARIABLE(LuauCodegenMultiLaneDot)
 
 // TODO: when nresults is less than our actual result count, we can skip computing/writing unused results
 
@@ -281,6 +284,64 @@ static BuiltinImplResult translateBuiltinMathClamp(
     return {BuiltinImplType::UsesFallback, 1};
 }
 
+static BuiltinImplResult translateBuiltinVectorLerp(IrBuilder& build, int nparams, int ra, int arg, IrOp args, IrOp arg3, int nresults, int pcpos)
+{
+    if (nparams < 3 || nresults > 1)
+        return {BuiltinImplType::None, -1};
+
+    IrOp arg1 = build.vmReg(arg);
+    build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
+    build.loadAndCheckTag(args, LUA_TVECTOR, build.vmExit(pcpos));
+    builtinCheckDouble(build, arg3, pcpos);
+
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp aptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp ax = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp ay = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp az = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+
+        IrOp bptr = build.inst(IrCmd::LOAD_POINTER, args);
+        IrOp bx = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp by = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp bz = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+
+        IrOp t = builtinLoadDouble(build, arg3);
+
+        IrOp dx = build.inst(IrCmd::SUB_NUM, bx, ax);
+        IrOp dy = build.inst(IrCmd::SUB_NUM, by, ay);
+        IrOp dz = build.inst(IrCmd::SUB_NUM, bz, az);
+
+        IrOp lx = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::MUL_NUM, dx, t), ax);
+        IrOp ly = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::MUL_NUM, dy, t), ay);
+        IrOp lz = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::MUL_NUM, dz, t), az);
+
+        IrOp one = build.constDouble(1.0);
+        IrOp rx = build.inst(IrCmd::SELECT_NUM, lx, bx, t, one);
+        IrOp ry = build.inst(IrCmd::SELECT_NUM, ly, by, t, one);
+        IrOp rz = build.inst(IrCmd::SELECT_NUM, lz, bz, t, one);
+
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+    }
+    else
+    {
+        IrOp a = build.inst(IrCmd::LOAD_TVALUE, arg1);
+        IrOp b = build.inst(IrCmd::LOAD_TVALUE, args);
+        IrOp t = builtinLoadDouble(build, arg3);
+
+        IrOp tvec = build.inst(IrCmd::FLOAT_TO_VEC, build.inst(IrCmd::NUM_TO_FLOAT, t));
+        IrOp one = build.inst(IrCmd::FLOAT_TO_VEC, build.constDouble(1.0));
+        IrOp diff = build.inst(IrCmd::SUB_VEC, b, a);
+
+        IrOp res = build.inst(IrCmd::MULADD_VEC, diff, tvec, a);
+        IrOp ret = build.inst(IrCmd::SELECT_VEC, res, b, tvec, one);
+        build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), build.inst(IrCmd::TAG_VECTOR, ret));
+    }
+
+    return {BuiltinImplType::Full, 1};
+}
+
 static BuiltinImplResult translateBuiltinMathLerp(
     IrBuilder& build,
     int nparams,
@@ -304,7 +365,7 @@ static BuiltinImplResult translateBuiltinMathLerp(
     IrOp b = builtinLoadDouble(build, args);
     IrOp t = builtinLoadDouble(build, arg3);
 
-    IrOp l = build.inst(IrCmd::ADD_NUM, a, build.inst(IrCmd::MUL_NUM, build.inst(IrCmd::SUB_NUM, b, a), t));
+    IrOp l = build.inst(IrCmd::MULADD_NUM, build.inst(IrCmd::SUB_NUM, b, a), t, a);
     IrOp r = build.inst(IrCmd::SELECT_NUM, l, b, t, build.constDouble(1.0)); // select on t==1.0
 
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), r);
@@ -329,6 +390,24 @@ static BuiltinImplResult translateBuiltinMathUnary(IrBuilder& build, IrCmd cmd, 
 
     if (ra != arg)
         build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+
+    return {BuiltinImplType::Full, 1};
+}
+
+static BuiltinImplResult translateBuiltinMathIsNan(IrBuilder& build, int nparams, int ra, int arg, IrOp args, int nresults, int pcpos)
+{
+    if (nparams < 1 || nresults > 1)
+        return {BuiltinImplType::None, -1};
+
+    builtinCheckDouble(build, build.vmReg(arg), pcpos);
+
+    IrOp varg = builtinLoadDouble(build, build.vmReg(arg));
+
+    IrOp result =
+        build.inst(IrCmd::CMP_SPLIT_TVALUE, build.constTag(LUA_TNUMBER), build.constTag(LUA_TNUMBER), varg, varg, build.cond(IrCondition::NotEqual));
+
+    build.inst(IrCmd::STORE_INT, build.vmReg(ra), result);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TBOOLEAN));
 
     return {BuiltinImplType::Full, 1};
 }
@@ -360,7 +439,7 @@ static BuiltinImplResult translateBuiltinTypeof(IrBuilder& build, int nparams, i
     return {BuiltinImplType::Full, 1};
 }
 
-static BuiltinImplResult translateBuiltinBit32BinaryOp(
+static BuiltinImplResult translateBuiltinBit32MultiargOp(
     IrBuilder& build,
     IrCmd cmd,
     bool btest,
@@ -373,11 +452,13 @@ static BuiltinImplResult translateBuiltinBit32BinaryOp(
     int pcpos
 )
 {
-    if (nparams < 2 || nparams > kBit32BinaryOpUnrolledParams || nresults > 1)
+    if (nparams < 1 || nparams > kBit32BinaryOpUnrolledParams || nresults > 1)
         return {BuiltinImplType::None, -1};
 
     builtinCheckDouble(build, build.vmReg(arg), pcpos);
-    builtinCheckDouble(build, args, pcpos);
+
+    if (nparams >= 2)
+        builtinCheckDouble(build, args, pcpos);
 
     if (nparams >= 3)
         builtinCheckDouble(build, arg3, pcpos);
@@ -386,12 +467,15 @@ static BuiltinImplResult translateBuiltinBit32BinaryOp(
         builtinCheckDouble(build, build.vmReg(vmRegOp(args) + (i - 2)), pcpos);
 
     IrOp va = builtinLoadDouble(build, build.vmReg(arg));
-    IrOp vb = builtinLoadDouble(build, args);
+    IrOp res = build.inst(IrCmd::NUM_TO_UINT, va);
 
-    IrOp vaui = build.inst(IrCmd::NUM_TO_UINT, va);
-    IrOp vbui = build.inst(IrCmd::NUM_TO_UINT, vb);
+    if (nparams >= 2)
+    {
+        IrOp vb = builtinLoadDouble(build, args);
+        IrOp arg = build.inst(IrCmd::NUM_TO_UINT, vb);
 
-    IrOp res = build.inst(cmd, vaui, vbui);
+        res = build.inst(cmd, res, arg);
+    }
 
     if (nparams >= 3)
     {
@@ -411,20 +495,8 @@ static BuiltinImplResult translateBuiltinBit32BinaryOp(
 
     if (btest)
     {
-        IrOp falsey = build.block(IrBlockKind::Internal);
-        IrOp truthy = build.block(IrBlockKind::Internal);
-        IrOp exit = build.block(IrBlockKind::Internal);
-        build.inst(IrCmd::JUMP_CMP_INT, res, build.constInt(0), build.cond(IrCondition::Equal), falsey, truthy);
-
-        build.beginBlock(falsey);
-        build.inst(IrCmd::STORE_INT, build.vmReg(ra), build.constInt(0));
-        build.inst(IrCmd::JUMP, exit);
-
-        build.beginBlock(truthy);
-        build.inst(IrCmd::STORE_INT, build.vmReg(ra), build.constInt(1));
-        build.inst(IrCmd::JUMP, exit);
-
-        build.beginBlock(exit);
+        IrOp value = build.inst(IrCmd::CMP_INT, res, build.constInt(0), build.cond(IrCondition::NotEqual));
+        build.inst(IrCmd::STORE_INT, build.vmReg(ra), value);
         build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TBOOLEAN));
     }
     else
@@ -459,17 +531,7 @@ static BuiltinImplResult translateBuiltinBit32Bnot(IrBuilder& build, int nparams
     return {BuiltinImplType::Full, 1};
 }
 
-static BuiltinImplResult translateBuiltinBit32Shift(
-    IrBuilder& build,
-    IrCmd cmd,
-    int nparams,
-    int ra,
-    int arg,
-    IrOp args,
-    int nresults,
-    IrOp fallback,
-    int pcpos
-)
+static BuiltinImplResult translateBuiltinBit32Shift(IrBuilder& build, IrCmd cmd, int nparams, int ra, int arg, IrOp args, int nresults, int pcpos)
 {
     if (nparams < 2 || nresults > 1)
         return {BuiltinImplType::None, -1};
@@ -493,9 +555,8 @@ static BuiltinImplResult translateBuiltinBit32Shift(
 
     if (!knownGoodShift)
     {
-        IrOp block = build.block(IrBlockKind::Internal);
-        build.inst(IrCmd::JUMP_CMP_INT, vbi, build.constInt(32), build.cond(IrCondition::UnsignedGreaterEqual), fallback, block);
-        build.beginBlock(block);
+        // unsigned(s) < 32
+        build.inst(IrCmd::CHECK_CMP_INT, vbi, build.constInt(32), build.cond(IrCondition::UnsignedLess), build.vmExit(pcpos));
     }
 
     IrOp shift = build.inst(cmd, vaui, vbi);
@@ -506,7 +567,7 @@ static BuiltinImplResult translateBuiltinBit32Shift(
     if (ra != arg)
         build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
 
-    return {BuiltinImplType::UsesFallback, 1};
+    return {BuiltinImplType::Full, 1};
 }
 
 static BuiltinImplResult translateBuiltinBit32Rotate(IrBuilder& build, IrCmd cmd, int nparams, int ra, int arg, IrOp args, int nresults, int pcpos)
@@ -534,17 +595,7 @@ static BuiltinImplResult translateBuiltinBit32Rotate(IrBuilder& build, IrCmd cmd
     return {BuiltinImplType::Full, 1};
 }
 
-static BuiltinImplResult translateBuiltinBit32Extract(
-    IrBuilder& build,
-    int nparams,
-    int ra,
-    int arg,
-    IrOp args,
-    IrOp arg3,
-    int nresults,
-    IrOp fallback,
-    int pcpos
-)
+static BuiltinImplResult translateBuiltinBit32Extract(IrBuilder& build, int nparams, int ra, int arg, IrOp args, IrOp arg3, int nresults, int pcpos)
 {
     if (nparams < 2 || nresults > 1)
         return {BuiltinImplType::None, -1};
@@ -580,9 +631,8 @@ static BuiltinImplResult translateBuiltinBit32Extract(
         {
             IrOp f = build.inst(IrCmd::NUM_TO_INT, vb);
 
-            IrOp block = build.block(IrBlockKind::Internal);
-            build.inst(IrCmd::JUMP_CMP_INT, f, build.constInt(32), build.cond(IrCondition::UnsignedGreaterEqual), fallback, block);
-            build.beginBlock(block);
+            // unsigned(f) < 32
+            build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(32), build.cond(IrCondition::UnsignedLess), build.vmExit(pcpos));
 
             IrOp shift = build.inst(IrCmd::BITRSHIFT_UINT, n, f);
             value = build.inst(IrCmd::BITAND_UINT, shift, build.constInt(1));
@@ -594,20 +644,14 @@ static BuiltinImplResult translateBuiltinBit32Extract(
 
         builtinCheckDouble(build, arg3, pcpos);
         IrOp vc = builtinLoadDouble(build, arg3);
+
         IrOp w = build.inst(IrCmd::NUM_TO_INT, vc);
-
-        IrOp block1 = build.block(IrBlockKind::Internal);
-        build.inst(IrCmd::JUMP_CMP_INT, f, build.constInt(0), build.cond(IrCondition::Less), fallback, block1);
-        build.beginBlock(block1);
-
-        IrOp block2 = build.block(IrBlockKind::Internal);
-        build.inst(IrCmd::JUMP_CMP_INT, w, build.constInt(1), build.cond(IrCondition::Less), fallback, block2);
-        build.beginBlock(block2);
-
-        IrOp block3 = build.block(IrBlockKind::Internal);
         IrOp fw = build.inst(IrCmd::ADD_INT, f, w);
-        build.inst(IrCmd::JUMP_CMP_INT, fw, build.constInt(33), build.cond(IrCondition::Less), block3, fallback);
-        build.beginBlock(block3);
+
+        // f >= 0 && w > 0 && f + w <= 32
+        build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(0), build.cond(IrCondition::GreaterEqual), build.vmExit(pcpos));
+        build.inst(IrCmd::CHECK_CMP_INT, w, build.constInt(0), build.cond(IrCondition::Greater), build.vmExit(pcpos));
+        build.inst(IrCmd::CHECK_CMP_INT, fw, build.constInt(32), build.cond(IrCondition::LessEqual), build.vmExit(pcpos));
 
         IrOp shift = build.inst(IrCmd::BITLSHIFT_UINT, build.constInt(0xfffffffe), build.inst(IrCmd::SUB_INT, w, build.constInt(1)));
         IrOp m = build.inst(IrCmd::BITNOT_UINT, shift);
@@ -621,7 +665,7 @@ static BuiltinImplResult translateBuiltinBit32Extract(
     if (ra != arg)
         build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
 
-    return {BuiltinImplType::UsesFallback, 1};
+    return {BuiltinImplType::Full, 1};
 }
 
 static BuiltinImplResult translateBuiltinBit32ExtractK(IrBuilder& build, int nparams, int ra, int arg, IrOp args, int nresults, int pcpos)
@@ -681,17 +725,7 @@ static BuiltinImplResult translateBuiltinBit32Unary(IrBuilder& build, IrCmd cmd,
     return {BuiltinImplType::Full, 1};
 }
 
-static BuiltinImplResult translateBuiltinBit32Replace(
-    IrBuilder& build,
-    int nparams,
-    int ra,
-    int arg,
-    IrOp args,
-    IrOp arg3,
-    int nresults,
-    IrOp fallback,
-    int pcpos
-)
+static BuiltinImplResult translateBuiltinBit32Replace(IrBuilder& build, int nparams, int ra, int arg, IrOp args, IrOp arg3, int nresults, int pcpos)
 {
     if (nparams < 3 || nresults > 1)
         return {BuiltinImplType::None, -1};
@@ -711,9 +745,8 @@ static BuiltinImplResult translateBuiltinBit32Replace(
     IrOp value;
     if (nparams == 3)
     {
-        IrOp block = build.block(IrBlockKind::Internal);
-        build.inst(IrCmd::JUMP_CMP_INT, f, build.constInt(32), build.cond(IrCondition::UnsignedGreaterEqual), fallback, block);
-        build.beginBlock(block);
+        // unsigned(f) < 32
+        build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(32), build.cond(IrCondition::UnsignedLess), build.vmExit(pcpos));
 
         IrOp m = build.constInt(1);
         IrOp shift = build.inst(IrCmd::BITLSHIFT_UINT, m, f);
@@ -729,20 +762,14 @@ static BuiltinImplResult translateBuiltinBit32Replace(
     {
         builtinCheckDouble(build, build.vmReg(vmRegOp(args) + 2), pcpos);
         IrOp vd = builtinLoadDouble(build, build.vmReg(vmRegOp(args) + 2));
+
         IrOp w = build.inst(IrCmd::NUM_TO_INT, vd);
-
-        IrOp block1 = build.block(IrBlockKind::Internal);
-        build.inst(IrCmd::JUMP_CMP_INT, f, build.constInt(0), build.cond(IrCondition::Less), fallback, block1);
-        build.beginBlock(block1);
-
-        IrOp block2 = build.block(IrBlockKind::Internal);
-        build.inst(IrCmd::JUMP_CMP_INT, w, build.constInt(1), build.cond(IrCondition::Less), fallback, block2);
-        build.beginBlock(block2);
-
-        IrOp block3 = build.block(IrBlockKind::Internal);
         IrOp fw = build.inst(IrCmd::ADD_INT, f, w);
-        build.inst(IrCmd::JUMP_CMP_INT, fw, build.constInt(33), build.cond(IrCondition::Less), block3, fallback);
-        build.beginBlock(block3);
+
+        // f >= 0 && w > 0 && f + w <= 32
+        build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(0), build.cond(IrCondition::GreaterEqual), build.vmExit(pcpos));
+        build.inst(IrCmd::CHECK_CMP_INT, w, build.constInt(0), build.cond(IrCondition::Greater), build.vmExit(pcpos));
+        build.inst(IrCmd::CHECK_CMP_INT, fw, build.constInt(32), build.cond(IrCondition::LessEqual), build.vmExit(pcpos));
 
         IrOp shift1 = build.inst(IrCmd::BITLSHIFT_UINT, build.constInt(0xfffffffe), build.inst(IrCmd::SUB_INT, w, build.constInt(1)));
         IrOp m = build.inst(IrCmd::BITNOT_UINT, shift1);
@@ -762,25 +789,61 @@ static BuiltinImplResult translateBuiltinBit32Replace(
     if (ra != arg)
         build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
 
-    return {BuiltinImplType::UsesFallback, 1};
+    return {BuiltinImplType::Full, 1};
 }
 
 static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, int ra, int arg, IrOp args, IrOp arg3, int nresults, int pcpos)
 {
-    if (nparams < 3 || nresults > 1)
+    if (nparams < 2 || nresults > 1)
         return {BuiltinImplType::None, -1};
 
     CODEGEN_ASSERT(LUA_VECTOR_SIZE == 3);
 
-    builtinCheckDouble(build, build.vmReg(arg), pcpos);
-    builtinCheckDouble(build, args, pcpos);
-    builtinCheckDouble(build, arg3, pcpos);
+    if (nparams == 2)
+    {
+        builtinCheckDouble(build, build.vmReg(arg), pcpos);
+        builtinCheckDouble(build, args, pcpos);
 
-    IrOp x = builtinLoadDouble(build, build.vmReg(arg));
-    IrOp y = builtinLoadDouble(build, args);
-    IrOp z = builtinLoadDouble(build, arg3);
+        IrOp x = builtinLoadDouble(build, build.vmReg(arg));
+        IrOp y = builtinLoadDouble(build, args);
 
-    build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), x, y, z);
+        if constexpr (LUA_VECTOR_DOUBLE == 1)
+        {
+            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, x, y, build.constDouble(0.0)));
+        }
+        else
+        {
+            IrOp xf = build.inst(IrCmd::NUM_TO_FLOAT, x);
+            IrOp yf = build.inst(IrCmd::NUM_TO_FLOAT, y);
+
+            build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xf, yf, build.constDouble(0.0));
+        }
+    }
+    else
+    {
+        builtinCheckDouble(build, build.vmReg(arg), pcpos);
+        builtinCheckDouble(build, args, pcpos);
+        builtinCheckDouble(build, arg3, pcpos);
+
+        IrOp x = builtinLoadDouble(build, build.vmReg(arg));
+        IrOp y = builtinLoadDouble(build, args);
+        IrOp z = builtinLoadDouble(build, arg3);
+
+        if constexpr (LUA_VECTOR_DOUBLE == 1)
+        {
+            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, x, y, z));
+        }
+        else
+        {
+
+            IrOp xf = build.inst(IrCmd::NUM_TO_FLOAT, x);
+            IrOp yf = build.inst(IrCmd::NUM_TO_FLOAT, y);
+            IrOp zf = build.inst(IrCmd::NUM_TO_FLOAT, z);
+
+            build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xf, yf, zf);
+        }
+    }
+
     build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
 
     return {BuiltinImplType::Full, 1};
@@ -815,7 +878,7 @@ static BuiltinImplResult translateBuiltinTableInsert(IrBuilder& build, int npara
 
         // Compiler only generates FASTCALL*K for source-level constants, so dynamic imports are not affected
         CODEGEN_ASSERT(build.function.proto);
-        IrOp argstag = args.kind == IrOpKind::VmConst ? build.constTag(build.function.proto->k[vmConstOp(args)].tt) : build.undef();
+        IrOp argstag = args.kind == IrOpKind::VmConst ? build.constTag(ttype(&build.function.proto->k[vmConstOp(args)])) : build.undef();
 
         build.inst(IrCmd::BARRIER_TABLE_FORWARD, table, args, argstag);
     }
@@ -855,7 +918,7 @@ static void translateBufferArgsAndCheckBounds(
     build.loadAndCheckTag(build.vmReg(arg), LUA_TBUFFER, build.vmExit(pcpos));
     builtinCheckDouble(build, args, pcpos);
 
-    if (nparams == 3)
+    if (nparams >= 3)
         builtinCheckDouble(build, arg3, pcpos);
 
     buf = build.inst(IrCmd::LOAD_POINTER, build.vmReg(arg));
@@ -863,7 +926,7 @@ static void translateBufferArgsAndCheckBounds(
     IrOp numIndex = builtinLoadDouble(build, args);
     intIndex = build.inst(IrCmd::NUM_TO_INT, numIndex);
 
-    build.inst(IrCmd::CHECK_BUFFER_LEN, buf, intIndex, build.constInt(size), build.vmExit(pcpos));
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buf, intIndex, build.constInt(0), build.constInt(size), build.undef(), build.vmExit(pcpos));
 }
 
 static BuiltinImplResult translateBuiltinBufferRead(
@@ -886,7 +949,8 @@ static BuiltinImplResult translateBuiltinBufferRead(
     IrOp buf, intIndex;
     translateBufferArgsAndCheckBounds(build, nparams, arg, args, arg3, size, pcpos, buf, intIndex);
 
-    IrOp result = build.inst(readCmd, buf, intIndex);
+    IrOp result = build.inst(readCmd, buf, intIndex, build.constTag(LUA_TBUFFER));
+
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), convCmd == IrCmd::NOP ? result : build.inst(convCmd, result));
     build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
 
@@ -914,7 +978,99 @@ static BuiltinImplResult translateBuiltinBufferWrite(
     translateBufferArgsAndCheckBounds(build, nparams, arg, args, arg3, size, pcpos, buf, intIndex);
 
     IrOp numValue = builtinLoadDouble(build, arg3);
-    build.inst(writeCmd, buf, intIndex, convCmd == IrCmd::NOP ? numValue : build.inst(convCmd, numValue));
+
+    build.inst(writeCmd, buf, intIndex, convCmd == IrCmd::NOP ? numValue : build.inst(convCmd, numValue), build.constTag(LUA_TBUFFER));
+
+    return {BuiltinImplType::Full, 0};
+}
+
+// buffer.readvectorf32x{2,3}: read 'count' contiguous f32 components and construct a vector (missing components are zeroed).
+static BuiltinImplResult translateBuiltinBufferReadVector(
+    IrBuilder& build,
+    int nparams,
+    int ra,
+    int arg,
+    IrOp args,
+    IrOp arg3,
+    int nresults,
+    int pcpos,
+    int count
+)
+{
+    if (nparams < 2 || nresults > 1)
+        return {BuiltinImplType::None, -1};
+
+    IrOp buf, intIndex;
+    translateBufferArgsAndCheckBounds(build, nparams, arg, args, arg3, count * 4, pcpos, buf, intIndex);
+
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        // vector components are stored as doubles; there is no single wide move, so read each f32 lane and widen
+        IrOp xd = build.inst(IrCmd::FLOAT_TO_NUM, build.inst(IrCmd::BUFFER_READF32, buf, intIndex, build.constTag(LUA_TBUFFER)));
+        IrOp yd = build.inst(
+            IrCmd::FLOAT_TO_NUM, build.inst(IrCmd::BUFFER_READF32, buf, build.inst(IrCmd::ADD_INT, intIndex, build.constInt(4)), build.constTag(LUA_TBUFFER))
+        );
+        IrOp zd = count >= 3 ? build.inst(
+                                   IrCmd::FLOAT_TO_NUM,
+                                   build.inst(IrCmd::BUFFER_READF32, buf, build.inst(IrCmd::ADD_INT, intIndex, build.constInt(8)), build.constTag(LUA_TBUFFER))
+                               )
+                             : build.constDouble(0.0);
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, xd, yd, zd));
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+    }
+    else
+    {
+        IrOp vec = build.inst(IrCmd::BUFFER_READVECTOR, buf, intIndex, build.constTag(LUA_TBUFFER), build.constInt(count));
+        build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), build.inst(IrCmd::TAG_VECTOR, vec));
+    }
+
+    return {BuiltinImplType::Full, 1};
+}
+
+// buffer.writevectorf32x{2,3}: write 'count' contiguous f32 components from a vector argument.
+static BuiltinImplResult translateBuiltinBufferWriteVector(
+    IrBuilder& build,
+    int nparams,
+    int ra,
+    int arg,
+    IrOp args,
+    IrOp arg3,
+    int nresults,
+    int pcpos,
+    int count
+)
+{
+    if (nparams < 3 || nresults > 0 || arg3.kind == IrOpKind::Constant)
+        return {BuiltinImplType::None, -1};
+
+    build.loadAndCheckTag(build.vmReg(arg), LUA_TBUFFER, build.vmExit(pcpos));
+    builtinCheckDouble(build, args, pcpos);
+    build.loadAndCheckTag(arg3, LUA_TVECTOR, build.vmExit(pcpos));
+
+    IrOp buf = build.inst(IrCmd::LOAD_POINTER, build.vmReg(arg));
+
+    IrOp numIndex = builtinLoadDouble(build, args);
+    IrOp intIndex = build.inst(IrCmd::NUM_TO_INT, numIndex);
+
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buf, intIndex, build.constInt(0), build.constInt(count * 4), build.undef(), build.vmExit(pcpos));
+
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        // vector components are stored as doubles; narrow each to f32 and write the lanes individually
+        IrOp vptr = build.inst(IrCmd::LOAD_POINTER, arg3);
+        for (int i = 0; i < count; i++)
+        {
+            IrOp component =
+                build.inst(IrCmd::NUM_TO_FLOAT, build.inst(IrCmd::BUFFER_READF64, vptr, build.constInt(i * 8), build.constTag(LUA_TVECTOR)));
+            IrOp offset = i == 0 ? intIndex : build.inst(IrCmd::ADD_INT, intIndex, build.constInt(i * 4));
+            build.inst(IrCmd::BUFFER_WRITEF32, buf, offset, component, build.constTag(LUA_TBUFFER));
+        }
+    }
+    else
+    {
+        IrOp vec = build.inst(IrCmd::LOAD_TVALUE, arg3);
+        build.inst(IrCmd::BUFFER_WRITEVECTOR, buf, intIndex, vec, build.constTag(LUA_TBUFFER), build.constInt(count));
+    }
 
     return {BuiltinImplType::Full, 0};
 }
@@ -937,14 +1093,35 @@ static BuiltinImplResult translateBuiltinVectorMagnitude(
 
     build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
 
-    IrOp a = build.inst(IrCmd::LOAD_TVALUE, arg1, build.constInt(0));
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp aptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp ax = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp ay = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp az = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    IrOp sum = build.inst(IrCmd::DOT_VEC, a, a);
+        IrOp xx = build.inst(IrCmd::MUL_NUM, ax, ax);
+        IrOp yy = build.inst(IrCmd::MUL_NUM, ay, ay);
+        IrOp zz = build.inst(IrCmd::MUL_NUM, az, az);
+        IrOp sum = build.inst(IrCmd::ADD_NUM, xx, build.inst(IrCmd::ADD_NUM, yy, zz));
 
-    IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
+        IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
 
-    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), mag);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), mag);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+    }
+    else
+    {
+        IrOp a = build.inst(IrCmd::LOAD_TVALUE, arg1, build.constInt(0));
+
+        IrOp sum = FFlag::LuauCodegenMultiLaneDot ? build.inst(IrCmd::DOT_VEC, a, a, build.constInt(3)) : build.inst(IrCmd::DOT_VEC, a, a);
+        IrOp mag = build.inst(IrCmd::SQRT_FLOAT, sum);
+
+        mag = build.inst(IrCmd::FLOAT_TO_NUM, mag);
+
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), mag);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+    }
 
     return {BuiltinImplType::Full, 1};
 }
@@ -967,18 +1144,43 @@ static BuiltinImplResult translateBuiltinVectorNormalize(
 
     build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
 
-    IrOp a = build.inst(IrCmd::LOAD_TVALUE, arg1, build.constInt(0));
-    IrOp sum = build.inst(IrCmd::DOT_VEC, a, a);
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp aptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp ax = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp ay = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp az = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
-    IrOp inv = build.inst(IrCmd::DIV_NUM, build.constDouble(1.0), mag);
-    IrOp invvec = build.inst(IrCmd::NUM_TO_VEC, inv);
+        IrOp xx = build.inst(IrCmd::MUL_NUM, ax, ax);
+        IrOp yy = build.inst(IrCmd::MUL_NUM, ay, ay);
+        IrOp zz = build.inst(IrCmd::MUL_NUM, az, az);
+        IrOp sum = build.inst(IrCmd::ADD_NUM, xx, build.inst(IrCmd::ADD_NUM, yy, zz));
 
-    IrOp result = build.inst(IrCmd::MUL_VEC, a, invvec);
+        IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
+        IrOp inv = build.inst(IrCmd::DIV_NUM, build.constDouble(1.0), mag);
 
-    result = build.inst(IrCmd::TAG_VECTOR, result);
+        IrOp rx = build.inst(IrCmd::MUL_NUM, ax, inv);
+        IrOp ry = build.inst(IrCmd::MUL_NUM, ay, inv);
+        IrOp rz = build.inst(IrCmd::MUL_NUM, az, inv);
 
-    build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), result);
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+    }
+    else
+    {
+        IrOp a = build.inst(IrCmd::LOAD_TVALUE, arg1, build.constInt(0));
+        IrOp sum = FFlag::LuauCodegenMultiLaneDot ? build.inst(IrCmd::DOT_VEC, a, a, build.constInt(3)) : build.inst(IrCmd::DOT_VEC, a, a);
+
+        IrOp mag = build.inst(IrCmd::SQRT_FLOAT, sum);
+        IrOp inv = build.inst(IrCmd::DIV_FLOAT, build.constDouble(1.0f), mag);
+        IrOp invvec = build.inst(IrCmd::FLOAT_TO_VEC, inv);
+
+        IrOp result = build.inst(IrCmd::MUL_VEC, a, invvec);
+
+        result = build.inst(IrCmd::TAG_VECTOR, result);
+
+        build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), result);
+    }
 
     return {BuiltinImplType::Full, 1};
 }
@@ -993,28 +1195,60 @@ static BuiltinImplResult translateBuiltinVectorCross(IrBuilder& build, int npara
     build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
     build.loadAndCheckTag(args, LUA_TVECTOR, build.vmExit(pcpos));
 
-    IrOp x1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(0));
-    IrOp x2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(0));
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp aptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp bptr = build.inst(IrCmd::LOAD_POINTER, args);
 
-    IrOp y1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
-    IrOp y2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(4));
+        IrOp x1 = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp x2 = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(0), build.constTag(LUA_TVECTOR));
 
-    IrOp z1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
-    IrOp z2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(8));
+        IrOp y1 = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp y2 = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(8), build.constTag(LUA_TVECTOR));
 
-    IrOp y1z2 = build.inst(IrCmd::MUL_NUM, y1, z2);
-    IrOp z1y2 = build.inst(IrCmd::MUL_NUM, z1, y2);
-    IrOp xr = build.inst(IrCmd::SUB_NUM, y1z2, z1y2);
+        IrOp z1 = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+        IrOp z2 = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    IrOp z1x2 = build.inst(IrCmd::MUL_NUM, z1, x2);
-    IrOp x1z2 = build.inst(IrCmd::MUL_NUM, x1, z2);
-    IrOp yr = build.inst(IrCmd::SUB_NUM, z1x2, x1z2);
+        IrOp y1z2 = build.inst(IrCmd::MUL_NUM, y1, z2);
+        IrOp z1y2 = build.inst(IrCmd::MUL_NUM, z1, y2);
+        IrOp xr = build.inst(IrCmd::SUB_NUM, y1z2, z1y2);
 
-    IrOp x1y2 = build.inst(IrCmd::MUL_NUM, x1, y2);
-    IrOp y1x2 = build.inst(IrCmd::MUL_NUM, y1, x2);
-    IrOp zr = build.inst(IrCmd::SUB_NUM, x1y2, y1x2);
+        IrOp z1x2 = build.inst(IrCmd::MUL_NUM, z1, x2);
+        IrOp x1z2 = build.inst(IrCmd::MUL_NUM, x1, z2);
+        IrOp yr = build.inst(IrCmd::SUB_NUM, z1x2, x1z2);
 
-    build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xr, yr, zr);
+        IrOp x1y2 = build.inst(IrCmd::MUL_NUM, x1, y2);
+        IrOp y1x2 = build.inst(IrCmd::MUL_NUM, y1, x2);
+        IrOp zr = build.inst(IrCmd::SUB_NUM, x1y2, y1x2);
+
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, xr, yr, zr));
+    }
+    else
+    {
+        IrOp x1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(0));
+        IrOp x2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(0));
+
+        IrOp y1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
+        IrOp y2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(4));
+
+        IrOp z1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
+        IrOp z2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(8));
+
+        IrOp y1z2 = build.inst(IrCmd::MUL_FLOAT, y1, z2);
+        IrOp z1y2 = build.inst(IrCmd::MUL_FLOAT, z1, y2);
+        IrOp xr = build.inst(IrCmd::SUB_FLOAT, y1z2, z1y2);
+
+        IrOp z1x2 = build.inst(IrCmd::MUL_FLOAT, z1, x2);
+        IrOp x1z2 = build.inst(IrCmd::MUL_FLOAT, x1, z2);
+        IrOp yr = build.inst(IrCmd::SUB_FLOAT, z1x2, x1z2);
+
+        IrOp x1y2 = build.inst(IrCmd::MUL_FLOAT, x1, y2);
+        IrOp y1x2 = build.inst(IrCmd::MUL_FLOAT, y1, x2);
+        IrOp zr = build.inst(IrCmd::SUB_FLOAT, x1y2, y1x2);
+
+        build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xr, yr, zr);
+    }
+
     build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
 
     return {BuiltinImplType::Full, 1};
@@ -1030,13 +1264,83 @@ static BuiltinImplResult translateBuiltinVectorDot(IrBuilder& build, int nparams
     build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
     build.loadAndCheckTag(args, LUA_TVECTOR, build.vmExit(pcpos));
 
-    IrOp a = build.inst(IrCmd::LOAD_TVALUE, arg1, build.constInt(0));
-    IrOp b = build.inst(IrCmd::LOAD_TVALUE, args, build.constInt(0));
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp aptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp ax = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp ay = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp az = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    IrOp sum = build.inst(IrCmd::DOT_VEC, a, b);
+        IrOp bptr = build.inst(IrCmd::LOAD_POINTER, args);
+        IrOp bx = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp by = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp bz = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), sum);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+        IrOp xx = build.inst(IrCmd::MUL_NUM, ax, bx);
+        IrOp yy = build.inst(IrCmd::MUL_NUM, ay, by);
+        IrOp zz = build.inst(IrCmd::MUL_NUM, az, bz);
+
+        IrOp sum = build.inst(IrCmd::ADD_NUM, xx, build.inst(IrCmd::ADD_NUM, yy, zz));
+
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), sum);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+    }
+    else
+    {
+        IrOp a = build.inst(IrCmd::LOAD_TVALUE, arg1, build.constInt(0));
+        IrOp b = build.inst(IrCmd::LOAD_TVALUE, args, build.constInt(0));
+
+        IrOp sum = FFlag::LuauCodegenMultiLaneDot ? build.inst(IrCmd::DOT_VEC, a, b, build.constInt(3)) : build.inst(IrCmd::DOT_VEC, a, b);
+
+        sum = build.inst(IrCmd::FLOAT_TO_NUM, sum);
+
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), sum);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+    }
+
+    return {BuiltinImplType::Full, 1};
+}
+
+static BuiltinImplResult translateBuiltinVectorMap1x4(
+    IrBuilder& build,
+    IrCmd cmd,
+    int nparams,
+    int ra,
+    int arg,
+    IrOp args,
+    IrOp arg3,
+    int nresults,
+    int pcpos
+)
+{
+    IrOp arg1 = build.vmReg(arg);
+
+    if (nparams != 1 || nresults > 1 || arg1.kind == IrOpKind::Constant)
+        return {BuiltinImplType::None, -1};
+
+    build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
+
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp aptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp ax = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp ay = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp az = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+
+        IrOp rx = build.inst(cmd, ax);
+        IrOp ry = build.inst(cmd, ay);
+        IrOp rz = build.inst(cmd, az);
+
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+    }
+    else
+    {
+        IrOp value = build.inst(IrCmd::LOAD_TVALUE, arg1);
+        IrOp ret = build.inst(cmd, value);
+
+        build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), build.inst(IrCmd::TAG_VECTOR, ret));
+    }
 
     return {BuiltinImplType::Full, 1};
 }
@@ -1060,15 +1364,32 @@ static BuiltinImplResult translateBuiltinVectorMap1(
 
     build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
 
-    IrOp x1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(0));
-    IrOp y1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
-    IrOp z1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp aptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp x1 = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp y1 = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp z1 = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    IrOp xr = build.inst(cmd, x1);
-    IrOp yr = build.inst(cmd, y1);
-    IrOp zr = build.inst(cmd, z1);
+        IrOp xr = build.inst(cmd, x1);
+        IrOp yr = build.inst(cmd, y1);
+        IrOp zr = build.inst(cmd, z1);
 
-    build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xr, yr, zr);
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, xr, yr, zr));
+    }
+    else
+    {
+        IrOp x1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(0));
+        IrOp y1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
+        IrOp z1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
+
+        IrOp xr = build.inst(cmd, x1);
+        IrOp yr = build.inst(cmd, y1);
+        IrOp zr = build.inst(cmd, z1);
+
+        build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xr, yr, zr);
+    }
+
     build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
 
     return {BuiltinImplType::Full, 1};
@@ -1099,46 +1420,91 @@ static BuiltinImplResult translateBuiltinVectorClamp(
     IrOp block2 = build.block(IrBlockKind::Internal);
     IrOp block3 = build.block(IrBlockKind::Internal);
 
-    IrOp x = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(0));
-    IrOp xmin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(0));
-    IrOp xmax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(0));
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp valptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp vminptr = build.inst(IrCmd::LOAD_POINTER, args);
+        IrOp vmaxptr = build.inst(IrCmd::LOAD_POINTER, arg3);
 
-    build.inst(IrCmd::JUMP_CMP_NUM, xmin, xmax, build.cond(IrCondition::NotLessEqual), fallback, block1);
+        IrOp x = build.inst(IrCmd::BUFFER_READF64, valptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp xmin = build.inst(IrCmd::BUFFER_READF64, vminptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp xmax = build.inst(IrCmd::BUFFER_READF64, vmaxptr, build.constInt(0), build.constTag(LUA_TVECTOR));
 
-    build.beginBlock(block1);
+        build.inst(IrCmd::JUMP_CMP_NUM, xmin, xmax, build.cond(IrCondition::NotLessEqual), fallback, block1);
 
-    IrOp y = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
-    IrOp ymin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(4));
-    IrOp ymax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(4));
+        build.beginBlock(block1);
 
-    build.inst(IrCmd::JUMP_CMP_NUM, ymin, ymax, build.cond(IrCondition::NotLessEqual), fallback, block2);
+        IrOp y = build.inst(IrCmd::BUFFER_READF64, valptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp ymin = build.inst(IrCmd::BUFFER_READF64, vminptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp ymax = build.inst(IrCmd::BUFFER_READF64, vmaxptr, build.constInt(8), build.constTag(LUA_TVECTOR));
 
-    build.beginBlock(block2);
+        build.inst(IrCmd::JUMP_CMP_NUM, ymin, ymax, build.cond(IrCondition::NotLessEqual), fallback, block2);
 
-    IrOp z = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
-    IrOp zmin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(8));
-    IrOp zmax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(8));
+        build.beginBlock(block2);
 
-    build.inst(IrCmd::JUMP_CMP_NUM, zmin, zmax, build.cond(IrCondition::NotLessEqual), fallback, block3);
+        IrOp z = build.inst(IrCmd::BUFFER_READF64, valptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+        IrOp zmin = build.inst(IrCmd::BUFFER_READF64, vminptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+        IrOp zmax = build.inst(IrCmd::BUFFER_READF64, vmaxptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    build.beginBlock(block3);
+        build.inst(IrCmd::JUMP_CMP_NUM, zmin, zmax, build.cond(IrCondition::NotLessEqual), fallback, block3);
 
-    IrOp xtemp = build.inst(IrCmd::MAX_NUM, xmin, x);
-    IrOp xclamped = build.inst(IrCmd::MIN_NUM, xmax, xtemp);
+        build.beginBlock(block3);
 
-    IrOp ytemp = build.inst(IrCmd::MAX_NUM, ymin, y);
-    IrOp yclamped = build.inst(IrCmd::MIN_NUM, ymax, ytemp);
+        IrOp xtemp = build.inst(IrCmd::MAX_NUM, xmin, x);
+        IrOp xclamped = build.inst(IrCmd::MIN_NUM, xmax, xtemp);
 
-    IrOp ztemp = build.inst(IrCmd::MAX_NUM, zmin, z);
-    IrOp zclamped = build.inst(IrCmd::MIN_NUM, zmax, ztemp);
+        IrOp ytemp = build.inst(IrCmd::MAX_NUM, ymin, y);
+        IrOp yclamped = build.inst(IrCmd::MIN_NUM, ymax, ytemp);
 
-    build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xclamped, yclamped, zclamped);
+        IrOp ztemp = build.inst(IrCmd::MAX_NUM, zmin, z);
+        IrOp zclamped = build.inst(IrCmd::MIN_NUM, zmax, ztemp);
+
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, xclamped, yclamped, zclamped));
+    }
+    else
+    {
+        IrOp x = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(0));
+        IrOp xmin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(0));
+        IrOp xmax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(0));
+
+        build.inst(IrCmd::JUMP_CMP_FLOAT, xmin, xmax, build.cond(IrCondition::NotLessEqual), fallback, block1);
+
+        build.beginBlock(block1);
+
+        IrOp y = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
+        IrOp ymin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(4));
+        IrOp ymax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(4));
+
+        build.inst(IrCmd::JUMP_CMP_FLOAT, ymin, ymax, build.cond(IrCondition::NotLessEqual), fallback, block2);
+
+        build.beginBlock(block2);
+
+        IrOp z = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
+        IrOp zmin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(8));
+        IrOp zmax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(8));
+
+        build.inst(IrCmd::JUMP_CMP_FLOAT, zmin, zmax, build.cond(IrCondition::NotLessEqual), fallback, block3);
+
+        build.beginBlock(block3);
+
+        IrOp xtemp = build.inst(IrCmd::MAX_FLOAT, xmin, x);
+        IrOp xclamped = build.inst(IrCmd::MIN_FLOAT, xmax, xtemp);
+
+        IrOp ytemp = build.inst(IrCmd::MAX_FLOAT, ymin, y);
+        IrOp yclamped = build.inst(IrCmd::MIN_FLOAT, ymax, ytemp);
+
+        IrOp ztemp = build.inst(IrCmd::MAX_FLOAT, zmin, z);
+        IrOp zclamped = build.inst(IrCmd::MIN_FLOAT, zmax, ztemp);
+
+        build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xclamped, yclamped, zclamped);
+    }
+
     build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
 
     return {BuiltinImplType::UsesFallback, 1};
 }
 
-static BuiltinImplResult translateBuiltinVectorMap2(
+static BuiltinImplResult translateBuiltinVectorMinMax(
     IrBuilder& build,
     IrCmd cmd,
     int nparams,
@@ -1158,24 +1524,39 @@ static BuiltinImplResult translateBuiltinVectorMap2(
     build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
     build.loadAndCheckTag(args, LUA_TVECTOR, build.vmExit(pcpos));
 
-    IrOp x1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(0));
-    IrOp y1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
-    IrOp z1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
+    if constexpr (LUA_VECTOR_DOUBLE == 1)
+    {
+        IrOp aptr = build.inst(IrCmd::LOAD_POINTER, arg1);
+        IrOp ax = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp ay = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp az = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    IrOp x2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(0));
-    IrOp y2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(4));
-    IrOp z2 = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(8));
+        IrOp bptr = build.inst(IrCmd::LOAD_POINTER, args);
+        IrOp bx = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(0), build.constTag(LUA_TVECTOR));
+        IrOp by = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(8), build.constTag(LUA_TVECTOR));
+        IrOp bz = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-    IrOp xr = build.inst(cmd, x1, x2);
-    IrOp yr = build.inst(cmd, y1, y2);
-    IrOp zr = build.inst(cmd, z1, z2);
+        // Swapped arguments are required for consistency with VM builtins
+        IrOp rx = build.inst(cmd, bx, ax);
+        IrOp ry = build.inst(cmd, by, ay);
+        IrOp rz = build.inst(cmd, bz, az);
 
-    build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xr, yr, zr);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+    }
+    else
+    {
+        IrOp value1 = build.inst(IrCmd::LOAD_TVALUE, arg1);
+        IrOp value2 = build.inst(IrCmd::LOAD_TVALUE, args);
+
+        // Swapped arguments are required for consistency with VM builtins
+        IrOp ret = build.inst(cmd, value2, value1);
+
+        build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), build.inst(IrCmd::TAG_VECTOR, ret));
+    }
 
     return {BuiltinImplType::Full, 1};
 }
-
 
 BuiltinImplResult translateBuiltin(
     IrBuilder& build,
@@ -1243,27 +1624,27 @@ BuiltinImplResult translateBuiltin(
     case LBF_MATH_MODF:
         return translateBuiltinNumberTo2Number(build, LuauBuiltinFunction(bfid), nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_BAND:
-        return translateBuiltinBit32BinaryOp(build, IrCmd::BITAND_UINT, /* btest= */ false, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinBit32MultiargOp(build, IrCmd::BITAND_UINT, /* btest= */ false, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_BIT32_BOR:
-        return translateBuiltinBit32BinaryOp(build, IrCmd::BITOR_UINT, /* btest= */ false, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinBit32MultiargOp(build, IrCmd::BITOR_UINT, /* btest= */ false, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_BIT32_BXOR:
-        return translateBuiltinBit32BinaryOp(build, IrCmd::BITXOR_UINT, /* btest= */ false, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinBit32MultiargOp(build, IrCmd::BITXOR_UINT, /* btest= */ false, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_BIT32_BTEST:
-        return translateBuiltinBit32BinaryOp(build, IrCmd::BITAND_UINT, /* btest= */ true, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinBit32MultiargOp(build, IrCmd::BITAND_UINT, /* btest= */ true, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_BIT32_BNOT:
         return translateBuiltinBit32Bnot(build, nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_LSHIFT:
-        return translateBuiltinBit32Shift(build, IrCmd::BITLSHIFT_UINT, nparams, ra, arg, args, nresults, fallback, pcpos);
+        return translateBuiltinBit32Shift(build, IrCmd::BITLSHIFT_UINT, nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_RSHIFT:
-        return translateBuiltinBit32Shift(build, IrCmd::BITRSHIFT_UINT, nparams, ra, arg, args, nresults, fallback, pcpos);
+        return translateBuiltinBit32Shift(build, IrCmd::BITRSHIFT_UINT, nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_ARSHIFT:
-        return translateBuiltinBit32Shift(build, IrCmd::BITARSHIFT_UINT, nparams, ra, arg, args, nresults, fallback, pcpos);
+        return translateBuiltinBit32Shift(build, IrCmd::BITARSHIFT_UINT, nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_LROTATE:
         return translateBuiltinBit32Rotate(build, IrCmd::BITLROTATE_UINT, nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_RROTATE:
         return translateBuiltinBit32Rotate(build, IrCmd::BITRROTATE_UINT, nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_EXTRACT:
-        return translateBuiltinBit32Extract(build, nparams, ra, arg, args, arg3, nresults, fallback, pcpos);
+        return translateBuiltinBit32Extract(build, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_BIT32_EXTRACTK:
         return translateBuiltinBit32ExtractK(build, nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_COUNTLZ:
@@ -1271,7 +1652,7 @@ BuiltinImplResult translateBuiltin(
     case LBF_BIT32_COUNTRZ:
         return translateBuiltinBit32Unary(build, IrCmd::BITCOUNTRZ_UINT, nparams, ra, arg, args, nresults, pcpos);
     case LBF_BIT32_REPLACE:
-        return translateBuiltinBit32Replace(build, nparams, ra, arg, args, arg3, nresults, fallback, pcpos);
+        return translateBuiltinBit32Replace(build, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_TYPE:
         return translateBuiltinType(build, nparams, ra, arg, args, nresults);
     case LBF_TYPEOF:
@@ -1303,13 +1684,21 @@ BuiltinImplResult translateBuiltin(
     case LBF_BUFFER_WRITEU32:
         return translateBuiltinBufferWrite(build, nparams, ra, arg, args, arg3, nresults, pcpos, IrCmd::BUFFER_WRITEI32, 4, IrCmd::NUM_TO_UINT);
     case LBF_BUFFER_READF32:
-        return translateBuiltinBufferRead(build, nparams, ra, arg, args, arg3, nresults, pcpos, IrCmd::BUFFER_READF32, 4, IrCmd::NOP);
+        return translateBuiltinBufferRead(build, nparams, ra, arg, args, arg3, nresults, pcpos, IrCmd::BUFFER_READF32, 4, IrCmd::FLOAT_TO_NUM);
     case LBF_BUFFER_WRITEF32:
-        return translateBuiltinBufferWrite(build, nparams, ra, arg, args, arg3, nresults, pcpos, IrCmd::BUFFER_WRITEF32, 4, IrCmd::NOP);
+        return translateBuiltinBufferWrite(build, nparams, ra, arg, args, arg3, nresults, pcpos, IrCmd::BUFFER_WRITEF32, 4, IrCmd::NUM_TO_FLOAT);
     case LBF_BUFFER_READF64:
         return translateBuiltinBufferRead(build, nparams, ra, arg, args, arg3, nresults, pcpos, IrCmd::BUFFER_READF64, 8, IrCmd::NOP);
     case LBF_BUFFER_WRITEF64:
         return translateBuiltinBufferWrite(build, nparams, ra, arg, args, arg3, nresults, pcpos, IrCmd::BUFFER_WRITEF64, 8, IrCmd::NOP);
+    case LBF_BUFFER_READVECTORF32X2:
+        return translateBuiltinBufferReadVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 2);
+    case LBF_BUFFER_READVECTORF32X3:
+        return translateBuiltinBufferReadVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 3);
+    case LBF_BUFFER_WRITEVECTORF32X2:
+        return translateBuiltinBufferWriteVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 2);
+    case LBF_BUFFER_WRITEVECTORF32X3:
+        return translateBuiltinBufferWriteVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 3);
     case LBF_VECTOR_MAGNITUDE:
         return translateBuiltinVectorMagnitude(build, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_VECTOR_NORMALIZE:
@@ -1319,21 +1708,27 @@ BuiltinImplResult translateBuiltin(
     case LBF_VECTOR_DOT:
         return translateBuiltinVectorDot(build, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_VECTOR_FLOOR:
-        return translateBuiltinVectorMap1(build, IrCmd::FLOOR_NUM, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinVectorMap1x4(
+            build, condvectordouble(IrCmd::FLOOR_NUM, IrCmd::FLOOR_VEC), nparams, ra, arg, args, arg3, nresults, pcpos
+        );
     case LBF_VECTOR_CEIL:
-        return translateBuiltinVectorMap1(build, IrCmd::CEIL_NUM, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinVectorMap1x4(build, condvectordouble(IrCmd::CEIL_NUM, IrCmd::CEIL_VEC), nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_VECTOR_ABS:
-        return translateBuiltinVectorMap1(build, IrCmd::ABS_NUM, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinVectorMap1x4(build, condvectordouble(IrCmd::ABS_NUM, IrCmd::ABS_VEC), nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_VECTOR_SIGN:
-        return translateBuiltinVectorMap1(build, IrCmd::SIGN_NUM, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinVectorMap1(build, condvectordouble(IrCmd::SIGN_NUM, IrCmd::SIGN_FLOAT), nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_VECTOR_CLAMP:
         return translateBuiltinVectorClamp(build, nparams, ra, arg, args, arg3, nresults, fallback, pcpos);
     case LBF_VECTOR_MIN:
-        return translateBuiltinVectorMap2(build, IrCmd::MIN_NUM, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinVectorMinMax(build, condvectordouble(IrCmd::MIN_NUM, IrCmd::MIN_VEC), nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_VECTOR_MAX:
-        return translateBuiltinVectorMap2(build, IrCmd::MAX_NUM, nparams, ra, arg, args, arg3, nresults, pcpos);
+        return translateBuiltinVectorMinMax(build, condvectordouble(IrCmd::MAX_NUM, IrCmd::MAX_VEC), nparams, ra, arg, args, arg3, nresults, pcpos);
+    case LBF_VECTOR_LERP:
+        return translateBuiltinVectorLerp(build, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_MATH_LERP:
         return translateBuiltinMathLerp(build, nparams, ra, arg, args, arg3, nresults, fallback, pcpos);
+    case LBF_MATH_ISNAN:
+        return translateBuiltinMathIsNan(build, nparams, ra, arg, args, nresults, pcpos);
     default:
         return {BuiltinImplType::None, -1};
     }

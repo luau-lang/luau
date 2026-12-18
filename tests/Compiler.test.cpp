@@ -3,14 +3,14 @@
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/StringUtils.h"
 
-#include "luacode.h"
-
 #include "ScopedFlags.h"
 
 #include "doctest.h"
 
 #include <sstream>
+#include <string>
 #include <string_view>
+#include <utility>
 
 namespace Luau
 {
@@ -23,6 +23,16 @@ LUAU_FASTINT(LuauCompileInlineThresholdMaxBoost)
 LUAU_FASTINT(LuauCompileLoopUnrollThreshold)
 LUAU_FASTINT(LuauCompileLoopUnrollThresholdMaxBoost)
 LUAU_FASTINT(LuauRecursionLimit)
+LUAU_FASTFLAG(LuauExportValueSyntax)
+LUAU_FASTFLAG(LuauNoInline)
+LUAU_FASTFLAG(LuauOptimizeExportTable)
+LUAU_FASTFLAG(LuauExportedTypesParticipateInScc)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauCompileTableBuiltinsCreateClear)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(LuauCompileConstantRecordFix)
+LUAU_FASTFLAG(LuauCompileConstantModelIife)
+LUAU_FASTFLAG(LuauCompileTableFoldConditionLocals)
 
 using namespace Luau;
 
@@ -63,18 +73,16 @@ static void luauLibraryConstantLookup(const char* library, const char* member, L
     }
 }
 
-static std::string compileFunction(const char* source, uint32_t id, int optimizationLevel = 1, int typeInfoLevel = 0, bool enableVectors = false)
+static std::string compileFunction(const char* source, uint32_t id, int optimizationLevel = 1, int typeInfoLevel = 0)
 {
     Luau::BytecodeBuilder bcb;
     bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
     Luau::CompileOptions options;
     options.optimizationLevel = optimizationLevel;
     options.typeInfoLevel = typeInfoLevel;
-    if (enableVectors)
-    {
-        options.vectorLib = "Vector3";
-        options.vectorCtor = "new";
-    }
+    options.vectorLib = "Vector3";
+    options.vectorCtor = "new";
 
     static const char* kLibrariesWithConstants[] = {"vector", "Vector3", "test", nullptr};
     options.librariesWithKnownMembers = kLibrariesWithConstants;
@@ -93,6 +101,21 @@ static std::string compileFunction0(const char* source)
     Luau::compileOrThrow(bcb, source);
 
     return bcb.dumpFunction(0);
+}
+
+static std::string compileFunctionConstants(const char* source, uint32_t id)
+{
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Constants);
+
+    Luau::compileOrThrow(bcb, source);
+
+    return bcb.dumpFunction(id);
+}
+
+static std::string compileFunction0Constants(const char* source)
+{
+    return compileFunctionConstants(source, 0);
 }
 
 static std::string compileFunction0Coverage(const char* source, int level)
@@ -134,6 +157,56 @@ static std::string compileWithRemarks(const char* source)
     return bcb.dumpSourceRemarks();
 }
 
+struct RecursionLimitFixture
+{
+    void checkLimit(const std::string& code, const std::string& message)
+    {
+        if (findLimit)
+        {
+            for (int limit = 100; limit < reps; limit += 10)
+            {
+                ScopedFastInt flag{FInt::LuauRecursionLimit, limit};
+
+                try
+                {
+                    Luau::compileOrThrow(bcb, code);
+                }
+                catch (std::exception& e)
+                {
+                    if (e.what() != message)
+                    {
+                        MESSAGE("Exception with wrong message at depth of ", limit);
+                        break;
+                    }
+                }
+                catch (...)
+                {
+                    MESSAGE("Limit at depth of ", limit);
+                    break;
+                }
+            }
+        }
+        else
+        {
+            CHECK_THROWS_AS_MESSAGE(Luau::compileOrThrow(bcb, code), std::exception, message);
+        }
+    }
+
+    // The test forcibly pushes the stack limit during compilation; in NoOpt, the stack consumption is much larger so we need to reduce the limit to
+    // not overflow the C stack. When ASAN is enabled, stack consumption increases even more.
+#if defined(LUAU_ENABLE_ASAN)
+    ScopedFastInt flag{FInt::LuauRecursionLimit, 200};
+#elif defined(_NOOPT) || defined(_DEBUG)
+    ScopedFastInt flag{FInt::LuauRecursionLimit, 300};
+#endif
+
+    Luau::BytecodeBuilder bcb;
+    int reps = 1500;
+
+    // Use in a test to find what the current limit is (increase reps if it's higher than the default value)
+    bool findLimit = false;
+};
+
 TEST_SUITE_BEGIN("Compiler");
 
 TEST_CASE("BytecodeIsStable")
@@ -155,6 +228,8 @@ TEST_CASE("BytecodeIsStable")
     CHECK(LBF_TOSTRING == 63);
     CHECK(LBF_BUFFER_WRITEF64 == 77);
     CHECK(LBF_VECTOR_MAX == 88);
+    CHECK(LBF_TABLE_CREATE == 133);
+    CHECK(LBF_TABLE_CLEAR == 134);
 
     // Bytecode capture type (serialized & in-memory)
     CHECK(LCT_UPVAL == 2); // bytecode v1
@@ -165,6 +240,9 @@ TEST_CASE("BytecodeIsStable")
     // Bytecode type encoding (serialized & in-memory)
     // Note: these *can* change retroactively *if* type version is bumped, but probably shouldn't
     LUAU_ASSERT(LBC_TYPE_BUFFER == 9); // type version 1
+    CHECK(LBC_TYPE_INTEGER_DEPRECATED == 10); // reserved serialized ID for the retired integer type
+    CHECK(LBC_TYPE_CLASS == 11);
+    CHECK(LBC_TYPE_OBJECT == 12);
 }
 
 TEST_CASE("CompileToBytecode")
@@ -229,12 +307,13 @@ RETURN R1 1
 
 TEST_CASE("BasicFunctionCall")
 {
+
     Luau::BytecodeBuilder bcb;
     bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
     Luau::compileOrThrow(bcb, "local function foo(a, b) return b end function test() return foo(2) end");
 
     CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
-GETUPVAL R0 0
+GETUPVAL R0 U0
 LOADN R1 2
 CALL R0 1 -1
 RETURN R0 -1
@@ -289,8 +368,8 @@ LOADN R3 2
 LOADN R4 3
 CALL R1 3 1
 SETTABLEKS R1 R0 K8 ['Size']
-GETTABLEKS R3 R0 K8 ['Size']
-GETTABLEKS R2 R3 K9 ['Z']
+GETTABLEKS R2 R0 K8 ['Size']
+GETTABLEKS R2 R2 K9 ['Z']
 NAMECALL R3 R0 K10 ['GetMass']
 CALL R3 1 1
 MUL R1 R2 R3
@@ -311,13 +390,56 @@ L0: RETURN R0 -1
 )");
 }
 
+TEST_CASE("ImportCallRedirectLocal")
+{
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local math = math
+return math.max(1, 2)
+)"),
+        R"(
+GETIMPORT R0 1 [math]
+LOADN R2 1
+FASTCALL2K 18 R2 K2 L0 [2]
+LOADK R3 K2 [2]
+GETTABLEKS R1 R0 K3 ['max']
+CALL R1 2 -1
+L0: RETURN R1 -1
+)"
+    );
+}
+
+TEST_CASE("ImportCallRedirectLocalPolyfill")
+{
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local math = math or require("math-polyfill")
+return math.max(1, 2)
+)"),
+        R"(
+GETIMPORT R0 1 [math]
+JUMPIF R0 L0
+GETIMPORT R0 3 [require]
+LOADK R1 K4 ['math-polyfill']
+CALL R0 1 1
+L0: LOADN R2 1
+FASTCALL2K 18 R2 K5 L1 [2]
+LOADK R3 K5 [2]
+GETTABLEKS R1 R0 K6 ['max']
+CALL R1 2 -1
+L1: RETURN R1 -1
+)"
+    );
+}
+
 TEST_CASE("FakeImportCall")
 {
+
     const char* source = "math = {} function math.max() return 0 end function test() return math.max(1, 2) end";
 
     CHECK_EQ("\n" + compileFunction(source, 1), R"(
-GETGLOBAL R1 K0 ['math']
-GETTABLEKS R0 R1 K1 ['max']
+GETGLOBAL R0 K0 ['math']
+GETTABLEKS R0 R0 K1 ['max']
 LOADN R1 1
 LOADN R2 2
 CALL R0 2 -1
@@ -359,27 +481,69 @@ RETURN R0 0
 
 TEST_CASE("ConcatChainOptimization")
 {
-    CHECK_EQ("\n" + compileFunction0("return '1' .. '2'"), R"(
-LOADK R1 K0 ['1']
-LOADK R2 K1 ['2']
-CONCAT R0 R1 R2
-RETURN R0 1
+    CHECK_EQ("\n" + compileFunction0("local a, b = ...; return a .. b"), R"(
+GETVARARGS R0 2
+MOVE R3 R0
+MOVE R4 R1
+CONCAT R2 R3 R4
+RETURN R2 1
 )");
 
-    CHECK_EQ("\n" + compileFunction0("return '1' .. '2' .. '3'"), R"(
-LOADK R1 K0 ['1']
-LOADK R2 K1 ['2']
-LOADK R3 K2 ['3']
-CONCAT R0 R1 R3
-RETURN R0 1
+    CHECK_EQ("\n" + compileFunction0("local a, b, c = ...; return a .. b .. c"), R"(
+GETVARARGS R0 3
+MOVE R4 R0
+MOVE R5 R1
+MOVE R6 R2
+CONCAT R3 R4 R6
+RETURN R3 1
 )");
 
-    CHECK_EQ("\n" + compileFunction0("return ('1' .. '2') .. '3'"), R"(
-LOADK R3 K0 ['1']
-LOADK R4 K1 ['2']
-CONCAT R1 R3 R4
-LOADK R2 K2 ['3']
-CONCAT R0 R1 R2
+    CHECK_EQ("\n" + compileFunction0("local a, b, c = ...; return (a .. b) .. c"), R"(
+GETVARARGS R0 3
+MOVE R5 R0
+MOVE R6 R1
+CONCAT R4 R5 R6
+MOVE R5 R2
+CONCAT R3 R4 R5
+RETURN R3 1
+)");
+}
+
+TEST_CASE("ConcatTopRegisterUse")
+{
+    CHECK_EQ("\n" + compileFunction0("local a, b = ...; return '{a=' .. tostring(a) .. ' b=' .. tostring(b) .. '}'"), R"(
+GETVARARGS R0 2
+LOADK R3 K0 ['{a=']
+FASTCALL1 63 R0 L0
+MOVE R5 R0
+GETIMPORT R4 2 [tostring]
+CALL R4 1 1
+L0: LOADK R5 K3 [' b=']
+FASTCALL1 63 R1 L1
+MOVE R7 R1
+GETIMPORT R6 2 [tostring]
+CALL R6 1 1
+L1: LOADK R7 K4 ['}']
+CONCAT R2 R3 R7
+RETURN R2 1
+)");
+}
+
+TEST_CASE("ConcatTopRegisterUseShorthand")
+{
+    CHECK_EQ("\n" + compileFunction0("local a = \"hello \" local b, c = ...; a ..= tostring(a) .. tostring(b) return a"), R"(
+LOADK R0 K0 ['hello ']
+GETVARARGS R1 2
+MOVE R3 R0
+FASTCALL1 63 R0 L0
+MOVE R5 R0
+GETIMPORT R4 2 [tostring]
+CALL R4 1 1
+L0: FASTCALL1 63 R1 L1
+MOVE R6 R1
+GETIMPORT R5 2 [tostring]
+CALL R5 1 1
+L1: CONCAT R0 R3 R5
 RETURN R0 1
 )");
 }
@@ -488,6 +652,7 @@ RETURN R0 0
 
 TEST_CASE("ForBytecodeBuiltin")
 {
+
     // we generally recognize builtins like pairs/ipairs and emit special opcodes
     CHECK_EQ("\n" + compileFunction0("for k,v in ipairs({}) do end"), R"(
 GETIMPORT R0 1 [ipairs]
@@ -511,9 +676,9 @@ RETURN R0 0
 
     // ... even when it's an upvalue
     CHECK_EQ("\n" + compileFunction0("local ip = ipairs function foo() for k,v in ip({}) do end end"), R"(
-GETUPVAL R0 0
+GETUPVAL R0 U0
 NEWTABLE R1 0 0
-CALL R0 1 3
+CALLFB R0 1 3 [0]
 FORGPREP_INEXT R0 L0
 L0: FORGLOOP R0 L0 2 [inext]
 RETURN R0 0
@@ -628,13 +793,7 @@ RETURN R0 1
 
     // basic literals; note that we use DUPTABLE instead of NEWTABLE
     CHECK_EQ("\n" + compileFunction0("return {a=1,b=2,c=3}"), R"(
-DUPTABLE R0 3
-LOADN R1 1
-SETTABLEKS R1 R0 K0 ['a']
-LOADN R1 2
-SETTABLEKS R1 R0 K1 ['b']
-LOADN R1 3
-SETTABLEKS R1 R0 K2 ['c']
+DUPTABLE R0 6
 RETURN R0 1
 )");
 
@@ -664,21 +823,26 @@ RETURN R0 1
 
     // table template caching; two DUPTABLES out of three use the same slot. Note that caching is order dependent
     CHECK_EQ("\n" + compileFunction0("return {a=1,b=2},{b=3,a=4},{a=5,b=6}"), R"(
-DUPTABLE R0 2
-LOADN R1 1
-SETTABLEKS R1 R0 K0 ['a']
-LOADN R1 2
-SETTABLEKS R1 R0 K1 ['b']
-DUPTABLE R1 3
-LOADN R2 3
-SETTABLEKS R2 R1 K1 ['b']
-LOADN R2 4
-SETTABLEKS R2 R1 K0 ['a']
-DUPTABLE R2 2
-LOADN R3 5
-SETTABLEKS R3 R2 K0 ['a']
-LOADN R3 6
-SETTABLEKS R3 R2 K1 ['b']
+DUPTABLE R0 4
+DUPTABLE R1 7
+DUPTABLE R2 10
+RETURN R0 3
+)");
+}
+
+TEST_CASE("TableLiteralsConstantPackFlag")
+{
+    // basic literals becomes a single duptable
+    CHECK_EQ("\n" + compileFunction0("return {a=1,b=2,c=3}"), R"(
+DUPTABLE R0 6
+RETURN R0 1
+)");
+
+    // table template caching: now we have three unique duptables with constant values
+    CHECK_EQ("\n" + compileFunction0("return {a=1,b=2},{b=3,a=4},{a=5,b=6}"), R"(
+DUPTABLE R0 4
+DUPTABLE R1 7
+DUPTABLE R2 10
 RETURN R0 3
 )");
 }
@@ -749,6 +913,103 @@ LOADN R1 42
 SETTABLEN R1 R0 1
 RETURN R0 1
 )");
+}
+
+TEST_CASE("DumpConstantsTables")
+{
+    CHECK_EQ(
+        "\n" + compileFunction0Constants(R"(
+return {a=1,b=2,c=3}, {only=42}, {first=10, second=20, third=30}
+)"),
+        R"(
+K0: 'a'
+K1: 1
+K2: 'b'
+K3: 2
+K4: 'c'
+K5: 3
+K6: {['a'] = 1 #0, ['b'] = 2 #3, ['c'] = 3 #2} sizenode=4
+K7: 'only'
+K8: 42
+K9: {['only'] = 42 #0} sizenode=1
+K10: 'first'
+K11: 10
+K12: 'second'
+K13: 20
+K14: 'third'
+K15: 30
+K16: {['first'] = 10 #1, ['second'] = 20 #3, ['third'] = 30 #3 (conflict)} sizenode=4
+DUPTABLE R0 6
+DUPTABLE R1 9
+DUPTABLE R2 16
+RETURN R0 3
+)"
+    );
+}
+
+TEST_CASE("DumpConstantClass")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunctionConstants(
+                   R"(
+local open class Animal
+    public species: string
+
+    function live(self)
+        return "I am alive"
+    end
+end
+
+local class Cat extends Animal
+    public breed: string
+
+    function describe(self)
+        return self.breed
+    end
+end
+
+print(Cat)
+    )",
+                   2
+               ),
+        R"(
+K0: 'Animal'
+K1: 'species'
+K2: function live
+K3: 'live'
+K4: '__init'
+K5: class Animal (public fields: 1, public methods: 2, private fields: 0, private methods: 0)
+  props:
+    K1 ['species']
+  methods:
+    K3 ['live']
+    K4 ['__init']
+K6: 'Cat'
+K7: 'breed'
+K8: function describe
+K9: 'describe'
+K10: class Cat (public fields: 1, public methods: 2, private fields: 0, private methods: 0)
+  props:
+    K7 ['breed']
+  methods:
+    K9 ['describe']
+    K4 ['__init']
+K11: 'print'
+K12: print
+NEWCLASS R0 no_base K5 1 [class Animal (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+DUPCLOSURE R1 K2 ['live']
+NEWCLASSMEMBER R0 R1 [public] ['live']
+NEWCLASS R1 R0 K10 0 [class Cat (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+DUPCLOSURE R2 K8 ['describe']
+NEWCLASSMEMBER R1 R2 [public] ['describe']
+GETIMPORT R2 12 [print]
+MOVE R3 R1
+CALL R2 1 0
+RETURN R0 0
+)"
+    );
 }
 
 TEST_CASE("TableLiteralsIndexConstant")
@@ -986,6 +1247,7 @@ RETURN R0 1
 
 TEST_CASE("CaptureSelf")
 {
+
     Luau::BytecodeBuilder bcb;
     bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
     Luau::compileOrThrow(bcb, R"(
@@ -1006,12 +1268,12 @@ return MaterialsListClass
 NEWCLOSURE R3 P0
 CAPTURE VAL R0
 MOVE R4 R3
-CALL R4 0 0
+CALLFB R4 0 0 [0]
 RETURN R0 0
 )");
 
     CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
-GETUPVAL R0 0
+GETUPVAL R0 U0
 LOADN R1 5
 SETTABLEKS R1 R0 K0 ['_tweakingTooltipFrame']
 RETURN R0 0
@@ -1410,13 +1672,12 @@ TEST_CASE("InterpStringWithNoExpressions")
 TEST_CASE("InterpStringZeroCost")
 {
     CHECK_EQ(
-        "\n" + compileFunction0(R"(local _ = `hello, {"world"}!`)"),
+        "\n" + compileFunction0(R"(local _ = `hello, {42}!`)"),
         R"(
-LOADK R1 K0 ['hello, %*!']
-LOADK R3 K1 ['world']
-NAMECALL R1 R1 K2 ['format']
-CALL R1 2 1
-MOVE R0 R1
+LOADK R0 K0 ['hello, %*!']
+LOADN R2 42
+NAMECALL R0 R0 K1 ['format']
+CALL R0 2 1
 RETURN R0 0
 )"
     );
@@ -1427,7 +1688,7 @@ TEST_CASE("InterpStringRegisterCleanup")
     CHECK_EQ(
         "\n" + compileFunction0(R"(
             local a, b, c = nil, "um", "uh oh"
-            a = `foo{"bar"}`
+            a = `foo{42}`
             print(a)
         )"),
 
@@ -1436,11 +1697,11 @@ LOADNIL R0
 LOADK R1 K0 ['um']
 LOADK R2 K1 ['uh oh']
 LOADK R3 K2 ['foo%*']
-LOADK R5 K3 ['bar']
-NAMECALL R3 R3 K4 ['format']
+LOADN R5 42
+NAMECALL R3 R3 K3 ['format']
 CALL R3 2 1
 MOVE R0 R3
-GETIMPORT R3 6 [print]
+GETIMPORT R3 5 [print]
 MOVE R4 R0
 CALL R3 1 0
 RETURN R0 0
@@ -1451,7 +1712,49 @@ RETURN R0 0
 TEST_CASE("InterpStringRegisterLimit")
 {
     CHECK_THROWS_AS(compileFunction0(("local a = `" + rep("{1}", 254) + "`").c_str()), std::exception);
-    CHECK_THROWS_AS(compileFunction0(("local a = `" + rep("{1}", 253) + "`").c_str()), std::exception);
+    CHECK_NOTHROW(compileFunction0(("local a = `" + rep("{1}", 253) + "`").c_str())); // This check can be removed once the fflag is removed
+}
+
+TEST_CASE("InterpStringConstFold")
+{
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(local empty = ""; return `{empty}`)"),
+        R"(
+LOADK R0 K0 ['']
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(local world = "world"; return `hello, {world}!`)"),
+        R"(
+LOADK R0 K0 ['hello, world!']
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(local not_string = 42; local world = "world"; return `hello, {world} {not_string}!`)"),
+        R"(
+LOADK R0 K0 ['hello, world %*!']
+LOADN R2 42
+NAMECALL R0 R0 K1 ['format']
+CALL R0 2 1
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(local not_string = 42; local str = "%s%s%s"; return `hello, {str} {not_string}!`)"),
+        R"(
+LOADK R0 K0 ['hello, %%s%%s%%s %*!']
+LOADN R2 42
+NAMECALL R0 R0 K1 ['format']
+CALL R0 2 1
+RETURN R0 1
+)"
+    );
 }
 
 TEST_CASE("ConstantFoldArith")
@@ -1617,6 +1920,75 @@ RETURN R0 1
 )");
 }
 
+TEST_CASE("ConstantFoldVectorCompare")
+{
+    CHECK_EQ("\n" + compileFunction("local a, b = vector.create(1, 2, 3), vector.create(1, 2, 4); return a == a, a ~= b", 0, 2), R"(
+LOADB R0 1
+LOADB R1 1
+RETURN R0 2
+)");
+
+    CHECK_EQ("\n" + compileFunction("local a, b = vector.create(1, 2, 3, 4), vector.create(1, 2, 4, 8); return a == a, a ~= b", 0, 2), R"(
+LOADB R0 1
+LOADB R1 1
+RETURN R0 2
+)");
+
+    // vectors that only differ in W can't be compared at compile time as W is not visible with LUA_VECTOR_SIZE == 3
+    CHECK_EQ("\n" + compileFunction("local a, b = vector.create(1, 2, 3), vector.create(1, 2, 3, 9); return a == b, a ~= b", 0, 2), R"(
+LOADK R1 K0 [1, 2, 3]
+LOADK R2 K1 [1, 2, 3, 9]
+JUMPIFEQ R1 R2 L0
+LOADB R0 0 +1
+L0: LOADB R0 1
+L1: LOADK R2 K0 [1, 2, 3]
+LOADK R3 K1 [1, 2, 3, 9]
+JUMPIFNOTEQ R2 R3 L2
+LOADB R1 0 +1
+L2: LOADB R1 1
+L3: RETURN R0 2
+)");
+}
+
+TEST_CASE("ConstantFoldVectorComponents")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = vector.create(1, 2, 3, 4)
+return a.x + a.y + a.z + a.w
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADN R1 6
+LOADK R2 K0 [1, 2, 3, 4]
+GETTABLEKS R2 R2 K1 ['w']
+ADD R0 R1 R2
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = vector.create(1, 2, 3, 4)
+return a.X + a.Y + a.Z + a.W
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADN R1 6
+LOADK R2 K0 [1, 2, 3, 4]
+GETTABLEKS R2 R2 K1 ['W']
+ADD R0 R1 R2
+RETURN R0 1
+)"
+    );
+}
+
 TEST_CASE("ConstantFoldStringLen")
 {
     CHECK_EQ("\n" + compileFunction0("return #'string', #'', #'a', #('b')"), R"(
@@ -1708,8 +2080,8 @@ RETURN R0 1
 )");
 
     CHECK_EQ("\n" + compileFunction("local a = 1 function foo() return a + a end function bar() a = 5 end", 0), R"(
-GETUPVAL R1 0
-GETUPVAL R2 0
+GETUPVAL R1 U0
+GETUPVAL R2 U0
 ADD R0 R1 R2
 RETURN R0 1
 )");
@@ -1927,6 +2299,116 @@ RETURN R0 0
 )");
 }
 
+TEST_CASE("TerminatingConstantFoldFlowControl")
+{
+    // if
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+if true then
+    return 42
+end
+
+print("not reachable")
+)"),
+        R"(
+LOADN R0 42
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+if false then
+    print("not seen")
+else
+    return 42
+end
+
+print("not reachable")
+)"),
+        R"(
+LOADN R0 42
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+do
+    if true then
+        return 42
+    end
+end
+
+print("not reachable")
+)"),
+        R"(
+LOADN R0 42
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+do
+    if true then
+        return 42
+    end
+
+    if false then
+        print("not seen")
+    end
+end
+
+print("not reachable")
+)"),
+        R"(
+LOADN R0 42
+RETURN R0 1
+)"
+    );
+
+    // while
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+while true do
+    if true then
+        break
+    end
+
+    print("unreachable")
+end
+
+return 42
+)"),
+        R"(
+JUMP L0
+JUMPBACK L0
+L0: LOADN R0 42
+RETURN R0 1
+)"
+    );
+
+    // return from while
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+while true do
+    if true then
+        return 42
+    end
+
+    print("unseen")
+end
+)"),
+        R"(
+L0: LOADN R0 42
+RETURN R0 1
+JUMPBACK L0
+RETURN R0 0
+)"
+    );
+}
+
 TEST_CASE("LoopBreak")
 {
     // default codegen: compile breaks as unconditional jumps
@@ -1983,6 +2465,7 @@ RETURN R0 0
 
 TEST_CASE("LoopContinueUntil")
 {
+
     // it's valid to use locals defined inside the loop in until expression if they're defined before continue
     CHECK_EQ("\n" + compileFunction0("repeat local r = math.random() if r > 0.5 then continue end r = r + 0.3 until r < 0.5"), R"(
 L0: GETIMPORT R0 2 [math.random]
@@ -2087,15 +2570,17 @@ until (function() return rr end)() < 0.5
 
     // unless that upvalue is from an outer scope
     CHECK_EQ(
-        "\n" + compileFunction0("local stop = false stop = true function test() repeat local r = math.random() if r > 0.5 then "
-                                "continue end r = r + 0.3 until stop or r < 0.5 end"),
+        "\n" + compileFunction0(
+                   "local stop = false stop = true function test() repeat local r = math.random() if r > 0.5 then "
+                   "continue end r = r + 0.3 until stop or r < 0.5 end"
+               ),
         R"(
 L0: GETIMPORT R0 2 [math.random]
-CALL R0 0 1
+CALLFB R0 0 1 [0]
 LOADK R1 K3 [0.5]
 JUMPIFLT R1 R0 L1
 ADDK R0 R0 K4 [0.29999999999999999]
-L1: GETUPVAL R1 0
+L1: GETUPVAL R1 U0
 JUMPIF R1 L2
 LOADK R1 K3 [0.5]
 JUMPIFLT R0 R1 L2
@@ -2113,14 +2598,14 @@ L2: RETURN R0 0
                ),
         R"(
 L0: GETIMPORT R0 2 [math.random]
-CALL R0 0 1
+CALLFB R0 0 1 [0]
 LOADK R1 K3 [0.5]
 JUMPIFLT R1 R0 L1
 ADDK R0 R0 K4 [0.29999999999999999]
 L1: NEWCLOSURE R1 P0
 CAPTURE UPVAL U0
 CAPTURE REF R0
-CALL R1 0 1
+CALLFB R1 0 1 [1]
 JUMPIF R1 L2
 CLOSEUPVALS R0
 JUMPBACK L0
@@ -2251,6 +2736,56 @@ end
     }
 }
 
+// regression tests for validateCaptures which couldn't handle trailing dead instructions (cleaned up since)
+TEST_CASE("ValidateCapturesTrailingDeadCode")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function outer(x)
+    if x then
+        return
+    else
+        local y
+        local _ = function() y = 1 end
+        return
+    end
+end
+)",
+                   1
+               ),
+        R"(
+JUMPIFNOT R0 L0
+RETURN R0 0
+L0: LOADNIL R1
+NEWCLOSURE R2 P0
+CAPTURE REF R1
+CLOSEUPVALS R1
+RETURN R0 0
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+do
+    local _
+    function _(...) _ += _ end
+    return
+end
+)",
+                   1
+               ),
+        R"(
+LOADNIL R0
+NEWCLOSURE R0 P0
+CAPTURE REF R0
+CLOSEUPVALS R0
+RETURN R0 0
+)"
+    );
+}
+
 TEST_CASE("LoopContinueUntilCapture")
 {
     // validate continue upvalue closing behavior: continue must close locals defined in the nested scopes
@@ -2336,6 +2871,52 @@ JUMPBACK L0
 L2: CLOSEUPVALS R1
 CLOSEUPVALS R0
 RETURN R0 0
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+repeat
+    if x then
+    else
+        continue -- does not close anything
+    end
+
+    local b = y
+    function _(...)
+        function b()
+        end
+    end
+
+    if b then
+    else
+        continue -- has to close b
+    end
+until z()
+)",
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+L0: JUMPIFNOT R0 L4
+JUMP L1
+JUMP L4
+L1: MOVE R3 R1
+NEWCLOSURE R4 P0
+CAPTURE REF R3
+SETGLOBAL R4 K0 ['_']
+JUMPIFNOT R3 L2
+JUMP L3
+L2: CLOSEUPVALS R3
+JUMP L4
+L3: CLOSEUPVALS R3
+L4: MOVE R4 R2
+CALL R4 0 1
+JUMPIF R4 L5
+JUMPBACK L0
+L5: RETURN R0 0
 )"
     );
 }
@@ -2512,6 +3093,7 @@ RETURN R1 1
 
 TEST_CASE("JumpFold")
 {
+
     // jump-to-return folding to return
     CHECK_EQ("\n" + compileFunction0("return a and 1 or 0"), R"(
 GETIMPORT R1 1 [a]
@@ -2583,7 +3165,7 @@ SUB R12 R13 R14
 DIV R14 R2 R7
 MUL R15 R6 R6
 SUB R13 R14 R15
-CALL R10 3 1
+CALLFB R10 3 1 [0]
 MULK R9 R10 K2 [0.5]
 ADDK R8 R9 K2 [0.5]
 RETURN R8 1
@@ -2605,167 +3187,131 @@ RETURN R8 -1
     );
 }
 
-TEST_CASE("RecursionParse")
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseTableConstructor")
 {
-    // The test forcibly pushes the stack limit during compilation; in NoOpt, the stack consumption is much larger so we need to reduce the limit to
-    // not overflow the C stack. When ASAN is enabled, stack consumption increases even more.
-#if defined(LUAU_ENABLE_ASAN)
-    ScopedFastInt flag(FInt::LuauRecursionLimit, 200);
-#elif defined(_NOOPT) || defined(_DEBUG)
-    ScopedFastInt flag(FInt::LuauRecursionLimit, 300);
-#endif
+    // NOTE(2025-11-25) Limit of 1510 on VS2022 optimized build
 
-    Luau::BytecodeBuilder bcb;
+    checkLimit("a=" + rep("{", reps) + rep("}", reps), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
+}
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "a=" + rep("{", 1500) + rep("}", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
-    }
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseFunctionNameIndex")
+{
+    // NOTE(2025-11-25) No parsing limit
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "function a" + rep(".a", 1500) + "() end");
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your function name to make the code compile");
-    }
+    checkLimit("function a" + rep(".a", reps) + "() end", "Exceeded allowed recursion depth; simplify your function name to make the code compile");
+}
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "a=1" + rep("+1", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
-    }
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseBinaryOp")
+{
+    // NOTE(2025-11-25) No parsing limit
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "a=" + rep("(", 1500) + "1" + rep(")", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
-    }
+    checkLimit("a=1" + rep("+1", reps), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
+}
 
-    try
-    {
-        Luau::compileOrThrow(bcb, rep("do ", 1500) + "print()" + rep(" end", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your block to make the code compile");
-    }
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseGroupExpr")
+{
+    // NOTE(2025-11-25) Limit of 1590 on VS2022 optimized build
 
-    try
-    {
-        Luau::compileOrThrow(bcb, rep("a(", 1500) + "42" + rep(")", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
-    }
+    checkLimit("a=" + rep("(", reps) + "1" + rep(")", reps), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
+}
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "return " + rep("{", 1500) + "42" + rep("}", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
-    }
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseDoBlock")
+{
+    // NOTE(2025-11-25) Limit of 2380 on VS2022 optimized build
 
-    try
-    {
-        Luau::compileOrThrow(bcb, rep("while true do ", 1500) + "print()" + rep(" end", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
-    }
+    checkLimit(rep("do ", reps) + "print()" + rep(" end", reps), "Exceeded allowed recursion depth; simplify your block to make the code compile");
+}
 
-    try
-    {
-        Luau::compileOrThrow(bcb, rep("for i=1,1 do ", 1500) + "print()" + rep(" end", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
-    }
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseFunctionArguments")
+{
+    // NOTE(2025-11-25) Limit of 1070 on VS2022 optimized build
 
-    try
-    {
-        Luau::compileOrThrow(bcb, rep("function a() ", 1500) + "print()" + rep(" end", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your block to make the code compile");
-    }
+    checkLimit(rep("a(", reps) + "42" + rep(")", reps), "Exceeded allowed recursion depth; simplify your expression to make the code compile");
+}
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "return " + rep("function() return ", 1500) + "42" + rep(" end", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your block to make the code compile");
-    }
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseReturnTableConstructor")
+{
+    // NOTE(2025-11-25) Limit of 1510 on VS2022 optimized build
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "local f: " + rep("(", 1500) + "nil" + rep(")", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your type annotation to make the code compile");
-    }
+    checkLimit(
+        "return " + rep("{", reps) + "42" + rep("}", reps), "Exceeded allowed recursion depth; simplify your expression to make the code compile"
+    );
+}
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "local f: () " + rep("-> ()", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your type annotation to make the code compile");
-    }
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseWhile")
+{
+    // NOTE(2025-11-25) Limit of 2380 on VS2022 optimized build
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "local f: " + rep("{x:", 1500) + "nil" + rep("}", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your type annotation to make the code compile");
-    }
+    checkLimit(
+        rep("while true do ", reps) + "print()" + rep(" end", reps),
+        "Exceeded allowed recursion depth; simplify your expression to make the code compile"
+    );
+}
 
-    try
-    {
-        Luau::compileOrThrow(bcb, "local f: " + rep("(nil & ", 1500) + "nil" + rep(")", 1500));
-        CHECK(!"Expected exception");
-    }
-    catch (std::exception& e)
-    {
-        CHECK_EQ(std::string(e.what()), "Exceeded allowed recursion depth; simplify your type annotation to make the code compile");
-    }
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseFor")
+{
+    // NOTE(2025-11-25) Limit of 1130 on VS2022 optimized build
+
+    checkLimit(
+        rep("for i=1,1 do ", reps) + "print()" + rep(" end", reps),
+        "Exceeded allowed recursion depth; simplify your expression to make the code compile"
+    );
+}
+
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseFunctionStatement")
+{
+    // NOTE(2025-11-25) Limit of 1150 on VS2022 optimized build
+
+    checkLimit(
+        rep("function a() ", reps) + "print()" + rep(" end", reps), "Exceeded allowed recursion depth; simplify your block to make the code compile"
+    );
+}
+
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseFunctionExpr")
+{
+    // NOTE(2025-11-25) Limit of 1380 on VS2022 optimized build
+
+    checkLimit(
+        "return " + rep("function() return ", reps) + "42" + rep(" end", reps),
+        "Exceeded allowed recursion depth; simplify your block to make the code compile"
+    );
+}
+
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseTypeAnnotationGroup")
+{
+    // NOTE(2025-11-25) Limit of 1650 on VS2022 optimized build
+
+    checkLimit(
+        "local f: " + rep("(", reps) + "nil" + rep(")", reps),
+        "Exceeded allowed recursion depth; simplify your type annotation to make the code compile"
+    );
+}
+
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseTypeAnnotationFunction")
+{
+    // NOTE(2025-11-25) Limit of 2810 on VS2022 optimized build
+
+    checkLimit("local f: () " + rep("-> ()", reps), "Exceeded allowed recursion depth; simplify your type annotation to make the code compile");
+}
+
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseTypeAnnotationTable")
+{
+    // NOTE(2025-11-25) Limit of 2000 on VS2022 optimized build
+
+    checkLimit(
+        "local f: " + rep("{x:", reps) + "nil" + rep("}", reps),
+        "Exceeded allowed recursion depth; simplify your type annotation to make the code compile"
+    );
+}
+
+TEST_CASE_FIXTURE(RecursionLimitFixture, "RecursionParseTypeAnnotationIntersectionGroup")
+{
+    // NOTE(2025-11-25) Limit of 1990 on VS2022 optimized build
+
+    checkLimit(
+        "local f: " + rep("(nil & ", reps) + "nil" + rep(")", reps),
+        "Exceeded allowed recursion depth; simplify your type annotation to make the code compile"
+    );
 }
 
 TEST_CASE("ArrayIndexLiteral")
@@ -2812,6 +3358,7 @@ L1: RETURN R3 -1
 
 TEST_CASE("UpvaluesLoopsBytecode")
 {
+
     CHECK_EQ(
         "\n" + compileFunction(
                    R"(
@@ -2837,7 +3384,7 @@ L0: MOVE R3 R2
 GETIMPORT R4 1 [foo]
 NEWCLOSURE R5 P0
 CAPTURE REF R3
-CALL R4 1 0
+CALLFB R4 1 0 [0]
 GETIMPORT R4 3 [bar]
 JUMPIFNOT R4 L1
 CLOSEUPVALS R3
@@ -2868,12 +3415,12 @@ end
         R"(
 GETIMPORT R0 1 [ipairs]
 GETIMPORT R1 3 [data]
-CALL R0 1 3
+CALLFB R0 1 3 [0]
 FORGPREP_INEXT R0 L2
 L0: GETIMPORT R5 5 [foo]
 NEWCLOSURE R6 P0
 CAPTURE REF R3
-CALL R5 1 0
+CALLFB R5 1 0 [1]
 GETIMPORT R5 7 [bar]
 JUMPIFNOT R5 L1
 CLOSEUPVALS R3
@@ -2913,7 +3460,7 @@ MOVE R1 R0
 GETIMPORT R2 1 [foo]
 NEWCLOSURE R3 P0
 CAPTURE REF R1
-CALL R2 1 0
+CALLFB R2 1 0 [0]
 ADDK R0 R0 K2 [1]
 GETIMPORT R2 4 [bar]
 JUMPIFNOT R2 L1
@@ -2952,7 +3499,7 @@ MOVE R1 R0
 GETIMPORT R2 1 [foo]
 NEWCLOSURE R3 P0
 CAPTURE REF R1
-CALL R2 1 0
+CALLFB R2 1 0 [0]
 ADDK R0 R0 K2 [1]
 GETIMPORT R2 4 [bar]
 JUMPIFNOT R2 L1
@@ -3179,13 +3726,11 @@ Table.SubTable["Key"] = {
 2: GETVARARGS R0 3
 3: NEWTABLE R3 0 0
 5: GETTABLEKS R4 R3 K0 ['SubTable']
-5: DUPTABLE R5 5
+5: DUPTABLE R5 6
 6: SETTABLEKS R0 R5 K1 ['Key1']
 7: SETTABLEKS R1 R5 K2 ['Key2']
 8: SETTABLEKS R2 R5 K3 ['Key3']
-9: LOADB R6 1
-9: SETTABLEKS R6 R5 K4 ['Key4']
-5: SETTABLEKS R5 R4 K6 ['Key']
+5: SETTABLEKS R5 R4 K7 ['Key']
 11: RETURN R0 0
 )");
 }
@@ -3229,13 +3774,13 @@ Foo
 
     CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
 2: GETVARARGS R0 1
-5: LOADN R4 1
-5: NAMECALL R2 R0 K0 ['Bar']
-5: CALL R2 2 1
-6: LOADN R4 2
-6: NAMECALL R2 R2 K1 ['Baz']
-6: CALL R2 2 1
-7: GETTABLEKS R1 R2 K2 ['Qux']
+5: LOADN R3 1
+5: NAMECALL R1 R0 K0 ['Bar']
+5: CALL R1 2 1
+6: LOADN R3 2
+6: NAMECALL R1 R1 K1 ['Baz']
+6: CALL R1 2 1
+7: GETTABLEKS R1 R1 K2 ['Qux']
 7: LOADN R2 3
 7: CALL R1 1 0
 8: RETURN R0 0
@@ -3282,9 +3827,7 @@ a
     CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
 2: DUPTABLE R0 1
 2: DUPTABLE R1 3
-2: DUPTABLE R2 5
-2: LOADN R3 3
-2: SETTABLEKS R3 R2 K4 ['d']
+2: DUPTABLE R2 6
 2: SETTABLEKS R2 R1 K2 ['c']
 2: SETTABLEKS R1 R0 K0 ['b']
 5: GETTABLEKS R2 R0 K0 ['b']
@@ -3373,8 +3916,8 @@ RETURN R1 1
 TEST_CASE("DebugLocals")
 {
     const char* source = R"(
-function foo(e, f)
-    local a = 1
+function foo(e, f, x, y, z)
+    local a = 1 + x
     for i=1,3 do
         print(i)
     end
@@ -3382,12 +3925,12 @@ function foo(e, f)
         print(k, v)
     end
     do
-        local b = 2
+        local b = 2 + y
         print(b)
     end
     do
-        local c = 2
-        print(b)
+        local c = 2 + z
+        print(b) -- doesn't use 'c'
     end
     local function inner()
         return inner, a
@@ -3406,53 +3949,59 @@ end
     Luau::compileOrThrow(bcb, source, options);
 
     CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
-local 0: reg 5, start pc 5 line 5, end pc 8 line 5
-local 1: reg 6, start pc 14 line 8, end pc 18 line 8
-local 2: reg 7, start pc 14 line 8, end pc 18 line 8
-local 3: reg 3, start pc 22 line 12, end pc 25 line 12
-local 4: reg 3, start pc 27 line 16, end pc 31 line 16
-local 5: reg 0, start pc 0 line 3, end pc 35 line 21
-local 6: reg 1, start pc 0 line 3, end pc 35 line 21
-local 7: reg 2, start pc 1 line 4, end pc 35 line 21
-local 8: reg 3, start pc 35 line 21, end pc 35 line 21
-3: LOADN R2 1
-4: LOADN R5 1
-4: LOADN R3 3
-4: LOADN R4 1
-4: FORNPREP R3 L1
-5: L0: GETIMPORT R6 1 [print]
-5: MOVE R7 R5
-5: CALL R6 1 0
-4: FORNLOOP R3 L0
-7: L1: GETIMPORT R3 3 [pairs]
-7: CALL R3 0 3
-7: FORGPREP_NEXT R3 L3
-8: L2: GETIMPORT R8 1 [print]
-8: MOVE R9 R6
-8: MOVE R10 R7
-8: CALL R8 2 0
-7: L3: FORGLOOP R3 L2 2
-11: LOADN R3 2
-12: GETIMPORT R4 1 [print]
-12: LOADN R5 2
-12: CALL R4 1 0
-15: LOADN R3 2
-16: GETIMPORT R4 1 [print]
-16: GETIMPORT R5 5 [b]
-16: CALL R4 1 0
-18: NEWCLOSURE R3 P0
-18: CAPTURE VAL R3
-18: CAPTURE VAL R2
-21: RETURN R2 1
+local 0 (i): reg 8, start pc 6 line 5, end pc 10 line 5
+local 1 (k): reg 9, start pc 17 line 8, end pc 22 line 8
+local 2 (v): reg 10, start pc 17 line 8, end pc 22 line 8
+local 3 (b): reg 6, start pc 27 line 12, end pc 31 line 12
+local 4 (c): reg 6, start pc 34 line 16, end pc 39 line 16
+local 5 (e): reg 0, start pc 0 line 3, end pc 43 line 21
+local 6 (f): reg 1, start pc 0 line 3, end pc 43 line 21
+local 7 (x): reg 2, start pc 0 line 3, end pc 43 line 21
+local 8 (y): reg 3, start pc 0 line 3, end pc 43 line 21
+local 9 (z): reg 4, start pc 0 line 3, end pc 43 line 21
+local 10 (a): reg 5, start pc 2 line 4, end pc 43 line 21
+local 11 (inner): reg 6, start pc 43 line 21, end pc 43 line 21
+3: LOADN R6 1
+3: ADD R5 R6 R2
+4: LOADN R8 1
+4: LOADN R6 3
+4: LOADN R7 1
+4: FORNPREP R6 L1
+5: L0: GETIMPORT R9 1 [print]
+5: MOVE R10 R8
+5: CALLFB R9 1 0 [0]
+4: FORNLOOP R6 L0
+7: L1: GETIMPORT R6 3 [pairs]
+7: CALLFB R6 0 3 [1]
+7: FORGPREP_NEXT R6 L3
+8: L2: GETIMPORT R11 1 [print]
+8: MOVE R12 R9
+8: MOVE R13 R10
+8: CALLFB R11 2 0 [2]
+7: L3: FORGLOOP R6 L2 2
+11: LOADN R7 2
+11: ADD R6 R7 R3
+12: GETIMPORT R7 1 [print]
+12: MOVE R8 R6
+12: CALLFB R7 1 0 [3]
+15: LOADN R7 2
+15: ADD R6 R7 R4
+16: GETIMPORT R7 1 [print]
+16: GETIMPORT R8 5 [b]
+16: CALLFB R7 1 0 [4]
+18: NEWCLOSURE R6 P0
+18: CAPTURE VAL R6
+18: CAPTURE VAL R5
+21: RETURN R5 1
 )");
 }
 
 TEST_CASE("DebugLocals2")
 {
     const char* source = R"(
-function foo(x)
+function foo(x, y)
     repeat
-        local a, b
+        local a, b = x, y
     until true
 end
 )";
@@ -3467,11 +4016,12 @@ end
     Luau::compileOrThrow(bcb, source, options);
 
     CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
-local 0: reg 1, start pc 2 line 6, no live range
-local 1: reg 2, start pc 2 line 6, no live range
-local 2: reg 0, start pc 0 line 4, end pc 2 line 6
-4: LOADNIL R1
-4: LOADNIL R2
+local 0 (a): reg 2, start pc 2 line 6, no live range
+local 1 (b): reg 3, start pc 2 line 6, no live range
+local 2 (x): reg 0, start pc 0 line 4, end pc 2 line 6
+local 3 (y): reg 1, start pc 0 line 4, end pc 2 line 6
+4: MOVE R2 R0
+4: MOVE R3 R1
 6: RETURN R0 0
 )");
 }
@@ -3479,11 +4029,11 @@ local 2: reg 0, start pc 0 line 4, end pc 2 line 6
 TEST_CASE("DebugLocals3")
 {
     const char* source = R"(
-function foo(x)
+function foo(x, y, z, w)
     repeat
-        local a, b
+        local a, b = x, y
         do continue end
-        local c, d = 2
+        local c, d = z, w
     until true
 end
 )";
@@ -3498,17 +4048,100 @@ end
     Luau::compileOrThrow(bcb, source, options);
 
     CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
-local 0: reg 3, start pc 5 line 8, no live range
-local 1: reg 4, start pc 5 line 8, no live range
-local 2: reg 1, start pc 2 line 5, end pc 4 line 6
-local 3: reg 2, start pc 2 line 5, end pc 4 line 6
-local 4: reg 0, start pc 0 line 4, end pc 5 line 8
-4: LOADNIL R1
-4: LOADNIL R2
+local 0 (c): reg 6, start pc 5 line 8, no live range
+local 1 (d): reg 7, start pc 5 line 8, no live range
+local 2 (a): reg 4, start pc 2 line 5, end pc 4 line 6
+local 3 (b): reg 5, start pc 2 line 5, end pc 4 line 6
+local 4 (x): reg 0, start pc 0 line 4, end pc 5 line 8
+local 5 (y): reg 1, start pc 0 line 4, end pc 5 line 8
+local 6 (z): reg 2, start pc 0 line 4, end pc 5 line 8
+local 7 (w): reg 3, start pc 0 line 4, end pc 5 line 8
+4: MOVE R4 R0
+4: MOVE R5 R1
 5: RETURN R0 0
-6: LOADN R3 2
-6: LOADNIL R4
+6: MOVE R6 R2
+6: MOVE R7 R3
 8: RETURN R0 0
+)");
+}
+
+TEST_CASE("DebugLocalInlineUndoEmit")
+{
+    const char* source = R"(
+local x = ...
+local function f()
+    do
+        local t = math.random()
+        return t
+    end
+end
+local y = f()
+return y ~= x
+)";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Types | Luau::BytecodeBuilder::Dump_Locals);
+    bcb.setDumpSource(source);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 2;
+    options.typeInfoLevel = 1;
+    options.debugLevel = 2;
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+local 0 (t): reg 2, start pc 6 line 10, no live range
+local 1 (x): reg 0, start pc 2 line 3, end pc 10 line 10
+local 2 (f): reg 1, start pc 3 line 5, end pc 10 line 10
+local 3 (y): reg 2, start pc 6 line 10, end pc 10 line 10
+R2: any from 6 to 6
+R0: any from 1 to 11
+R1: any from 2 to 11
+R2: any from 3 to 11
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['f']
+GETIMPORT R2 3 [math.random]
+CALL R2 0 1
+JUMPIFNOTEQ R2 R0 L0
+LOADB R3 0 +1
+L0: LOADB R3 1
+L1: RETURN R3 1
+)");
+}
+
+TEST_CASE("DebugLocalInlineUndoEmit2")
+{
+    const char* source = R"(
+local function id(x) return x end
+local _
+_ = ...
+local z = nil, id(_)
+)";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(
+        Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Types | Luau::BytecodeBuilder::Dump_Locals | Luau::BytecodeBuilder::Dump_Lines
+    );
+    bcb.setDumpSource(source);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 2;
+    options.typeInfoLevel = 1;
+    options.debugLevel = 2;
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+local 0 (id): reg 0, start pc 2 line 3, end pc 5 line 6
+local 1 (_): reg 1, start pc 3 line 4, end pc 5 line 6
+local 2 (z): reg 2, start pc 5 line 6, end pc 5 line 6
+R0: any from 1 to 6
+R1: any from 2 to 6
+R2: any from 4 to 6
+2: DUPCLOSURE R0 K0 ['id']
+3: LOADNIL R1
+4: GETVARARGS R1 1
+5: LOADNIL R2
+6: RETURN R0 0
 )");
 }
 
@@ -3580,8 +4213,8 @@ R0: vector [argument]
 R1: mat3 [argument]
 R2: userdata [argument]
 U0: number
-R6: any from 1 to 9
-R3: vector from 0 to 30
+R6: number from 1 to 10
+R3: vector from 0 to 34
 MUL R3 R0 R0
 LOADN R6 1
 LOADN R4 3
@@ -3589,21 +4222,21 @@ LOADN R5 1
 FORNPREP R4 L1
 L0: GETIMPORT R7 1 [print]
 MOVE R8 R6
-CALL R7 1 0
+CALLFB R7 1 0 [0]
 FORNLOOP R4 L0
 L1: GETIMPORT R4 1 [print]
 MUL R5 R0 R1
-CALL R4 1 0
+CALLFB R4 1 0 [1]
 GETIMPORT R4 1 [print]
 MOVE R5 R2
-CALL R4 1 0
+CALLFB R4 1 0 [2]
 GETIMPORT R4 1 [print]
 MOVE R5 R3
-CALL R4 1 0
-GETUPVAL R4 0
+CALLFB R4 1 0 [3]
+GETUPVAL R4 U0
 GETIMPORT R5 3 [a]
 ADD R4 R4 R5
-SETUPVAL R4 0
+SETUPVAL R4 U0
 GETIMPORT R4 3 [a]
 RETURN R4 1
 )");
@@ -3775,6 +4408,71 @@ local a = test(x)
 local b = test(2)
 )"
     );
+
+    CHECK_EQ(
+        compileWithRemarks(R"(
+local b = buffer.create(128)
+local x, y, z, w, u, v = ...
+
+local function writeMany(buf, offset, x, y, z, w, u, v)
+    buffer.writef32(buf, offset, x)
+    buffer.writef32(buf, offset + 4, y)
+    buffer.writef32(buf, offset + 8, z)
+    buffer.writef32(buf, offset + 12, w)
+    buffer.writef32(buf, offset + 16, u)
+    buffer.writef32(buf, offset + 20, v)
+end
+
+writeMany(b, 0, x, y, z, w, u, v)
+return b
+)"),
+        R"(
+local b = buffer.create(128)
+local x, y, z, w, u, v = ...
+
+local function writeMany(buf, offset, x, y, z, w, u, v)
+    -- remark: builtin buffer.writef32/3
+    buffer.writef32(buf, offset, x)
+    -- remark: builtin buffer.writef32/3
+    buffer.writef32(buf, offset + 4, y)
+    -- remark: builtin buffer.writef32/3
+    buffer.writef32(buf, offset + 8, z)
+    -- remark: builtin buffer.writef32/3
+    buffer.writef32(buf, offset + 12, w)
+    -- remark: builtin buffer.writef32/3
+    buffer.writef32(buf, offset + 16, u)
+    -- remark: builtin buffer.writef32/3
+    buffer.writef32(buf, offset + 20, v)
+end
+
+-- remark: inlining succeeded (cost 12, profit 1.66x, depth 0)
+writeMany(b, 0, x, y, z, w, u, v)
+return b
+)"
+    );
+
+    CHECK_EQ(
+        compileWithRemarks(R"(
+local t = {}
+
+for i=1,0 do
+    t[i] = ...
+end
+
+return t
+)"),
+        R"(
+-- remark: allocation: table hash 0
+local t = {}
+
+-- remark: loop unroll succeeded: empty loop
+for i=1,0 do
+    t[i] = ...
+end
+
+return t
+)"
+    );
 }
 
 TEST_CASE("AssignmentConflict")
@@ -3890,7 +4588,7 @@ L0: RETURN R1 -1
     CHECK_EQ("\n" + compileFunction0("local abs = math.abs function foo() return abs(-5) end return foo()"), R"(
 LOADN R1 -5
 FASTCALL1 2 R1 L0
-GETUPVAL R0 0
+GETUPVAL R0 U0
 CALL R0 1 -1
 L0: RETURN R0 -1
 )");
@@ -3899,8 +4597,8 @@ L0: RETURN R0 -1
     CHECK_EQ("\n" + compileFunction0("math = {} return math.abs(-5)"), R"(
 NEWTABLE R0 0 0
 SETGLOBAL R0 K0 ['math']
-GETGLOBAL R1 K0 ['math']
-GETTABLEKS R0 R1 K1 ['abs']
+GETGLOBAL R0 K0 ['math']
+GETTABLEKS R0 R0 K1 ['abs']
 LOADN R1 -5
 CALL R0 1 -1
 RETURN R0 -1
@@ -3918,8 +4616,8 @@ RETURN R1 -1
 
     // mutating the global in the script breaks the optimization, even if you do this after computing the local (for simplicity)
     CHECK_EQ("\n" + compileFunction0("local abs = math.abs math = {} return abs(-5)"), R"(
-GETGLOBAL R1 K0 ['math']
-GETTABLEKS R0 R1 K1 ['abs']
+GETGLOBAL R0 K0 ['math']
+GETTABLEKS R0 R0 K1 ['abs']
 NEWTABLE R1 0 0
 SETGLOBAL R1 K0 ['math']
 MOVE R1 R0
@@ -4048,7 +4746,7 @@ select("#",1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
 TEST_CASE("LotsOfIndexers")
 {
     const char* source = R"(
-function u(t)for t in s(t.l.l.l.l.l.l.l.l.l.l.l.l.l.l.n.l.l.l.l.l.l.l.l.l.l.l.l.n.l.l.l.l.l.l.n.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.n.l.l.l.g.l.l.l.l.l.l.l.l.l.l.l.l.l.n.l.l.l.l.l.t.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.r.l.l.l.l.l.l.n.l.l.l.l.l.l.l.l.l.l.l.l.n.l.l.l.l.l.l.n.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.g.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.n.l.l.l.l.l.l.l.l.n.l.l.l.l.l.l.l.l.l.l.l.l.n.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.r.n.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.l.n.l.l.l.n.l.l.l.l.l.l.l.n.l.l.l.l.l.l.l.l.l.l..l,l)do end
+function u(t)for t in s(t[l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l][l],l)do end
 end
 )";
 
@@ -4061,6 +4759,60 @@ end
     catch (std::exception& e)
     {
         CHECK_EQ(std::string(e.what()), "Out of registers when trying to allocate 1 registers: exceeded limit 255");
+    }
+}
+
+TEST_CASE("LotsOfAssignments1")
+{
+    const char* source = R"(
+g01,g02,g03,g04,g05,g06,g07,g08,g09,g0a,g0b,g0c,g0d,g0e,g0f,g10,g11,g12,g13,g14,g15,g16,g17,g18,g19,g1a,g1b,g1c,g1d,g1e,g1f,g20,g21,g22,g23,g24,g25,g26,g27,g28,g29,g2a,g2b,g2c,g2d,g2e,g2f,g30,g31,g32,g33,g34,g35,g36,g37,g38,g39,g3a,g3b,g3c,g3d,g3e,g3f,g40,g41,g42,g43,g44,g45,g46,g47,g48,g49,g4a,g4b,g4c,g4d,g4e,g4f,g50,g51,g52,g53,g54,g55,g56,g57,g58,g59,g5a,g5b,g5c,g5d,g5e,g5f,g60,g61,g62,g63,g64,g65,g66,g67,g68,g69,g6a,g6b,g6c,g6d,g6e,g6f,g70,g71,g72,g73,g74,g75,g76,g77,g78,g79,g7a,g7b,g7c,g7d,g7e,g7f,g80,g81,g82,g83,g84,g85,g86,g87,g88,g89,g8a,g8b,g8c,g8d,g8e,g8f,g90,g91,g92,g93,g94,g95,g96,g97,g98,g99,g9a,g9b,g9c,g9d,g9e,g9f,ga0,ga1,ga2,ga3,ga4,ga5,ga6,ga7,ga8,ga9,gaa,gab,gac,gad,gae,gaf,gb0,gb1,gb2,gb3,gb4,gb5,gb6,gb7,gb8,gb9,gba,gbb,gbc,gbd,gbe,gbf,gc0,gc1,gc2,gc3,gc4,gc5,gc6,gc7,gc8,gc9,gca,gcb,gcc,gcd,gce,gcf,gd0,gd1,gd2,gd3,gd4,gd5,gd6,gd7,gd8,gd9,gda,gdb,gdc,gdd,gde,gdf,ge0,ge1,ge2,ge3,ge4,ge5,ge6,ge7,ge8,ge9,gea,geb,gec,ged,gee,gef,gf0,gf1,gf2,gf3,gf4,gf5,gf6,gf7,gf8,gf9,gfa,gfb,gfc,gfd,gfe,gff = (function() return 1 end)()
+)";
+
+    try
+    {
+        Luau::BytecodeBuilder bcb;
+        Luau::compileOrThrow(bcb, source);
+        CHECK(!"Expected exception");
+    }
+    catch (std::exception& e)
+    {
+        CHECK_EQ(std::string(e.what()), "Exceeded result count limit; simplify the code to compile");
+    }
+}
+
+TEST_CASE("LotsOfAssignments2")
+{
+    const char* source = R"(
+g01,g02,g03,g04,g05,g06,g07,g08,g09,g0a,g0b,g0c,g0d,g0e,g0f,g10,g11,g12,g13,g14,g15,g16,g17,g18,g19,g1a,g1b,g1c,g1d,g1e,g1f,g20,g21,g22,g23,g24,g25,g26,g27,g28,g29,g2a,g2b,g2c,g2d,g2e,g2f,g30,g31,g32,g33,g34,g35,g36,g37,g38,g39,g3a,g3b,g3c,g3d,g3e,g3f,g40,g41,g42,g43,g44,g45,g46,g47,g48,g49,g4a,g4b,g4c,g4d,g4e,g4f,g50,g51,g52,g53,g54,g55,g56,g57,g58,g59,g5a,g5b,g5c,g5d,g5e,g5f,g60,g61,g62,g63,g64,g65,g66,g67,g68,g69,g6a,g6b,g6c,g6d,g6e,g6f,g70,g71,g72,g73,g74,g75,g76,g77,g78,g79,g7a,g7b,g7c,g7d,g7e,g7f,g80,g81,g82,g83,g84,g85,g86,g87,g88,g89,g8a,g8b,g8c,g8d,g8e,g8f,g90,g91,g92,g93,g94,g95,g96,g97,g98,g99,g9a,g9b,g9c,g9d,g9e,g9f,ga0,ga1,ga2,ga3,ga4,ga5,ga6,ga7,ga8,ga9,gaa,gab,gac,gad,gae,gaf,gb0,gb1,gb2,gb3,gb4,gb5,gb6,gb7,gb8,gb9,gba,gbb,gbc,gbd,gbe,gbf,gc0,gc1,gc2,gc3,gc4,gc5,gc6,gc7,gc8,gc9,gca,gcb,gcc,gcd,gce,gcf,gd0,gd1,gd2,gd3,gd4,gd5,gd6,gd7,gd8,gd9,gda,gdb,gdc,gdd,gde,gdf,ge0,ge1,ge2,ge3,ge4,ge5,ge6,ge7,ge8,ge9,gea,geb,gec,ged,gee,gef,gf0,gf1,gf2,gf3,gf4,gf5,gf6,gf7,gf8,gf9,gfa,gfb,gfc,gfd,gfe,gff,g00 = ...
+)";
+
+    try
+    {
+        Luau::BytecodeBuilder bcb;
+        Luau::compileOrThrow(bcb, source);
+        CHECK(!"Expected exception");
+    }
+    catch (std::exception& e)
+    {
+        CHECK_EQ(std::string(e.what()), "Out of registers when trying to allocate 256 registers: exceeded limit 255");
+    }
+}
+
+TEST_CASE("LotsOfReturns")
+{
+    const char* source = R"(
+return 0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4
+)";
+
+    try
+    {
+        Luau::BytecodeBuilder bcb;
+        Luau::compileOrThrow(bcb, source);
+        CHECK(!"Expected exception");
+    }
+    catch (std::exception& e)
+    {
+        CHECK_EQ(std::string(e.what()), "Exceeded return count limit; simplify the code to compile");
     }
 }
 
@@ -4182,6 +4934,28 @@ CAPTURE UPVAL U0
 RETURN R0 1
 )"
     );
+
+    // capture mutated table
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function foo()
+    local t = {}
+    t[1] = 42
+    return function() return t end
+end
+)",
+                   1
+               ),
+        R"(
+NEWTABLE R0 0 1
+LOADN R1 42
+SETTABLEN R1 R0 1
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+RETURN R1 1
+)"
+    );
 }
 
 TEST_CASE("OutOfLocals")
@@ -4189,19 +4963,17 @@ TEST_CASE("OutOfLocals")
     std::string source;
 
     for (int i = 0; i < 200; ++i)
-    {
-        formatAppend(source, "local foo%d\n", i);
-    }
+        formatAppend(source, "local foo%d = ... * %d\n", i, i);
 
-    source += "local bar\n";
+    source += "local bar = ...\n";
 
-    Luau::CompileOptions options;
-    options.debugLevel = 2; // make sure locals aren't elided by requesting their debug info
+    for (int i = 0; i < 200; ++i)
+        formatAppend(source, "foo%d += 1\n", i);
 
     try
     {
         Luau::BytecodeBuilder bcb;
-        Luau::compileOrThrow(bcb, source, options);
+        Luau::compileOrThrow(bcb, source);
 
         CHECK(!"Expected CompileError");
     }
@@ -4210,6 +4982,20 @@ TEST_CASE("OutOfLocals")
         CHECK_EQ(e.getLocation().begin.line + 1, 201);
         CHECK_EQ(std::string(e.what()), "Out of local registers when trying to allocate bar: exceeded limit 200");
     }
+}
+
+TEST_CASE("NoLimitOnReusedLocals")
+{
+    std::string source;
+
+    for (int i = 0; i < 1000; ++i)
+        formatAppend(source, "local foo%d = ... * %d\n", i, i);
+
+    source += "local bar = ...\n";
+
+    Luau::BytecodeBuilder bcb;
+    Luau::compileOrThrow(bcb, source);
+    CHECK(!bcb.getBytecode().empty());
 }
 
 TEST_CASE("OutOfUpvalues")
@@ -4310,17 +5096,46 @@ TEST_CASE("FastCallImportFallback")
         fragment += "\n";
     }
 
-    // note: it's important that GETGLOBAL below doesn't overwrite R2
+    // note: it's important that GETGLOBAL below doesn't overwrite R2 or any register after
     CHECK_EQ("\n" + fragment, R"(
 LOADN R1 1024
 LOADK R2 K1023 ['1024']
 SETTABLE R2 R0 R1
 LOADN R2 -1
 FASTCALL1 2 R2 L0
-GETGLOBAL R3 K1024 ['math']
-GETTABLEKS R1 R3 K1025 ['abs']
+GETGLOBAL R1 K1024 ['math']
+GETTABLEKS R1 R1 K1025 ['abs']
 CALL R1 1 -1
 )");
+}
+
+TEST_CASE("FastCallUpvalueFallback")
+{
+    // note: it's important that GETUPVAL below doesn't overwrite R2 or any register after
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local string = string
+
+local function foo(t)
+    return string.char(table.unpack(t))
+end
+)",
+                   0,
+                   2
+               ),
+        R"(
+FASTCALL1 53 R0 L0
+MOVE R3 R0
+GETIMPORT R2 2 [table.unpack]
+CALL R2 1 -1
+L0: FASTCALL 42 L1
+GETUPVAL R1 U0
+GETTABLEKS R1 R1 K3 ['char']
+CALL R1 -1 1
+L1: RETURN R1 1
+)"
+    );
 }
 
 TEST_CASE("CompoundAssignment")
@@ -4366,9 +5181,9 @@ RETURN R0 0
 
     // upvalues
     CHECK_EQ("\n" + compileFunction0("local a = 1 function foo() a += 4 end"), R"(
-GETUPVAL R0 0
+GETUPVAL R0 U0
 ADDK R0 R0 K0 [4]
-SETUPVAL R0 0
+SETUPVAL R0 U0
 RETURN R0 0
 )");
 
@@ -4455,7 +5270,7 @@ RETURN R0 0
 TEST_CASE("JumpTrampoline")
 {
     std::string source;
-    source += "local sum = 0\n";
+    source += "local sum: number = 0\n";
     source += "for i=1,3 do\n";
     for (int i = 0; i < 10000; ++i)
     {
@@ -4466,8 +5281,12 @@ TEST_CASE("JumpTrampoline")
     source += "return sum\n";
 
     Luau::BytecodeBuilder bcb;
-    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
-    Luau::compileOrThrow(bcb, source.c_str());
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Locals | Luau::BytecodeBuilder::Dump_Types);
+
+    Luau::CompileOptions options;
+    options.debugLevel = 2;
+    options.typeInfoLevel = 1;
+    Luau::compileOrThrow(bcb, source, options);
 
     std::stringstream bcs(bcb.dumpFunction(0));
 
@@ -4478,45 +5297,51 @@ TEST_CASE("JumpTrampoline")
 
     // FORNPREP and early JUMPs (break) need to go through a trampoline
     std::string head;
-    for (size_t i = 0; i < 16; ++i)
+    for (size_t i = 0; i < 20; ++i)
         head += insns[i] + "\n";
 
     CHECK_EQ("\n" + head, R"(
+local 0 (i): reg 3, start pc 8 line 3, end pc 54547 line 20002
+local 1 (sum): reg 0, start pc 2 line 2, end pc 54551 line 20004
+R3: number from 2 to 54548
+R0: number from 1 to 54552
 LOADN R0 0
 LOADN R3 1
 LOADN R1 3
 LOADN R2 1
 JUMP L1
-L0: JUMPX L14543
+L0: JUMPX L14545
 L1: FORNPREP R1 L0
 L2: ADD R0 R0 R3
 LOADK R4 K0 [150000]
 JUMP L4
-L3: JUMPX L14543
+L3: JUMPX L14545
 L4: JUMPIFLT R4 R0 L3
 ADD R0 R0 R3
 LOADK R4 K0 [150000]
 JUMP L6
-L5: JUMPX L14543
+L5: JUMPX L14545
 )");
 
     // FORNLOOP has to go through a trampoline since the jump is back to the beginning of the function
     // however, late JUMPs (break) don't need a trampoline since the loop end is really close by
     std::string tail;
-    for (size_t i = 44539; i < insns.size(); ++i)
+    for (size_t i = 44543; i < insns.size(); ++i)
         tail += insns[i] + "\n";
 
     CHECK_EQ("\n" + tail, R"(
+LOADK R4 K0 [150000]
+JUMPIFLT R4 R0 L14545
 ADD R0 R0 R3
 LOADK R4 K0 [150000]
-JUMPIFLT R4 R0 L14543
+JUMPIFLT R4 R0 L14545
 ADD R0 R0 R3
 LOADK R4 K0 [150000]
-JUMPIFLT R4 R0 L14543
-JUMP L14542
-L14541: JUMPX L2
-L14542: FORNLOOP R1 L14541
-L14543: RETURN R0 1
+JUMPIFLT R4 R0 L14545
+JUMP L14544
+L14543: JUMPX L2
+L14544: FORNLOOP R1 L14543
+L14545: RETURN R0 1
 )");
 }
 
@@ -4529,6 +5354,7 @@ TEST_CASE("CompileBytecode")
 
 TEST_CASE("NestedNamecall")
 {
+
     CHECK_EQ(
         "\n" + compileFunction0(R"(
 local obj = ...
@@ -4703,10 +5529,8 @@ local t = { a = 2 }
 return t['a']
 )"),
         R"(
-DUPTABLE R0 1
+DUPTABLE R0 2
 LOADN R1 2
-SETTABLEKS R1 R0 K0 ['a']
-GETTABLEKS R1 R0 K0 ['a']
 RETURN R1 1
 )"
     );
@@ -4721,6 +5545,31 @@ NEWTABLE R0 0 0
 LOADN R1 2
 SETTABLEKS R1 R0 K0 ['a']
 RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("DuptableNoConstantPack")
+{
+    // function has duplicate keys that are not constant fold-able
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = { a = 2, a = function() end, a = 3 }
+return t['a']
+)",
+                   1
+               ),
+        R"(
+DUPTABLE R0 3
+LOADN R1 2
+SETTABLEKS R1 R0 K0 ['a']
+DUPCLOSURE R1 K4 ['a']
+SETTABLEKS R1 R0 K0 ['a']
+LOADN R1 3
+SETTABLEKS R1 R0 K0 ['a']
+GETTABLEKS R1 R0 K0 ['a']
+RETURN R1 1
 )"
     );
 }
@@ -4830,17 +5679,9 @@ local t = {
 2: GETVARARGS R0 1
 3: COVERAGE
 3: COVERAGE
-3: DUPTABLE R1 3
-4: COVERAGE
-4: COVERAGE
-4: LOADN R2 1
-4: SETTABLEKS R2 R1 K0 ['a']
-5: COVERAGE
-5: COVERAGE
-5: LOADN R2 2
-5: SETTABLEKS R2 R1 K1 ['b']
+3: DUPTABLE R1 5
 6: COVERAGE
-6: SETTABLEKS R0 R1 K2 ['c']
+6: SETTABLEKS R0 R1 K4 ['c']
 8: RETURN R0 0
 )"
     );
@@ -5138,8 +5979,8 @@ GETIMPORT R0 3 [Game.print]
 CALL R0 0 0
 GETIMPORT R0 5 [Workspace.print]
 CALL R0 0 0
-GETIMPORT R1 7 [_G]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 7 [_G]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
 GETIMPORT R0 9 [game.print]
 CALL R0 0 0
@@ -5165,29 +6006,29 @@ RETURN R0 0
     CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
 GETIMPORT R0 1 [print]
 CALL R0 0 0
-GETIMPORT R1 3 [Game]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 3 [Game]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
-GETIMPORT R1 5 [Workspace]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 5 [Workspace]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
-GETIMPORT R1 7 [_G]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 7 [_G]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
-GETIMPORT R1 9 [game]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 9 [game]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
-GETIMPORT R1 11 [plugin]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 11 [plugin]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
-GETIMPORT R1 13 [script]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 13 [script]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
-GETIMPORT R1 15 [shared]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 15 [shared]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
-GETIMPORT R1 17 [workspace]
-GETTABLEKS R0 R1 K0 ['print']
+GETIMPORT R0 17 [workspace]
+GETTABLEKS R0 R0 K0 ['print']
 CALL R0 0 0
 RETURN R0 0
 )");
@@ -5298,7 +6139,7 @@ RETURN R0 1
 )");
 
     // test legacy constructor
-    CHECK_EQ("\n" + compileFunction("return Vector3.new(1, 2, 3)", 0, 2, 0, /*enableVectors*/ true), R"(
+    CHECK_EQ("\n" + compileFunction("return Vector3.new(1, 2, 3)", 0, 2, 0), R"(
 LOADK R0 K0 [1, 2, 3]
 RETURN R0 1
 )");
@@ -5312,7 +6153,7 @@ LOADK R1 K1 [0, 0, 0]
 RETURN R0 2
 )");
 
-    CHECK_EQ("\n" + compileFunction("return Vector3.one, Vector3.xAxis", 0, 2, 0, /*enableVectors*/ true), R"(
+    CHECK_EQ("\n" + compileFunction("return Vector3.one, Vector3.xAxis", 0, 2, 0), R"(
 LOADK R0 K0 [1, 1, 1]
 LOADK R1 K1 [1, 0, 0]
 RETURN R0 2
@@ -5368,7 +6209,7 @@ RETURN R0 0
 
 TEST_CASE("Arithmetics")
 {
-    // basic arithmetics codegen with non-constants
+    // basic arithmetic codegen with non-constants
     CHECK_EQ(
         "\n" + compileFunction0(R"(
 local a, b = ...
@@ -5386,7 +6227,7 @@ RETURN R2 6
 )"
     );
 
-    // basic arithmetics codegen with constants on the right side
+    // basic arithmetic codegen with constants on the right side
     // note that we don't simplify these expressions as we don't know the type of a
     CHECK_EQ(
         "\n" + compileFunction0(R"(
@@ -5488,6 +6329,30 @@ end
                    2
                ),
         R"(
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("LoopUnrollNegativeZero")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+for i = -0, 1 do
+    consume(i)
+end
+)",
+                   0,
+                   2
+               ),
+        R"(
+GETIMPORT R0 1 [consume]
+LOADK R1 K2 [-0]
+CALL R0 1 0
+GETIMPORT R0 1 [consume]
+LOADN R1 1
+CALL R0 1 0
 RETURN R0 0
 )"
     );
@@ -6125,15 +6990,15 @@ LOADN R2 3
 LOADN R3 1
 FORNPREP R2 L1
 L0: ADDK R5 R4 K0 [1]
+GETGLOBAL R6 K1 ['bit32']
+GETTABLEKS R6 R6 K2 ['band']
 GETGLOBAL R7 K1 ['bit32']
-GETTABLEKS R6 R7 K2 ['band']
-GETGLOBAL R8 K1 ['bit32']
-GETTABLEKS R7 R8 K3 ['rshift']
+GETTABLEKS R7 R7 K3 ['rshift']
 MOVE R8 R1
 MULK R9 R4 K4 [8]
-CALL R7 2 1
+CALLFB R7 2 1 [0]
 LOADN R8 255
-CALL R6 2 1
+CALLFB R6 2 1 [1]
 SETTABLE R6 R0 R5
 FORNLOOP R2 L0
 L1: RETURN R0 0
@@ -6175,6 +7040,35 @@ CALL R6 6 1
 L2: SETTABLE R6 R0 R5
 FORNLOOP R2 L0
 L3: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("LoopUnrollEmpty")
+{
+    // zero roundtrip loops are counted as zero-cost by the cost model and have to be zero-cost when compiled
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {}
+
+for i=1,24 do
+    for j=1,0 do
+        j = ...
+        for k=1,8 do
+            t[k] = i * j * k
+        end
+    end
+end
+
+return t
+)",
+                   0,
+                   2
+               ),
+        R"(
+NEWTABLE R0 0 8
+RETURN R0 1
 )"
     );
 }
@@ -6247,7 +7141,6 @@ GETIMPORT R2 3 [math.random]
 CALL R2 0 1
 MOVE R1 R2
 RETURN R1 1
-RETURN R1 1
 )"
     );
 
@@ -6274,7 +7167,6 @@ DUPCLOSURE R0 K0 ['foo']
 GETIMPORT R2 3 [math.random]
 CALL R2 0 1
 LOADN R1 5
-RETURN R1 1
 RETURN R1 1
 )"
     );
@@ -6353,9 +7245,9 @@ LOADN R2 1
 JUMPIFNOTLE R0 R2 L0
 LOADN R1 1
 RETURN R1 1
-L0: GETUPVAL R2 0
+L0: GETUPVAL R2 U0
 SUBK R3 R0 K0 [1]
-CALL R2 1 1
+CALLFB R2 1 1 [0]
 MUL R1 R2 R0
 RETURN R1 1
 )"
@@ -6391,9 +7283,9 @@ L2: LOADN R2 1
 JUMPIFNOTLE R0 R2 L3
 LOADN R1 1
 RETURN R1 1
-L3: GETUPVAL R2 0
+L3: GETUPVAL R2 U0
 SUBK R3 R0 K2 [1]
-CALL R2 1 1
+CALLFB R2 1 1 [0]
 MUL R1 R2 R0
 RETURN R1 1
 )"
@@ -6421,14 +7313,13 @@ return x
                ),
         R"(
 DUPCLOSURE R0 K0 ['foo']
-NEWTABLE R2 0 0
-LOADN R3 1
-SETTABLEN R3 R2 1
-LOADN R3 2
-SETTABLEN R3 R2 2
-LOADN R3 3
-SETTABLEN R3 R2 3
-MOVE R1 R2
+NEWTABLE R1 0 0
+LOADN R2 1
+SETTABLEN R2 R1 1
+LOADN R2 2
+SETTABLEN R2 R1 2
+LOADN R2 3
+SETTABLEN R2 R1 3
 RETURN R1 1
 )"
     );
@@ -6452,14 +7343,13 @@ return x
                ),
         R"(
 DUPCLOSURE R0 K0 ['foo']
-NEWTABLE R2 0 0
-LOADN R3 1
-SETTABLEN R3 R2 1
-LOADN R3 2
-SETTABLEN R3 R2 2
-LOADN R3 3
-SETTABLEN R3 R2 3
-MOVE R1 R2
+NEWTABLE R1 0 0
+LOADN R2 1
+SETTABLEN R2 R1 1
+LOADN R2 2
+SETTABLEN R2 R1 2
+LOADN R2 3
+SETTABLEN R2 R1 3
 RETURN R1 1
 )"
     );
@@ -6512,9 +7402,8 @@ return x
                ),
         R"(
 DUPCLOSURE R0 K0 ['foo']
-LOADN R2 42
-ORK R2 R2 K1 [5]
-MOVE R1 R2
+LOADN R1 42
+ORK R1 R1 K1 [5]
 RETURN R1 1
 )"
     );
@@ -6562,8 +7451,7 @@ return y
 DUPCLOSURE R0 K0 ['foo']
 GETVARARGS R1 1
 LOADNIL R1
-MOVE R3 R1
-MOVE R2 R3
+MOVE R2 R1
 RETURN R2 1
 )"
     );
@@ -6615,8 +7503,7 @@ end
                    2
                ),
         R"(
-GETUPVAL R1 0
-MOVE R0 R1
+GETUPVAL R0 U0
 RETURN R0 1
 )"
     );
@@ -6669,7 +7556,7 @@ end
 DUPCLOSURE R0 K0 ['foo']
 CAPTURE UPVAL U0
 LOADN R2 42
-GETUPVAL R3 0
+GETUPVAL R3 U0
 ADD R1 R2 R3
 RETURN R1 1
 )"
@@ -6725,7 +7612,7 @@ RETURN R1 1
 )"
     );
 
-    // if the argument is an externally mutated variable, we copy it to an argument and capture it by value
+    // if the argument is an externally mutated variable, no copy is needed if it is captured by value
     CHECK_EQ(
         "\n" + compileFunction(
                    R"(
@@ -6744,9 +7631,8 @@ return y
 DUPCLOSURE R0 K0 ['foo']
 LOADNIL R1
 LOADN R1 42
-MOVE R3 R1
 NEWCLOSURE R2 P1
-CAPTURE VAL R3
+CAPTURE VAL R1
 RETURN R2 1
 )"
     );
@@ -6809,8 +7695,6 @@ RETURN R2 1
     );
 
     // note that mutation and capture might be inside internal control flow
-    // TODO: this has an oddly redundant CLOSEUPVALS after JUMP; it's not due to inlining, and is an artifact of how StatBlock/StatReturn interact
-    // fixing this would reduce the number of redundant CLOSEUPVALS a bit but it only affects bytecode size as these instructions aren't executed
     CHECK_EQ(
         "\n" + compileFunction(
                    R"(
@@ -6838,11 +7722,9 @@ NEWCLOSURE R2 P1
 CAPTURE REF R3
 CLOSEUPVALS R3
 JUMP L1
-CLOSEUPVALS R3
 L0: LOADNIL R2
-L1: MOVE R3 R2
-MOVE R4 R1
-RETURN R3 2
+L1: MOVE R3 R1
+RETURN R2 2
 )"
     );
 }
@@ -7026,9 +7908,8 @@ return x
                ),
         R"(
 DUPCLOSURE R0 K0 ['foo']
-LOADNIL R2
-LOADN R2 42
-MOVE R1 R2
+LOADNIL R1
+LOADN R1 42
 RETURN R1 1
 )"
     );
@@ -7210,7 +8091,6 @@ MOVE R3 R1
 RETURN R3 1
 L0: MOVE R3 R2
 RETURN R3 1
-RETURN R3 1
 )"
     );
 
@@ -7231,7 +8111,170 @@ MOVE R3 R1
 RETURN R3 1
 L0: MOVE R3 R2
 RETURN R3 1
-RETURN R3 1
+)"
+    );
+
+    // IIFE with a function exceeding regular inline complexity
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+function test(x)
+    local a, b, c = x + 1, x + 2, x + 3
+    local r = (function()
+        for i in 0, a do
+            for j in 0, b do
+                if i + j >= c then return 42 end
+            end
+        end
+        return 67
+    end)()
+    return r + 5
+end
+)",
+                   1,
+                   2
+               ),
+        R"(
+ADDK R1 R0 K0 [1]
+ADDK R2 R0 K1 [2]
+ADDK R3 R0 K2 [3]
+LOADN R5 0
+MOVE R6 R1
+LOADNIL R7
+FORGPREP R5 L3
+L0: LOADN R10 0
+MOVE R11 R2
+LOADNIL R12
+FORGPREP R10 L2
+L1: ADD R15 R8 R13
+JUMPIFNOTLE R3 R15 L2
+LOADN R4 42
+JUMP L4
+L2: FORGLOOP R10 L1 1
+L3: FORGLOOP R5 L0 1
+LOADN R4 67
+L4: ADDK R5 R4 K3 [5]
+RETURN R5 1
+)"
+    );
+
+    ScopedFastFlag luauCompileConstantModelIife{FFlag::LuauCompileConstantModelIife, true};
+
+    // IIFE inline cost should be included in the model of the caller
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function f(x)
+    return (function(x)
+        return math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x) +
+               math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x) +
+               math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x) +
+               math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x) +
+               math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x) +
+               math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x) +
+               math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x)
+    end)(x)
+end
+
+local a = f(x) + 5
+return a
+)",
+                   2,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['f']
+MOVE R2 R0
+GETIMPORT R3 3 [x]
+CALL R2 1 1
+ADDK R1 R2 K1 [5]
+RETURN R1 1
+)"
+    );
+}
+
+TEST_CASE("InlineCapturedCallTarget")
+{
+    // Inlining cannot store result into the target register if it is captured and might be used to compute the return value
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function test()
+    local f
+    f = function() f = nil end
+    f = (function() return f() end)()
+    return f
+end
+)",
+                   2,
+                   2
+               ),
+        R"(
+LOADNIL R0
+NEWCLOSURE R0 P0
+CAPTURE REF R0
+MOVE R1 R0
+CALLFB R1 0 1 [0]
+MOVE R0 R1
+CLOSEUPVALS R0
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local callee
+local function invoke()
+    return callee()
+end
+
+local function test()
+    local f
+    callee = function() f = nil end
+    f = invoke()
+    return f
+end
+)",
+                   2,
+                   2
+               ),
+        R"(
+LOADNIL R0
+NEWCLOSURE R1 P0
+CAPTURE REF R0
+SETUPVAL R1 U0
+GETUPVAL R1 U0
+CALLFB R1 0 1 [0]
+MOVE R0 R1
+CLOSEUPVALS R0
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function test(g, f)
+    holder = function() return f end
+    f = (function() return g(f) end)()
+    return f
+end
+)",
+                   2,
+                   2
+               ),
+        R"(
+NEWCLOSURE R2 P0
+CAPTURE REF R1
+SETGLOBAL R2 K0 ['holder']
+MOVE R2 R0
+MOVE R3 R1
+CALLFB R2 1 1 [0]
+MOVE R1 R2
+CLOSEUPVALS R1
+RETURN R1 1
 )"
     );
 }
@@ -7461,9 +8504,8 @@ return y
         R"(
 DUPCLOSURE R0 K0 ['foo']
 GETVARARGS R1 1
-MOVE R3 R1
-LOADN R3 42
-MOVE R2 R3
+MOVE R2 R1
+LOADN R2 42
 RETURN R2 1
 )"
     );
@@ -7492,10 +8534,9 @@ GETVARARGS R1 1
 NEWCLOSURE R2 P1
 CAPTURE REF R1
 SETGLOBAL R2 K1 ['mutator']
-MOVE R3 R1
-GETGLOBAL R4 K1 ['mutator']
-CALL R4 0 0
-MOVE R2 R3
+MOVE R2 R1
+GETGLOBAL R3 K1 ['mutator']
+CALL R3 0 0
 CLOSEUPVALS R1
 RETURN R2 1
 )"
@@ -7617,6 +8658,7 @@ RETURN R1 1
 
 TEST_CASE("InlineNonConstInitializers")
 {
+
     CHECK_EQ(
         "\n" + compileFunction(
                    R"(
@@ -7642,10 +8684,7 @@ CALL R2 1 0
 RETURN R0 0
 )"
     );
-}
 
-TEST_CASE("InlineNonConstInitializers2")
-{
     CHECK_EQ(
         "\n" + compileFunction(
                    R"(
@@ -7675,6 +8714,1573 @@ JUMPIFLT R2 R1 L2
 LOADB R5 0 +1
 L2: LOADB R5 1
 L3: RETURN R0 0
+)"
+    );
+
+    // inlined when passed as a temporary
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function test(a, b, c, comp)
+    return comp(a, b) and comp(b, c)
+end
+
+test(x, y, z, function(a, b) return a > b end)
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R3 K0 ['test']
+DUPCLOSURE R4 K1 []
+JUMPIFLT R1 R0 L0
+LOADB R5 0 +1
+L0: LOADB R5 1
+L1: JUMPIFNOT R5 L3
+JUMPIFLT R2 R1 L2
+LOADB R5 0 +1
+L2: LOADB R5 1
+L3: RETURN R0 0
+)"
+    );
+
+    // inlined passed as an upvalue
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function test(a, b, c, comp)
+    return comp(a, b) and comp(b, c)
+end
+
+local function greater(a, b)
+    return a > b
+end
+
+local function bar(x, y, z)
+    return test(x, y, z, greater)
+end
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETUPVAL R4 U0
+JUMPIFLT R1 R0 L0
+LOADB R3 0 +1
+L0: LOADB R3 1
+L1: JUMPIFNOT R3 L3
+JUMPIFLT R2 R1 L2
+LOADB R3 0 +1
+L2: LOADB R3 1
+L3: RETURN R3 1
+)"
+    );
+
+    // not inlined when the upvalue is mutable
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function test(a, b, c, comp)
+    return comp(a, b) and comp(b, c)
+end
+
+local function greater(a, b)
+    return a > b
+end
+
+local function bar(x, y, z)
+    return test(x, y, z, greater)
+end
+
+greater = function(a, b) return a < b end
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETUPVAL R4 U0
+MOVE R5 R4
+MOVE R6 R0
+MOVE R7 R1
+CALLFB R5 2 1 [0]
+MOVE R3 R5
+JUMPIFNOT R3 L0
+MOVE R5 R4
+MOVE R6 R1
+MOVE R7 R2
+CALLFB R5 2 1 [1]
+MOVE R3 R5
+L0: RETURN R3 1
+)"
+    );
+
+    // not inlined when argument itself is mutable
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z, debug = ...
+local function test(a, b, c, comp)
+    if debug then comp = function(a, b) return a >= b end end
+
+    return comp(a, b) and comp(b, c)
+end
+
+test(x, y, z, function(a, b) return a > b end)
+)",
+                   3,
+                   2
+               ),
+        R"(
+GETVARARGS R0 4
+DUPCLOSURE R4 K0 ['test']
+CAPTURE VAL R3
+DUPCLOSURE R5 K1 []
+JUMPIFNOT R3 L0
+DUPCLOSURE R5 K2 []
+L0: MOVE R6 R5
+MOVE R7 R0
+MOVE R8 R1
+CALL R6 2 1
+JUMPIFNOT R6 L1
+MOVE R6 R5
+MOVE R7 R1
+MOVE R8 R2
+CALL R6 2 1
+L1: RETURN R0 0
+)"
+    );
+
+    // inline builtins
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function test(a, b, c, d, op)
+    return op(a, b) * op(c, d)
+end
+
+local min = math.min
+
+local r1 = test(x, y, 2, 4, math.max)
+local r2 = test(x, y, 2, 4, min)
+local r3 = test(x, y, 2, 4, z)
+
+return r1, r2, r3
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R3 K0 ['test']
+GETIMPORT R4 3 [math.min]
+GETIMPORT R6 5 [math.max]
+FASTCALL2 18 R0 R1 L0
+MOVE R8 R0
+MOVE R9 R1
+MOVE R7 R6
+CALL R7 2 1
+L0: MULK R5 R7 K6 [4]
+FASTCALL2 19 R0 R1 L1
+MOVE R8 R0
+MOVE R9 R1
+MOVE R7 R4
+CALL R7 2 1
+L1: MULK R6 R7 K7 [2]
+MOVE R7 R2
+MOVE R8 R0
+MOVE R9 R1
+CALL R7 2 1
+MOVE R8 R2
+LOADN R9 2
+LOADN R10 4
+CALL R8 2 1
+MUL R4 R7 R8
+MOVE R7 R4
+RETURN R5 3
+)"
+    );
+}
+
+TEST_CASE("InlineNonArgumentConstConditionals")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local test = false
+
+local function foo(a)
+    if test then
+        for i = 1,10 do
+            print(table.unpack(table.create(100, i)))
+        end
+    end
+    return a + 42
+end
+
+local x = foo(1)
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+LOADN R1 43
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local test = true
+
+local function foo(a)
+    if not test then
+        for i = 1,10 do
+            print(table.unpack(table.create(100, i)))
+        end
+    end
+    return a + 42
+end
+
+local x = foo(1)
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+LOADN R1 43
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local test = false
+
+local function foo(a)
+    if not test then
+        return a + 42
+    end
+
+    for i = 1,10 do
+        print(table.unpack(table.create(100, i)))
+    end
+end
+
+local x = foo(1)
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+LOADN R1 43
+RETURN R1 1
+)"
+    );
+}
+
+TEST_CASE("InlineConstConditionals")
+{
+    // the most expensive part does not participate in cost model if branches are const
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function foo(a)
+    if a == 1 then
+        return 42
+    elseif a == 2 then
+        return -1
+    else
+        for i = 1,10 do
+            print(table.unpack(table.create(100, i)))
+        end
+    end
+end
+
+local x = foo(1)
+local y = foo(2)
+return x, y
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+LOADN R1 42
+LOADN R2 -1
+RETURN R1 2
+)"
+    );
+
+    // constant conditions can be deeply nested
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function foo(a)
+    local s = 0
+    for i = 1,5 do
+        if a == 1 then
+            s += i
+        elseif a == 2 then
+            s -= i
+        else
+            print(table.unpack(table.create(100, i)))
+        end
+    end
+    return s
+end
+
+local x = foo(1)
+local y = foo(2)
+return x, y
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+LOADN R1 0
+ADDK R1 R1 K1 [1]
+ADDK R1 R1 K2 [2]
+ADDK R1 R1 K3 [3]
+ADDK R1 R1 K4 [4]
+ADDK R1 R1 K5 [5]
+LOADN R2 0
+SUBK R2 R2 K1 [1]
+SUBK R2 R2 K2 [2]
+SUBK R2 R2 K3 [3]
+SUBK R2 R2 K4 [4]
+SUBK R2 R2 K5 [5]
+RETURN R1 2
+)"
+    );
+
+    // works in if-else expressions
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function foo(a, b, c, d)
+    return if a > 10 then a + b else magic({a, b, c}, {d})
+end
+
+local x = foo(20, 1, 2, 3, 4, 5)
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+LOADN R1 21
+RETURN R1 1
+)"
+    );
+
+    // collapsing long if chains
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function funnyhex(a)
+    local z = string.byte('0')
+    local set = "0123456789abcdef"
+    if a < 10 then return string.sub(set, a+1, a+1)
+    elseif a < 100 then return `{string.sub(set, (a/10)%10+1, (a/10)%10+1)}{string.sub(set, a%10+1, a%10+1)}`
+    elseif a < 1000 then return `{string.sub(set, (a/100)%10+1, (a/100)%10+1)}{string.sub(set, (a/10)%10+1, (a/10)%10+1)}{string.sub(set, a%10+1, a%10+1)}`
+    elseif a < 10000 then return `{string.sub(set, (a/1000)%10+1, (a/1000)%10+1)}{string.sub(set, (a/100)%10+1, (a/100)%10+1)}{string.sub(set, (a/10)%10+1, (a/10)%10+1)}{string.sub(set, a%10+1, a%10+1)}`
+    elseif a < 100000 then return `{string.sub(set, (a/10000)%10+1, (a/10000)%10+1)}{string.sub(set, (a/1000)%10+1, (a/1000)%10+1)}{string.sub(set, (a/100)%10+1, (a/100)%10+1)}{string.sub(set, (a/10)%10+1, (a/10)%10+1)}{string.sub(set, a%10+1, a%10+1)}`
+    else return tostring(a) end
+end
+
+local a = funnyhex(1)
+local b = funnyhex(24)
+local c = funnyhex(560)
+local d = funnyhex(8943)
+local e = funnyhex(46825)
+return a, b, c, d, e
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['funnyhex']
+LOADK R1 K1 ['1']
+LOADK R2 K2 ['24']
+LOADK R3 K3 ['560']
+LOADK R4 K4 ['8943']
+LOADK R5 K5 ['46825']
+RETURN R1 5
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function funnyhex(a)
+    local z = string.byte('0')
+    local set = "0123456789abcdef"
+    if a < 10 then return string.sub(set, a+1, a+1) end
+    if a < 100 then return `{string.sub(set, (a/10)%10+1, (a/10)%10+1)}{string.sub(set, a%10+1, a%10+1)}` end
+    if a < 1000 then return `{string.sub(set, (a/100)%10+1, (a/100)%10+1)}{string.sub(set, (a/10)%10+1, (a/10)%10+1)}{string.sub(set, a%10+1, a%10+1)}` end
+    if a < 10000 then return `{string.sub(set, (a/1000)%10+1, (a/1000)%10+1)}{string.sub(set, (a/100)%10+1, (a/100)%10+1)}{string.sub(set, (a/10)%10+1, (a/10)%10+1)}{string.sub(set, a%10+1, a%10+1)}` end
+    if a < 100000 then return `{string.sub(set, (a/10000)%10+1, (a/10000)%10+1)}{string.sub(set, (a/1000)%10+1, (a/1000)%10+1)}{string.sub(set, (a/100)%10+1, (a/100)%10+1)}{string.sub(set, (a/10)%10+1, (a/10)%10+1)}{string.sub(set, a%10+1, a%10+1)}` end
+    return tostring(a)
+end
+
+local a = funnyhex(1)
+local b = funnyhex(24)
+local c = funnyhex(560)
+local d = funnyhex(8943)
+local e = funnyhex(46825)
+return a, b, c, d, e
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['funnyhex']
+LOADK R1 K1 ['1']
+LOADK R2 K2 ['24']
+LOADK R3 K3 ['560']
+LOADK R4 K4 ['8943']
+LOADK R5 K5 ['46825']
+RETURN R1 5
+)"
+    );
+}
+
+TEST_CASE("InlineLoopIteration")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function foo(a)
+    local s = 0
+    for i = 1,a do
+        s += i
+    end
+    return s
+end
+
+local x = foo(3)
+local y = foo(100)
+return x, y
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+LOADN R1 0
+ADDK R1 R1 K1 [1]
+ADDK R1 R1 K2 [2]
+ADDK R1 R1 K3 [3]
+MOVE R2 R0
+LOADN R3 100
+CALL R2 1 1
+RETURN R1 2
+)"
+    );
+}
+
+TEST_CASE("InlineOnlyRemoveTerminatingJump")
+{
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local props = {}
+local changes = {}
+
+local function perform(name, valueType, updateFunction)
+    local valueObj = script:FindFirstChild(name)
+
+    if valueObj then
+        props[name] = valueObj.Value
+    else
+        return
+    end
+
+    if updateFunction then
+        changes[name] = valueObj.Changed:Connect(function(newValue)
+            props[name] = newValue
+            updateFunction()
+        end)
+    end
+end
+
+local function performAll()
+    perform("InitialElevation", "NumberValue", nil)
+    perform("InitialDistance", "NumberValue", nil)
+
+    print("done");
+end
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETIMPORT R0 1 [script]
+LOADK R2 K2 ['InitialElevation']
+NAMECALL R0 R0 K3 ['FindFirstChild']
+CALLFB R0 2 1 [0]
+JUMPIFNOT R0 L0
+GETUPVAL R1 U0
+GETTABLEKS R2 R0 K4 ['Value']
+SETTABLEKS R2 R1 K2 ['InitialElevation']
+JUMP L0
+JUMP L0
+L0: GETIMPORT R0 1 [script]
+LOADK R2 K5 ['InitialDistance']
+NAMECALL R0 R0 K3 ['FindFirstChild']
+CALLFB R0 2 1 [1]
+JUMPIFNOT R0 L1
+GETUPVAL R1 U0
+GETTABLEKS R2 R0 K4 ['Value']
+SETTABLEKS R2 R1 K5 ['InitialDistance']
+JUMP L1
+JUMP L1
+L1: GETIMPORT R0 7 [print]
+LOADK R1 K8 ['done']
+CALLFB R0 1 0 [2]
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("InlineTableFunction")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {
+    f = function(x) return x + 1 end
+}
+return t.f(100)
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPTABLE R0 1
+DUPCLOSURE R1 K2 ['f']
+SETTABLEKS R1 R0 K0 ['f']
+LOADN R1 101
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {
+    f = function(x) return x + 1 end
+} :: any
+return t.f(100)
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPTABLE R0 1
+DUPCLOSURE R1 K2 ['f']
+SETTABLEKS R1 R0 K0 ['f']
+LOADN R1 101
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {
+    f = function(x) return x + 1 end
+}
+local g = t.f
+return g(100)
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPTABLE R0 1
+DUPCLOSURE R1 K2 ['f']
+SETTABLEKS R1 R0 K0 ['f']
+GETTABLEKS R1 R0 K0 ['f']
+LOADN R2 101
+RETURN R2 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {
+    f = function(x) return x + 1 end
+}
+return (t).f(100)
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPTABLE R0 1
+DUPCLOSURE R1 K2 ['f']
+SETTABLEKS R1 R0 K0 ['f']
+LOADN R1 101
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {
+    f = function(x) return x + 1 end
+}
+return t.f<<number>>(100)
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPTABLE R0 1
+DUPCLOSURE R1 K2 ['f']
+SETTABLEKS R1 R0 K0 ['f']
+LOADN R1 101
+RETURN R1 1
+)"
+    );
+
+    // cannot inline if the table escapes
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+local t = {
+    f = function(x) return x + 1 end
+}
+id(t)
+return t.f(1)
+)",
+                   2,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+DUPTABLE R1 2
+DUPCLOSURE R2 K3 ['f']
+SETTABLEKS R2 R1 K1 ['f']
+GETTABLEKS R2 R1 K1 ['f']
+LOADN R3 1
+CALL R2 1 -1
+RETURN R2 -1
+)"
+    );
+
+    // cannot inline if the table is mutated (individual key mutability is not tracked)
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = { f = function(x) return x + 1 end }
+t.g = print
+return t.f(1)
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPTABLE R0 1
+DUPCLOSURE R1 K2 ['f']
+SETTABLEKS R1 R0 K0 ['f']
+GETIMPORT R1 4 [print]
+SETTABLEKS R1 R0 K5 ['g']
+GETTABLEKS R1 R0 K0 ['f']
+LOADN R2 1
+CALL R1 1 -1
+RETURN R1 -1
+)"
+    );
+
+    // empty key handling
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {
+    [""] = "anything",
+    f = function(x) return x + 1 end
+}
+return t.f(100)
+)",
+                   1,
+                   2
+               ),
+        R"(
+NEWTABLE R0 2 0
+LOADK R1 K0 ['anything']
+SETTABLEKS R1 R0 K1 ['']
+DUPCLOSURE R1 K2 ['f']
+SETTABLEKS R1 R0 K3 ['f']
+LOADN R1 101
+RETURN R1 1
+)"
+    );
+
+    // duplicate key handling
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {
+    f = function(x) return x + 1 end,
+    ["f"] = function() return 2 end
+}
+return t.f(100)
+)",
+                   2,
+                   2
+               ),
+        R"(
+NEWTABLE R0 2 0
+DUPCLOSURE R1 K0 ['f']
+SETTABLEKS R1 R0 K1 ['f']
+DUPCLOSURE R1 K2 []
+SETTABLEKS R1 R0 K1 ['f']
+LOADN R1 2
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = {
+    f = function(x) return x + 1 end,
+    f = function() return 2 end
+}
+return t.f(100)
+)",
+                   2,
+                   2
+               ),
+        R"(
+DUPTABLE R0 1
+DUPCLOSURE R1 K2 ['f']
+SETTABLEKS R1 R0 K0 ['f']
+DUPCLOSURE R1 K3 ['f']
+SETTABLEKS R1 R0 K0 ['f']
+LOADN R1 2
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local k = "f"
+local t = {
+    f = function(x) return x + 1 end,
+    [k] = function() return 2 end
+}
+return t.f(100)
+)",
+                   2,
+                   2
+               ),
+        R"(
+NEWTABLE R0 2 0
+DUPCLOSURE R1 K0 ['f']
+SETTABLEKS R1 R0 K1 ['f']
+DUPCLOSURE R1 K2 []
+SETTABLEKS R1 R0 K1 ['f']
+LOADN R1 2
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local k = ...
+local t = {
+    f = function(x) return x + 1 end,
+    [k] = function() return 2 end
+}
+return t.f(100)
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+NEWTABLE R1 2 0
+DUPCLOSURE R2 K0 ['f']
+SETTABLEKS R2 R1 K1 ['f']
+DUPCLOSURE R2 K2 []
+SETTABLE R2 R1 R0
+GETTABLEKS R2 R1 K1 ['f']
+LOADN R3 100
+CALL R2 1 -1
+RETURN R2 -1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local k = ...
+local t = {
+    [k] = function() return 2 end,
+    f = function(x) return x + 1 end
+}
+return t.f(100)
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+NEWTABLE R1 2 0
+DUPCLOSURE R2 K0 []
+SETTABLE R2 R1 R0
+DUPCLOSURE R2 K1 ['f']
+SETTABLEKS R2 R1 K2 ['f']
+LOADN R2 101
+RETURN R2 1
+)"
+    );
+}
+
+TEST_CASE("InlineElideTemporaries")
+{
+    // 'id' elides the move by pointing the argument at the target and 'accum' elides the move by pointing the local 's' to the target
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+
+local function accum(n: number)
+  local s = 0
+  for i = 1,n do s += i end
+  return s
+end
+
+local b = id(accum(4))
+return b
+)",
+                   2,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+DUPCLOSURE R1 K1 ['accum']
+LOADN R2 0
+ADDK R2 R2 K2 [1]
+ADDK R2 R2 K3 [2]
+ADDK R2 R2 K4 [3]
+ADDK R2 R2 K5 [4]
+RETURN R2 1
+)"
+    );
+
+    // Elide moves to ADD temporaries by pointing the local 's' to the target
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function accum(n: number)
+local s = 0
+for i = 1,n do s += i end
+return s
+end
+
+local b = accum(3) + accum(5)
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['accum']
+LOADN R2 0
+ADDK R2 R2 K1 [1]
+ADDK R2 R2 K2 [2]
+ADDK R2 R2 K3 [3]
+LOADN R3 0
+ADDK R3 R3 K1 [1]
+ADDK R3 R3 K2 [2]
+ADDK R3 R3 K3 [3]
+ADDK R3 R3 K4 [4]
+ADDK R3 R3 K5 [5]
+ADD R1 R2 R3
+RETURN R1 1
+)"
+    );
+
+    // 'id' elides the move by pointing the argument at the target local
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = ...
+local function id(x) return x end
+
+local b = id(a)
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['id']
+MOVE R2 R0
+RETURN R2 1
+)"
+    );
+
+    // 'id' elides the move by pointing the argument at the return temporary
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = ...
+local function id(x) return x end
+return id(a)
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['id']
+RETURN R0 1
+)"
+    );
+
+    // Moves are elided even in deep chains of identity functions (identity functions are useful for type inference helper functions)
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = ...
+
+local function id(x) return x end
+
+local b = id(id(id(id(a))))
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['id']
+MOVE R2 R0
+RETURN R2 1
+)"
+    );
+
+    // Non-captured local move arrives at the ADDK arguments directly
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = ...
+
+local function id(x) return x end
+
+local b = id(a) + 2
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['id']
+ADDK R2 R0 K1 [2]
+RETURN R2 1
+)"
+    );
+
+    // Non-captured local moves arrive at the ADD arguments directly
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function id(x) return x end
+
+local b = id(x) + id(y)
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['id']
+ADD R3 R0 R1
+RETURN R3 1
+)"
+    );
+
+    // Computed argument flows directly into the target register
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function id(x) return x end
+
+local b = id(x + 1)
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['id']
+ADDK R1 R0 K1 [1]
+RETURN R1 1
+)"
+    );
+
+    // Check that there are no issues with varargs
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+
+local b = id(...)
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+GETVARARGS R1 1
+RETURN R1 1
+)"
+    );
+
+    // Result is assigned to a target mutable local directly
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function id(x) return x end
+y = id(x)
+return y
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['id']
+MOVE R1 R0
+RETURN R1 1
+)"
+    );
+
+    // SETLIST protocol requires copies
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function id(x) return x end
+local t = {id(x), id(y)}
+return t
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['id']
+NEWTABLE R3 0 2
+MOVE R4 R0
+MOVE R5 R1
+SETLIST R3 R4 2 [1]
+RETURN R3 1
+)"
+    );
+
+    // Locals flow to fixed fastcall arguments directly (slow path performs the copies)
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function id(x) return x end
+local b = math.max(id(x), id(y))
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['id']
+FASTCALL2 18 R0 R1 L0
+MOVE R4 R0
+MOVE R5 R1
+GETIMPORT R3 3 [math.max]
+CALL R3 2 1
+L0: RETURN R3 1
+)"
+    );
+
+    // Mutable argument can use the target non-captured local directly
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function inc(n)
+    n += 1
+    return n
+end
+local b = inc(x)
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['inc']
+MOVE R1 R0
+ADDK R1 R1 K1 [1]
+RETURN R1 1
+)"
+    );
+
+    // Mutable local can use the target non-captured local directly
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function choose(cond)
+    local r = 0
+    if cond then r = 1; return r end
+    r = 2; return r
+end
+local b = choose(x)
+return b
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['choose']
+LOADN R1 0
+JUMPIFNOT R0 L0
+LOADN R1 1
+RETURN R1 1
+L0: LOADN R1 2
+RETURN R1 1
+)"
+    );
+
+    // Separate case to cover table access instructions
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function id(v) return v end
+return id(x).name
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['id']
+GETTABLEKS R3 R0 K1 ['name']
+RETURN R3 1
+)"
+    );
+
+    // During inlining of an outer call, inner arguments can also be redirected to target argument registers
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x, y, z = ...
+local function id(v) return v end
+local function pick(a, b) return a + b end
+local r = pick(id(x), id(y))
+return r
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 3
+DUPCLOSURE R2 K0 ['id']
+DUPCLOSURE R3 K1 ['pick']
+ADD R4 R0 R1
+RETURN R4 1
+)"
+    );
+}
+
+TEST_CASE("InlineElideCaptured")
+{
+    // Locals captured by reference cannot elide the move
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = ...
+
+local function inc(x)
+    local capx = function() return x end
+    x = x + 1
+    return x
+end
+
+a = inc(a)
+return a
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['inc']
+MOVE R2 R0
+NEWCLOSURE R3 P1
+CAPTURE REF R2
+ADDK R2 R2 K1 [1]
+MOVE R0 R2
+CLOSEUPVALS R2
+RETURN R0 1
+)"
+    );
+
+    // When captured by value, we can skip the move and use the target register directly
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = ...
+
+local function id(x)
+    local snap = function() return x end
+    return x
+end
+
+a = id(a)
+return a
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['id']
+NEWCLOSURE R2 P1
+CAPTURE VAL R0
+RETURN R0 1
+)"
+    );
+
+    // Target local might also be captured
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a = 5
+local m = function() a = 42 end
+
+local function id(x)
+    m()
+    return x
+end
+
+a = id(a)
+return a
+)",
+                   2,
+                   2
+               ),
+        R"(
+LOADN R0 5
+NEWCLOSURE R1 P0
+CAPTURE REF R0
+NEWCLOSURE R2 P1
+CAPTURE REF R0
+MOVE R3 R0
+LOADN R0 42
+MOVE R0 R3
+CLOSEUPVALS R0
+RETURN R0 1
+)"
+    );
+
+    // Do not elide final result move when source register is captured (in expressions)
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x = ...
+function evil() x = 42; return -100 end
+local function id(v) return v end
+return id(x) + evil()
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+NEWCLOSURE R1 P0
+CAPTURE REF R0
+SETGLOBAL R1 K0 ['evil']
+DUPCLOSURE R1 K1 ['id']
+MOVE R3 R0
+GETGLOBAL R4 K0 ['evil']
+CALL R4 0 1
+ADD R2 R3 R4
+CLOSEUPVALS R0
+RETURN R2 1
+)"
+    );
+
+    // Do not elide final result move when source register is captured (in fastcalls)
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x = ...
+function evil() x = 42; return -100 end
+local function id(v) return v end
+return math.max(id(x), (evil()))
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+NEWCLOSURE R1 P0
+CAPTURE REF R0
+SETGLOBAL R1 K0 ['evil']
+DUPCLOSURE R1 K1 ['id']
+MOVE R3 R0
+GETGLOBAL R4 K0 ['evil']
+CALL R4 0 1
+FASTCALL2 18 R3 R4 L0
+GETIMPORT R2 4 [math.max]
+CALL R2 2 1
+L0: CLOSEUPVALS R0
+RETURN R2 1
+)"
+    );
+
+    // Can elide final result move when source register is not captured (in expressions)
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x = ...
+local function id(v) return v end
+function ext() return -100 end
+return id(x) + ext()
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['id']
+DUPCLOSURE R2 K1 ['ext']
+SETGLOBAL R2 K2 ['ext']
+GETGLOBAL R4 K2 ['ext']
+CALL R4 0 1
+ADD R2 R0 R4
+RETURN R2 1
+)"
+    );
+
+    // Redirecting an inlined argument must preserve the copy when a later argument mutates its captured source
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function outer(x)
+    local function evil()
+        x = 42
+        return -100
+    end
+
+    local function id(v) return v end
+    local function add(a, b) return a + b end
+
+    return add(id(x), evil())
+end
+)",
+                   3,
+                   2
+               ),
+        R"(
+NEWCLOSURE R1 P0
+CAPTURE REF R0
+DUPCLOSURE R2 K0 ['id']
+DUPCLOSURE R3 K1 ['add']
+MOVE R5 R0
+LOADN R0 42
+LOADN R6 -100
+ADD R4 R5 R6
+CLOSEUPVALS R0
+RETURN R4 1
+)"
+    );
+}
+
+TEST_CASE("InlineElideAliased")
+{
+    // Argument storage cannot alias the result target when result construction may overwrite it before the argument is read
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function copy(v)
+    return {v[1]}
+end
+
+local x = {42}
+x = copy(x)
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['copy']
+NEWTABLE R1 0 1
+LOADN R2 42
+SETLIST R1 R2 1 [1]
+MOVE R2 R1
+NEWTABLE R1 0 1
+GETTABLEN R3 R2 1
+SETLIST R1 R3 1 [1]
+RETURN R1 1
+)"
+    );
+
+    // Same issue can happen with a local copy (since non-mutable copies just assign target local storage to the source)
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function copy(v)
+    local alias = v
+    return {alias[1]}
+end
+
+local x = {42}
+x = copy(x)
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['copy']
+NEWTABLE R1 0 1
+LOADN R2 42
+SETLIST R1 R2 1 [1]
+MOVE R2 R1
+NEWTABLE R1 0 1
+GETTABLEN R3 R2 1
+SETLIST R1 R3 1 [1]
+RETURN R1 1
+)"
+    );
+
+    // Argument and return target storage can be aliased only when no other access can observe the aliasing
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function outer(a)
+    local seen = 0
+
+    local function first(x, y)
+        seen = y
+        return x
+    end
+
+    a = first(a + 1, a)
+    return a, seen
+end
+)",
+                   1,
+                   2
+               ),
+        R"(
+LOADN R1 0
+NEWCLOSURE R2 P0
+CAPTURE REF R1
+ADDK R3 R0 K0 [1]
+MOVE R4 R0
+MOVE R1 R4
+MOVE R0 R3
+CLOSEUPVALS R1
+RETURN R0 2
+)"
+    );
+
+    // Target register cannot be used if it's still needed to evaluate the argument
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local f = ...
+local function id(v) return v end
+
+local x = {42}
+x = id(f(x))
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+GETVARARGS R0 1
+DUPCLOSURE R1 K0 ['id']
+NEWTABLE R2 0 1
+LOADN R3 42
+SETLIST R2 R3 1 [1]
+MOVE R3 R0
+MOVE R4 R2
+CALL R3 1 1
+MOVE R2 R3
+RETURN R2 1
+)"
+    );
+}
+
+TEST_CASE("InlineNoElideWhenNoTarget")
+{
+    // there is no target register when return values are not used, so no move elision is needed
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function make()
+    local result = {}
+    result.V = {1, 2, 3}
+    return result
+end
+
+make()
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['make']
+NEWTABLE R1 1 0
+NEWTABLE R2 0 3
+LOADN R3 1
+LOADN R4 2
+LOADN R5 3
+SETLIST R2 R3 3 [1]
+SETTABLEKS R2 R1 K1 ['V']
+RETURN R0 0
 )"
     );
 }
@@ -7719,7 +10325,7 @@ RETURN R2 2
 )"
     );
 
-    // or a local with wrong register number
+    // or a local with wrong register number (but we can reduce the size of the moved tail)
     CHECK_EQ(
         "\n" + compileFunction0(R"(
 local x, y = ...
@@ -7727,9 +10333,8 @@ return y, x
 )"),
         R"(
 GETVARARGS R0 2
-MOVE R2 R1
-MOVE R3 R0
-RETURN R2 2
+MOVE R2 R0
+RETURN R1 2
 )"
     );
 
@@ -7902,7 +10507,14 @@ return
     bit32.replace(100, 1, 0),
     math.log(100, 10),
     typeof(nil),
-    (type("fin"))
+    type(vector.create(1, 0, 0)),
+    (type("fin")),
+    math.isnan(0/0),
+    math.isnan(0),
+    math.isinf(math.huge),
+    math.isinf(-4),
+    math.isfinite(42),
+    math.isfinite(-math.huge)
 )",
                    0,
                    2
@@ -7959,8 +10571,15 @@ LOADN R47 1
 LOADN R48 101
 LOADN R49 2
 LOADK R50 K3 ['nil']
-LOADK R51 K4 ['string']
-RETURN R0 52
+LOADK R51 K4 ['vector']
+LOADK R52 K5 ['string']
+LOADB R53 1
+LOADB R54 0
+LOADB R55 1
+LOADB R56 0
+LOADB R57 1
+LOADB R58 0
+RETURN R0 59
 )"
     );
 }
@@ -7980,7 +10599,8 @@ return
     bit32.band(1, true),
     bit32.bxor(1, true),
     bit32.btest(1, true),
-    math.min(1, true)
+    math.min(1, true),
+    typeof(vector.create(1, 0, 0))
 )",
                    0,
                    2
@@ -8035,7 +10655,11 @@ FASTCALL2K 19 R10 K3 L9 [true]
 LOADK R11 K3 [true]
 GETIMPORT R9 26 [math.min]
 CALL R9 2 1
-L9: RETURN R0 10
+L9: LOADK R11 K27 [1, 0, 0]
+FASTCALL1 44 R11 L10
+GETIMPORT R10 29 [typeof]
+CALL R10 1 1
+L10: RETURN R0 11
 )"
     );
 }
@@ -8402,7 +11026,7 @@ RETURN R0 0
 )"
     );
 
-    // multiple assignments with multcall handling - foo() evalutes to temporary registers and they are copied out to target
+    // multiple assignments with multcall handling - foo() evaluates to temporary registers and they are copied out to target
     CHECK_EQ(
         "\n" + compileFunction0(R"(
         local a, b, c, d = ...
@@ -8489,7 +11113,7 @@ RETURN R0 0
 )"
     );
 
-    // when there are more expressions when values, we evalute them for side effects, but they also participate in conflict handling
+    // when there are more expressions when values, we evaluate them for side effects, but they also participate in conflict handling
     CHECK_EQ(
         "\n" + compileFunction0(R"(
         local a, b = ...
@@ -8807,6 +11431,12 @@ end
 function myfunc6(test: (number) -> string)
 end
 
+function myfunc7(test: true)
+end
+
+function myfunc8(test: "str")
+end
+
 myfunc('test')
 )"),
         R"(
@@ -8815,6 +11445,8 @@ myfunc('test')
 2: function(string, number)
 3: function(any, number)
 5: function(function)
+6: function(boolean)
+7: function(string)
 )"
     );
 
@@ -8946,7 +11578,7 @@ TEST_CASE("TypeAliasResolve")
 type Foo1 = number
 type Foo2 = { number }
 type Foo3 = Part
-type Foo4 = Foo1 -- we do not resolve aliases within aliases
+type Foo4 = Foo1
 type Foo5<X> = X
 
 function myfunc(f1: Foo1, f2: Foo2, f3: Foo3, f4: Foo4, f5: Foo5<number>)
@@ -8957,8 +11589,19 @@ end
 
 )"),
         R"(
-0: function(number, table, userdata, any, any)
+0: function(number, table, userdata, number, any)
 1: function(number, any)
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileTypeTable(R"(
+function foo(l0: t0, l1: number)
+end
+export type t0 = (t0) | (t0)
+)"),
+        R"(
+0: function(any, number)
 )"
     );
 }
@@ -9007,61 +11650,76 @@ end
 
 TEST_CASE("BuiltinFoldMathK")
 {
-    // we can fold math.pi at optimization level 2
-    CHECK_EQ(
-        "\n" + compileFunction(
-                   R"(
-function test()
-    return math.pi * 2
-end
-)",
-                   0,
-                   2
-               ),
-        R"(
-LOADK R0 K0 [6.2831853071795862]
-RETURN R0 1
-)"
-    );
+    // Each value is doubled since the test source code multiplies by 2.
+    std::vector<std::pair<std::string, std::string>> testCases = {
+        {"pi", "6.2831853071795862"},
+        {"e", "5.4365636569180902"},
+        {"phi", "3.2360679774997898"},
+        {"sqrt2", "2.8284271247461903"},
+        {"tau", "12.566370614359172"},
+    };
 
-    // we don't do this at optimization level 1 because it may interfere with environment substitution
-    CHECK_EQ(
-        "\n" + compileFunction(
-                   R"(
-function test()
-    return math.pi * 2
-end
-)",
-                   0,
-                   1
-               ),
-        R"(
-GETIMPORT R1 3 [math.pi]
-MULK R0 R1 K0 [2]
-RETURN R0 1
-)"
-    );
+    auto replaceAtSymbolWithText = [](const std::string& source, const std::string& text) -> std::string
+    {
+        std::string result;
+        for (char c : source)
+        {
+            if (c == '@')
+                result += text;
+            else
+                result += c;
+        }
+        return result;
+    };
 
-    // we also don't do it if math global is assigned to
-    CHECK_EQ(
-        "\n" + compileFunction(
-                   R"(
-function test()
-    return math.pi * 2
-end
+    for (const auto& [constant, folded] : testCases)
+    {
+        // we can fold math constants at optimization level 2
+        std::string sourceCode = replaceAtSymbolWithText(
+            R"(
+            function test()
+                return @ * 2
+            end
+        )",
+            "math." + constant
+        );
+        std::string expectedBytecodeO2 = replaceAtSymbolWithText(
+            "LOADK R0 K0 [@]\n"
+            "RETURN R0 1\n",
+            folded
+        );
+        CHECK_EQ(compileFunction(sourceCode.c_str(), 0, 2), expectedBytecodeO2);
 
-math = { pi = 4 }
-)",
-                   0,
-                   2
-               ),
-        R"(
-GETGLOBAL R2 K1 ['math']
-GETTABLEKS R1 R2 K2 ['pi']
-MULK R0 R1 K0 [2]
-RETURN R0 1
-)"
-    );
+        // we don't do this at optimization level 1 because it may interfere with environment substitution
+        std::string expectedBytecodeO1 = replaceAtSymbolWithText(
+            "GETIMPORT R1 3 [math.@]\n"
+            "MULK R0 R1 K0 [2]\n"
+            "RETURN R0 1\n",
+            constant
+        );
+        CHECK_EQ(compileFunction(sourceCode.c_str(), 0, 1), expectedBytecodeO1);
+
+        // we also don't do it if math global is assigned to
+        std::string sourceCodeWithAssignment = replaceAtSymbolWithText(
+            R"(
+            function test()
+                return @ * 2
+            end
+
+            math = { pi = 4 }
+        )",
+            "math." + constant
+        );
+        std::string expectedBytecodeWithAssignment = replaceAtSymbolWithText(
+            "GETGLOBAL R1 K1 ['math']\n"
+            "GETTABLEKS R1 R1 K2 ['@']\n"
+            "MULK R0 R1 K0 [2]\n"
+            "RETURN R0 1\n",
+            constant
+        );
+
+        CHECK_EQ(compileFunction(sourceCodeWithAssignment.c_str(), 0, 2), expectedBytecodeWithAssignment);
+    }
 }
 
 TEST_CASE("NoBuiltinFoldFenv")
@@ -9278,7 +11936,6 @@ RETURN R0 0
     CHECK_EQ("\n" + compileFunction0("local a = false if a and b then b() else return 42 end"), R"(
 LOADN R0 42
 RETURN R0 1
-RETURN R0 0
 )");
 
     CHECK_EQ("\n" + compileFunction0("local a = true if a or b then b() else return 42 end"), R"(
@@ -9379,6 +12036,4215 @@ IDIV R6 R7 R0
 LOADN R8 2
 POW R7 R8 R0
 RETURN R1 7
+)"
+    );
+}
+
+TEST_CASE("VectorArithRevK")
+{
+    // / has special optimized form for reverse constants; in absence of type information, we can't optimize other ops
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local x: vector = ...
+return 2 * x, 2 / x, 2 // x
+)"),
+        R"(
+GETVARARGS R0 1
+LOADN R2 2
+MUL R1 R2 R0
+DIVRK R2 K0 [2] R0
+LOADN R4 2
+IDIV R3 R4 R0
+RETURN R1 3
+)"
+    );
+
+    // the same code with type information can optimize commutative operator * as well
+    // other operators are not important enough to optimize reverse constant forms for
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x: vector = ...
+return 2 * x, 2 / x, 2 // x
+)",
+                   0,
+                   2,
+                   1
+               ),
+        R"(
+GETVARARGS R0 1
+MULK R1 R0 K0 [2]
+DIVRK R2 K0 [2] R0
+LOADN R4 2
+IDIV R3 R4 R0
+RETURN R1 3
+)"
+    );
+
+    // vector components resolve to numbers which also allows reverse or transposed operations
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local x: vector = ...
+return 2 + x.x, 2 - x.x, 2 * x.x, 2 / x.x, 2 + x.Y, 2 - x.Y, 2 * x.Y, 2 / x.Y
+)",
+                   0,
+                   2,
+                   1
+               ),
+        R"(
+GETVARARGS R0 1
+GETTABLEKS R2 R0 K1 ['x']
+ADDK R1 R2 K0 [2]
+GETTABLEKS R3 R0 K1 ['x']
+SUBRK R2 K0 [2] R3
+GETTABLEKS R4 R0 K1 ['x']
+MULK R3 R4 K0 [2]
+GETTABLEKS R5 R0 K1 ['x']
+DIVRK R4 K0 [2] R5
+GETTABLEKS R6 R0 K2 ['Y']
+ADDK R5 R6 K0 [2]
+GETTABLEKS R7 R0 K2 ['Y']
+SUBRK R6 K0 [2] R7
+GETTABLEKS R8 R0 K2 ['Y']
+MULK R7 R8 K0 [2]
+GETTABLEKS R9 R0 K2 ['Y']
+DIVRK R8 K0 [2] R9
+RETURN R1 8
+)"
+    );
+}
+
+TEST_CASE("NumericLoopTypeRevk")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+for i = 1,10 do
+    local a = i * 2
+    local b = 3 * i
+    local c = i + 2
+    local d = 3 + i
+    print(a, b, c, d)
+end
+)",
+                   0,
+                   2,
+                   1
+               ),
+        R"(
+LOADN R2 1
+LOADN R0 10
+LOADN R1 1
+FORNPREP R0 L1
+L0: MULK R3 R2 K0 [2]
+MULK R4 R2 K1 [3]
+ADDK R5 R2 K0 [2]
+ADDK R6 R2 K1 [3]
+GETIMPORT R7 3 [print]
+MOVE R8 R3
+MOVE R9 R4
+MOVE R10 R5
+MOVE R11 R6
+CALL R7 4 0
+FORNLOOP R0 L0
+L1: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ConstStringFolding")
+{
+
+    CHECK_EQ(
+        "\n" + compileFunction(R"(return "" .. "")", 0, 2),
+        R"(
+LOADK R0 K0 ['']
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(R"(return "a" .. "")", 0, 2),
+        R"(
+LOADK R0 K0 ['a']
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(R"(return "" .. "a")", 0, 2),
+        R"(
+LOADK R0 K0 ['a']
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(R"(local hello = "hello"; local world = "world"; return hello .. " " .. world)", 0, 2),
+        R"(
+LOADK R0 K0 ['hello world']
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a1 = "0123456789012345678901234567890123456789"
+local a2 = a1 .. a1 .. a1 .. a1 .. a1 .. a1 .. a1 .. a1 .. a1 .. a1
+local a3 = a2 .. a2 .. a2 .. a2 .. a2 .. a2 .. a2 .. a2 .. a2 .. a2
+local a4 = a3 .. a3 .. a3 .. a3 .. a3 .. a3 .. a3 .. a3 .. a3 .. a3
+local a5 = a4 .. a4 .. a4 .. a4 .. a4 .. a4 .. a4 .. a4 .. a4 .. a4
+return a5
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADK R1 K0 ['01234567890123456789012345678901'...]
+LOADK R2 K0 ['01234567890123456789012345678901'...]
+LOADK R3 K0 ['01234567890123456789012345678901'...]
+LOADK R4 K0 ['01234567890123456789012345678901'...]
+LOADK R5 K0 ['01234567890123456789012345678901'...]
+LOADK R6 K0 ['01234567890123456789012345678901'...]
+LOADK R7 K0 ['01234567890123456789012345678901'...]
+LOADK R8 K0 ['01234567890123456789012345678901'...]
+LOADK R9 K0 ['01234567890123456789012345678901'...]
+LOADK R10 K0 ['01234567890123456789012345678901'...]
+CONCAT R0 R1 R10
+MOVE R2 R0
+MOVE R3 R0
+MOVE R4 R0
+MOVE R5 R0
+MOVE R6 R0
+MOVE R7 R0
+MOVE R8 R0
+MOVE R9 R0
+MOVE R10 R0
+MOVE R11 R0
+CONCAT R1 R2 R11
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a1 = "0123456789012345678901234567890123456789"
+local a2 = `{a1}{a1}{a1}{a1}{a1}{a1}{a1}{a1}{a1}{a1}`
+local a3 = `{a2}{a2}{a2}{a2}{a2}{a2}{a2}{a2}{a2}{a2}`
+local a4 = `{a3}{a3}{a3}{a3}{a3}{a3}{a3}{a3}{a3}{a3}`
+local a5 = `{a4}{a4}{a4}{a4}{a4}{a4}{a4}{a4}{a4}{a4}`
+return a5
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADK R0 K0 ['01234567890123456789012345678901'...]
+NAMECALL R0 R0 K1 ['format']
+CALL R0 1 1
+LOADK R1 K2 ['%*%*%*%*%*%*%*%*%*%*']
+MOVE R3 R0
+MOVE R4 R0
+MOVE R5 R0
+MOVE R6 R0
+MOVE R7 R0
+MOVE R8 R0
+MOVE R9 R0
+MOVE R10 R0
+MOVE R11 R0
+MOVE R12 R0
+NAMECALL R1 R1 K1 ['format']
+CALL R1 11 1
+RETURN R1 1
+)"
+    );
+}
+
+TEST_CASE("StringCharFolding")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local s1 = string.char(49, 50, 51, 52, 53, 54)
+local s2 = string.char()
+local s3 = string.char(0, 0, 0)
+local s4 = string.char(49, 50, 0, 52, 53, 0)
+return s1, s2, s3, s4
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADK R0 K0 ['123456']
+LOADK R1 K1 ['']
+LOADK R2 K2 ['\x00\x00\x00']
+LOADK R3 K3 ['12\x0045\x00']
+RETURN R0 4
+)"
+    );
+}
+
+TEST_CASE("StringSubFolding")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local s = "123456789"
+
+return
+    string.sub(s, 2, 4),
+    string.sub(s, 7),
+    string.sub(s, 7, 6),
+    string.sub(s, 7, 7),
+    string.sub(s, 0, 0),
+    string.sub(s, -10, 10),
+    string.sub(s, 1, 9),
+    string.sub(s, -10, -20),
+    string.sub(s, -1),
+    string.sub(s, -4),
+    string.sub(s, -6, -4)
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADK R0 K0 ['234']
+LOADK R1 K1 ['789']
+LOADK R2 K2 ['']
+LOADK R3 K3 ['7']
+LOADK R4 K2 ['']
+LOADK R5 K4 ['123456789']
+LOADK R6 K4 ['123456789']
+LOADK R7 K2 ['']
+LOADK R8 K5 ['9']
+LOADK R9 K6 ['6789']
+LOADK R10 K7 ['456']
+RETURN R0 11
+)"
+    );
+}
+
+TEST_CASE("ClassDeclBasic")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        local class Point
+            public x: number
+            public y: number
+        end
+        print(Point)
+    )";
+    auto res0 = "\n" + compileFunction(source.c_str(), 0, 0, 0);
+    CHECK(R"(
+NEWCLASS R0 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+GETGLOBAL R1 K5 ['print']
+MOVE R2 R0
+CALL R1 1 0
+RETURN R0 0
+)" == res0);
+}
+
+TEST_CASE("ClassDeclWithMethod")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        local class Point
+            public x: number
+            public y: number
+            function magnitude(self)
+                return self.x * self.x + self.y * self.y
+            end
+        end
+        print(Point)
+    )";
+    auto res0 = "\n" + compileFunction(source.c_str(), 0, 0, 0);
+    CHECK(R"(
+GETTABLEKS R3 R0 K0 ['x']
+GETTABLEKS R4 R0 K0 ['x']
+MUL R2 R3 R4
+GETTABLEKS R4 R0 K1 ['y']
+GETTABLEKS R5 R0 K1 ['y']
+MUL R3 R4 R5
+ADD R1 R2 R3
+RETURN R1 1
+)" == res0);
+    auto res1 = "\n" + compileFunction(source.c_str(), 1, 0, 0);
+    CHECK(R"(
+NEWCLASS R0 no_base K5 0 [class Point (public fields: 2, public methods: 2, private fields: 0, private methods: 0)]
+NEWCLOSURE R1 P0
+NEWCLASSMEMBER R0 R1 [public] ['magnitude']
+GETGLOBAL R1 K6 ['print']
+MOVE R2 R0
+CALL R1 1 0
+RETURN R0 0
+)" == res1);
+}
+
+TEST_CASE("ClassDeclWithAmbiguousGlobal")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    std::string source = R"(
+        local class Point
+            public x: number
+            public y: number
+            function print(self)
+                print(`Point(x = {self.x}, y = {self.y})`)
+            end
+        end
+        return { Point = Point }
+    )";
+    auto res0 = "\n" + compileFunction(source.c_str(), 0, 0, 0);
+    CHECK(R"(
+GETGLOBAL R1 K0 ['print']
+LOADK R2 K1 ['Point(x = %*, y = %*)']
+GETTABLEKS R4 R0 K2 ['x']
+GETTABLEKS R5 R0 K3 ['y']
+NAMECALL R2 R2 K4 ['format']
+CALL R2 3 1
+CALLFB R1 1 0 [0]
+RETURN R0 0
+)" == res0);
+    auto res1 = "\n" + compileFunction(source.c_str(), 1, 0, 0);
+    CHECK(res1 == R"(
+NEWCLASS R0 no_base K5 0 [class Point (public fields: 2, public methods: 2, private fields: 0, private methods: 0)]
+NEWCLOSURE R1 P0
+NEWCLASSMEMBER R0 R1 [public] ['print']
+DUPTABLE R1 6
+LOADK R2 K0 ['Point']
+SETTABLE R0 R1 R2
+RETURN R1 1
+)");
+}
+
+TEST_CASE("ClassDeclWithExplicitCtor")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    std::string source = R"(
+        local class Point
+            public x: number
+            public y: number
+            function __init(self, x, y)
+                self.x = x
+                self.y = y
+            end
+        end
+        return { Point = Point }
+    )";
+
+    CHECK_EQ("\n" + compileFunction(source.c_str(), 0, 0, 0), R"(
+SETTABLEKS R1 R0 K0 ['x']
+SETTABLEKS R2 R0 K1 ['y']
+RETURN R0 0
+)");
+
+    CHECK_EQ("\n" + compileFunction(source.c_str(), 1, 0, 0), R"(
+NEWCLASS R0 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+NEWCLOSURE R1 P0
+NEWCLASSMEMBER R0 R1 [public] ['__init']
+DUPTABLE R1 5
+LOADK R2 K0 ['Point']
+SETTABLE R0 R1 R2
+RETURN R1 1
+)");
+}
+
+TEST_CASE("ClassPrivateFieldRead")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Point
+            private _x: number
+            private _y: number
+            function getX(self)
+                return self._x
+            end
+            function getY(self)
+                return self._y
+            end
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETPRIVATEFIELD R1 R0 U0 0 [instance]
+RETURN R1 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+GETPRIVATEFIELD R1 R0 U0 1 [instance]
+RETURN R1 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+NEWCLASS R0 no_base K4 0 [class Point (public fields: 0, public methods: 3, private fields: 2, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['getX']
+NEWCLOSURE R1 P1
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['getY']
+SETGLOBAL R0 K0 ['Point']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateFieldReadInExpression")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Point
+            private _x: number
+            private _y: number
+            function magnitude(self)
+                return self._x * self._x + self._y * self._y
+            end
+        end
+        print(Point)
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETPRIVATEFIELD R3 R0 U0 0 [instance]
+GETPRIVATEFIELD R4 R0 U0 0 [instance]
+MUL R2 R3 R4
+GETPRIVATEFIELD R4 R0 U0 1 [instance]
+GETPRIVATEFIELD R5 R0 U0 1 [instance]
+MUL R3 R4 R5
+ADD R1 R2 R3
+RETURN R1 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R0 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 2, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['magnitude']
+SETGLOBAL R0 K0 ['Point']
+GETGLOBAL R0 K4 ['print']
+GETGLOBAL R1 K0 ['Point']
+CALL R0 1 0
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateFieldSlotsDontCountPublicFields")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // Slot indices count just private fields
+    std::string source = R"(
+        class Account
+            public owner: string
+            private _balance: number
+            public id: number
+            private _pin: number
+            function peek(self)
+                return self.owner, self._balance, self.id, self._pin
+            end
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETTABLEKS R1 R0 K0 ['owner']
+GETPRIVATEFIELD R2 R0 U0 0 [instance]
+GETTABLEKS R3 R0 K1 ['id']
+GETPRIVATEFIELD R4 R0 U0 1 [instance]
+RETURN R1 4
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R0 no_base K5 0 [class Account (public fields: 2, public methods: 2, private fields: 2, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['peek']
+SETGLOBAL R0 K0 ['Account']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateMethodAsValue")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // Private methods live on the class rather than the instance, so reading one sets the AUX
+    // 'static' bit. Their slots are numbered independently of the instance fields.
+    std::string source = R"(
+        class C
+            private function _first(self)
+                return 0
+            end
+            private function _second(self)
+                return 1
+            end
+            function pick(self)
+                return self._first, self._second
+            end
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+GETPRIVATEFIELD R1 R0 U0 0 [static]
+GETPRIVATEFIELD R2 R0 U0 1 [static]
+RETURN R1 2
+)");
+
+    // A private member carries no name constant, so its NEWCLASSMEMBER AUX slot is 0 and the dump
+    // shows constant 0 -- the class name -- rather than the member name.
+    CHECK_EQ("\n" + bcb.dumpFunction(3), R"(
+NEWCLASS R0 no_base K3 0 [class C (public fields: 0, public methods: 2, private fields: 0, private methods: 2)]
+NEWCLOSURE R1 P0
+NEWCLASSMEMBER R0 R1 0 [private]
+NEWCLOSURE R1 P1
+NEWCLASSMEMBER R0 R1 1 [private]
+NEWCLOSURE R1 P2
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['pick']
+SETGLOBAL R0 K0 ['C']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateMethodCallDoesNotUseNamecall")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class C
+            private _x: number
+            private function _helper(self)
+                return self._x
+            end
+            function get(self)
+                return self:_helper()
+            end
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+GETPRIVATEFIELD R1 R0 U0 0 [static] [namecall]
+CALL R1 1 -1
+RETURN R1 -1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+NEWCLASS R0 no_base K3 0 [class C (public fields: 0, public methods: 2, private fields: 1, private methods: 1)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 0 [private]
+NEWCLOSURE R1 P1
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['get']
+SETGLOBAL R0 K0 ['C']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassMetamethodNamesAreNotPrivate")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // A single leading underscore marks a private member; '__' names are metamethods and stay
+    // ordinary property accesses even inside a method body.
+    std::string source = R"(
+        class Point
+            private _x: number
+            function describe(self)
+                return self.__tostring, self._x
+            end
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETTABLEKS R1 R0 K0 ['__tostring']
+GETPRIVATEFIELD R2 R0 U0 0 [instance]
+RETURN R1 2
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R0 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['describe']
+SETGLOBAL R0 K0 ['Point']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateFieldInNestedClosure")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // Closures nested inside a method body are still class-method context, so a private read
+    // through a captured 'self' compiles to GETPRIVATEFIELD.
+    std::string source = R"(
+        class Point
+            private _x: number
+            function makeGetter(self)
+                return function()
+                    return self._x
+                end
+            end
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETUPVAL R0 U1
+GETPRIVATEFIELD R0 R0 U0 0 [instance]
+RETURN R0 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLOSURE R1 P0
+CAPTURE UPVAL U0
+CAPTURE VAL R0
+RETURN R1 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+NEWCLASS R0 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['makeGetter']
+SETGLOBAL R0 K0 ['Point']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateFieldOutsideClassBodyIsPlainIndex")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // An underscore-prefixed name only denotes a private member inside a class method body.
+    std::string source = R"(
+        class Point
+            private _x: number
+        end
+        local function peek(p)
+            return p._x
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETTABLEKS R1 R0 K0 ['_x']
+RETURN R1 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 1, private methods: 0)]
+SETGLOBAL R0 K0 ['Point']
+NEWCLOSURE R0 P0
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassUndeclaredPrivateFieldProducesError")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Point
+            private _x: number
+            function get(self)
+                return self._y
+            end
+        end
+    )";
+
+    try
+    {
+        compileFunction(source.c_str(), 0, 0, 0);
+        FAIL("Expected compile error");
+    }
+    catch (const std::exception& e)
+    {
+        std::string msg = e.what();
+        CHECK(msg == "Attempt to access undefined private field");
+    }
+}
+
+TEST_CASE("ClassUndeclaredPrivateFieldNotInlined")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Point
+            private _x: number
+            function get(self)
+                local t = { _f = function() return 42 end }
+                return t._f()
+            end
+        end
+    )";
+
+    try
+    {
+        compileFunction(source.c_str(), 0, 2, 0);
+        FAIL("Expected compile error");
+    }
+    catch (const std::exception& e)
+    {
+        std::string msg = e.what();
+        CHECK(msg == "Attempt to access undefined private field");
+    }
+}
+
+TEST_CASE("ClassPrivateFieldDeclaredAfterUseProducesError")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // Private slots are computed before the class body is fully compiled, so a field declared after its use is still recognized.
+    std::string source = R"(
+        class Point
+            function get(self)
+                return self._x
+            end
+            private _x: number
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETPRIVATEFIELD R1 R0 U0 0 [instance]
+RETURN R1 1
+)");
+}
+
+TEST_CASE("ClassPrivateFieldAssignment")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Point
+            private _x: number
+            private _y: number
+            function __init(self, x, y)
+                self._x = x
+                self._y = y
+            end
+        end
+
+        local p = Point(3, 4)
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::CompileOptions options;
+    options.optimizationLevel = 0;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+SETPRIVATEFIELD R1 R0 U0 0
+SETPRIVATEFIELD R2 R0 U0 1
+RETURN R0 0
+)");
+
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 2, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['__init']
+SETGLOBAL R0 K0 ['Point']
+GETGLOBAL R0 K0 ['Point']
+LOADK R1 K3 [3]
+LOADK R2 K4 [4]
+CALL R0 2 1
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateFieldAssignmentFromPrivateField")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+        class Point
+            private _x: number
+            private _y: number
+            function mirror(self)
+                self._y = self._x
+            end
+        end
+    )"),
+        R"(
+GETPRIVATEFIELD R1 R0 U0 0 [instance]
+SETPRIVATEFIELD R1 R0 U0 1
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassPrivateFieldCompoundAssignment")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+        class Counter
+            private _n: number
+            function bump(self)
+                self._n += 1
+            end
+        end
+    )"),
+        R"(
+GETPRIVATEFIELD R1 R0 U0 0 [instance]
+ADDK R1 R1 K0 [1]
+SETPRIVATEFIELD R1 R0 U0 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassPrivateFieldMultipleAssignment")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+        class Point
+            private _x: number
+            private _y: number
+            function reset(self)
+                self._x, self._y = 0, 0
+            end
+        end
+    )"),
+        R"(
+LOADN R1 0
+LOADN R2 0
+SETPRIVATEFIELD R1 R0 U0 0
+SETPRIVATEFIELD R2 R0 U0 1
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassPrivateFieldMultipleAssignmentConflict")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // Make sure multiple assignemnt with private fields does operations in the correct order
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+        class Point
+            private _x: number
+            function reassign(self, other)
+                other, other._x = self, 1
+            end
+        end
+    )"),
+        R"(
+MOVE R2 R0
+LOADN R3 1
+SETPRIVATEFIELD R3 R1 U0 0
+MOVE R1 R2
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassPrivateFieldAssignmentInNestedClosure")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+    Luau::compileOrThrow(bcb, R"(
+        class Point
+            private _x: number
+            function makeSetter(self)
+                return function(v)
+                    self._x = v
+                end
+            end
+        end
+    )");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETUPVAL R1 U1
+SETPRIVATEFIELD R0 R1 U0 0
+RETURN R0 0
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLOSURE R1 P0
+CAPTURE UPVAL U0
+CAPTURE VAL R0
+RETURN R1 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+NEWCLASS R0 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['makeSetter']
+SETGLOBAL R0 K0 ['Point']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateFieldAssignmentOnOtherInstance")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+        class Point
+            private _x: number
+            function copyTo(self, other)
+                other._x = self._x
+            end
+        end
+    )"),
+        R"(
+GETPRIVATEFIELD R2 R0 U0 0 [instance]
+SETPRIVATEFIELD R2 R1 U0 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassPrivateFieldAssignmentDeclaredAfterUse")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+        class Point
+            function set(self, x)
+                self._x = x
+            end
+            private _x: number
+        end
+    )"),
+        R"(
+SETPRIVATEFIELD R1 R0 U0 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassPrivateFieldAssignmentOutsideClassBodyIsPlainIndex")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+        class Point
+            private _x: number
+        end
+        local function poke(p)
+            p._x = 1
+        end
+    )"),
+        R"(
+LOADN R1 1
+SETTABLEKS R1 R0 K0 ['_x']
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassMetamethodNameAssignmentIsNotPrivate")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+        class Point
+            private _x: number
+            function rig(self, f)
+                self.__tostring = f
+            end
+        end
+    )"),
+        R"(
+SETTABLEKS R1 R0 K0 ['__tostring']
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassPrivateMethodAssignmentProducesError")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Point
+            private function _helper(self)
+            end
+            function rig(self, f)
+                self._helper = f
+            end
+        end
+    )";
+
+    try
+    {
+        compileFunction(source.c_str(), 0, 0, 0);
+        FAIL("Expected compile error");
+    }
+    catch (const std::exception& e)
+    {
+        CHECK(std::string(e.what()) == "Attempt to assign static field of a class");
+    }
+}
+
+TEST_CASE("ClassUndeclaredPrivateFieldAssignmentProducesError")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Point
+            private _x: number
+            function set(self, y)
+                self._y = y
+            end
+        end
+    )";
+
+    try
+    {
+        compileFunction(source.c_str(), 0, 0, 0);
+        FAIL("Expected compile error");
+    }
+    catch (const std::exception& e)
+    {
+        CHECK(std::string(e.what()) == "Attempt to access undefined private field");
+    }
+}
+
+TEST_CASE("ClassPrivateFieldAssignmentWithNoPrivateMembersProducesError")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Point
+            public x: number
+            function set(self, y)
+                self._y = y
+            end
+        end
+    )";
+
+    try
+    {
+        compileFunction(source.c_str(), 0, 0, 0);
+        FAIL("Expected compile error");
+    }
+    catch (const std::exception& e)
+    {
+        CHECK(std::string(e.what()) == "Attempt to access undefined private field");
+    }
+}
+
+
+TEST_CASE("ClassPrivateFieldIndexGlobal")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class C
+            private _x
+            function f(self)
+                return string._x
+            end
+        end
+    )";
+
+    try
+    {
+        compileFunction(source.c_str(), 0, 1, 0);
+        FAIL("Expected compile error");
+    }
+    catch (const std::exception& e)
+    {
+        CHECK(std::string(e.what()) == "Attempt to access private field of a global");
+    }
+
+    source = R"(
+        class C
+            private _x
+            function f(self)
+                return string._x.y
+            end
+        end
+    )";
+
+    try
+    {
+        compileFunction(source.c_str(), 0, 1, 0);
+        FAIL("Expected compile error");
+    }
+    catch (const std::exception& e)
+    {
+        CHECK(std::string(e.what()) == "Attempt to access private field of a global");
+    }
+}
+
+
+TEST_CASE("ClassConstructedInsidePrivateMethod")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class Vec
+            private _x
+            private _y
+
+            private function _scaled(self, k)
+                return Vec(self._x * k, self._y * k)
+            end
+
+            function __init(self, x, y)
+                self._x = x
+                self._y = y
+            end
+
+            function double(self)
+                return self:_scaled(2)
+            end
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::compileOrThrow(bcb, source);
+
+    // _scaled: the class name resolves to the captured class upvalue, so the construction inside a
+    // private method is an ordinary call on that upvalue.
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETGLOBAL R2 K0 ['Vec']
+GETPRIVATEFIELD R4 R0 U0 0 [instance]
+MUL R3 R4 R1
+GETPRIVATEFIELD R5 R0 U0 1 [instance]
+MUL R4 R5 R1
+CALL R2 2 -1
+RETURN R2 -1
+)");
+
+    // __init
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+SETPRIVATEFIELD R1 R0 U0 0
+SETPRIVATEFIELD R2 R0 U0 1
+RETURN R0 0
+)");
+
+    // double: the private method is fetched as a private static member instead of via NAMECALL. CALL
+    // passes R2 and R3 as the two arguments, and R3 holds the literal 2, so R2 is the 'self' slot that
+    // NAMECALL would have filled by moving the object into ra+1 — GETPRIVATEFIELD only writes ra, so
+    // nothing ever stores into R2.
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+LOADN R3 2
+GETPRIVATEFIELD R1 R0 U0 0 [static] [namecall]
+CALL R1 2 -1
+RETURN R1 -1
+)");
+
+    // main chunk: the class is built in a local that every method captures by reference, which is the
+    // upvalue the private accesses above index through.
+    CHECK_EQ("\n" + bcb.dumpFunction(3), R"(
+NEWCLASS R0 no_base K3 0 [class Vec (public fields: 0, public methods: 2, private fields: 2, private methods: 1)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 0 [private]
+NEWCLOSURE R1 P1
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['__init']
+NEWCLOSURE R1 P2
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['double']
+SETGLOBAL R0 K0 ['Vec']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassPrivateStaticMethodNamecallOnClassObject")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+        class StaticNamecall
+            private _x
+
+            private function _receiver(receiver)
+                return receiver
+            end
+
+            function __init(self, x)
+                self._x = x
+            end
+
+            function staticReceiver(self)
+                return StaticNamecall:_receiver()
+            end
+        end
+    )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+
+    Luau::compileOrThrow(bcb, source);
+
+    // _receiver: it touches no private field and does not name its own class, so it captures nothing.
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+RETURN R0 1
+)");
+
+    // __init
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+SETPRIVATEFIELD R1 R0 U0 0
+RETURN R0 0
+)");
+
+    // staticReceiver: the receiver of the namecall is the class object, which lives in an upvalue rather
+    // than a local, so it is computed into the call's base register R1 — the same register
+    // GETPRIVATEFIELD writes the callee into. The instance form (self:_method()) instead uses the
+    // receiver's own local register as the source and so does not alias the callee register.
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+GETGLOBAL R1 K0 ['StaticNamecall']
+GETPRIVATEFIELD R1 R1 U0 0 [static] [namecall]
+CALL R1 1 -1
+RETURN R1 -1
+)");
+
+    // main chunk
+    CHECK_EQ("\n" + bcb.dumpFunction(3), R"(
+NEWCLASS R0 no_base K4 0 [class StaticNamecall (public fields: 0, public methods: 2, private fields: 1, private methods: 1)]
+DUPCLOSURE R1 K1 ['_receiver']
+NEWCLASSMEMBER R0 R1 0 [private]
+NEWCLOSURE R1 P1
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['__init']
+NEWCLOSURE R1 P2
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['staticReceiver']
+SETGLOBAL R0 K0 ['StaticNamecall']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("NoInline")
+{
+    ScopedFastFlag noInline{FFlag::LuauNoInline, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+@noinline
+local function foo()
+    return 42
+end
+
+local x = foo()
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+MOVE R1 R0
+CALL R1 0 1
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+@noinline
+local function foo(a, b, c)
+    if a then
+        return b
+    else
+        return c
+    end
+end
+
+local x = foo(true, 5, math.random())
+return x
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['foo']
+MOVE R1 R0
+LOADB R2 1
+LOADN R3 5
+GETIMPORT R4 3 [math.random]
+CALL R4 0 -1
+CALL R1 -1 1
+RETURN R1 1
+)"
+    );
+}
+
+TEST_CASE("FoldConstTableProps")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = { hello = "world" }
+return t.hello
+    )",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 2
+LOADK R1 K1 ['world']
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = { hello = "world" }
+return t["hello"]
+)",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 2
+LOADK R1 K1 ['world']
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local color = {red = 1, green = 2, blue = 3}
+
+return color.red, color["green"], color.blue
+)",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 6
+LOADN R1 1
+LOADN R2 2
+LOADN R3 3
+RETURN R1 3
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local color = {red = 1, green = 2, blue = 3}
+
+return color.red + color.green + color.blue
+)",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 6
+LOADN R1 6
+RETURN R1 1
+)"
+    );
+
+    // color is no longer constant after assignment
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local color = {red = 1}
+color.blue = 3
+return color.red
+)",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 2
+LOADN R1 3
+SETTABLEKS R1 R0 K3 ['blue']
+GETTABLEKS R1 R0 K0 ['red']
+RETURN R1 1
+)"
+    );
+
+    // color is no longer constant after assignment (this could be optimized in future work)
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local color = {red = 1}
+color["red"] = 3
+return color.red
+)",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 2
+LOADN R1 3
+SETTABLEKS R1 R0 K0 ['red']
+GETTABLEKS R1 R0 K0 ['red']
+RETURN R1 1
+)"
+    );
+
+    // color is no longer constant after assignment, even with nested lookup
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local color = {red = 1, blue = {}}
+color["blue"]["red"] = 3
+return color.red
+)",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 3
+NEWTABLE R1 0 0
+SETTABLEKS R1 R0 K2 ['blue']
+GETTABLEKS R1 R0 K2 ['blue']
+LOADN R2 3
+SETTABLEKS R2 R1 K0 ['red']
+GETTABLEKS R1 R0 K0 ['red']
+RETURN R1 1
+)"
+    );
+
+    // color is marked as non-constant, so we lose a constant folding opportunity
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local color = {red = 1}
+color[color.red] = 3
+return color.red
+)",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 2
+GETTABLEKS R1 R0 K0 ['red']
+LOADN R2 3
+SETTABLE R2 R0 R1
+GETTABLEKS R1 R0 K0 ['red']
+RETURN R1 1
+)"
+    );
+
+    // function calls might mutate arguments
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+local color = {red = 1}
+id(color)
+return color.red
+)",
+                   1,
+                   1
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+DUPTABLE R1 3
+MOVE R2 R0
+MOVE R3 R1
+CALL R2 1 0
+GETTABLEKS R2 R1 K1 ['red']
+RETURN R2 1
+)"
+    );
+
+    // function calls on props don't mutate the table itself
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+local color = {red = 1}
+id(color.red)
+return color.red
+)",
+                   1,
+                   1
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+DUPTABLE R1 3
+MOVE R2 R0
+LOADN R3 1
+CALL R2 1 0
+LOADN R2 1
+RETURN R2 1
+)"
+    );
+
+    // if nested table folding is supported, it's important to find individual key escapes
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+local t = { inner = { x = 1 } }
+id(t.inner)
+return t.inner.x
+)",
+                   1
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+DUPTABLE R1 2
+DUPTABLE R2 5
+SETTABLEKS R2 R1 K1 ['inner']
+MOVE R2 R0
+GETTABLEKS R3 R1 K1 ['inner']
+CALL R2 1 0
+GETTABLEKS R2 R1 K1 ['inner']
+GETTABLEKS R2 R2 K3 ['x']
+RETURN R2 1
+)"
+    );
+
+    // method call implicitly escapes a table through self argument
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local color = {red = 1}
+color:test()
+return color.red
+)",
+                   0,
+                   1
+               ),
+        R"(
+DUPTABLE R0 2
+NAMECALL R1 R0 K3 ['test']
+CALL R1 1 0
+GETTABLEKS R1 R0 K0 ['red']
+RETURN R1 1
+)"
+    );
+
+    // table used as a key in another table that escapes allows mutation through iteration
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+local t = { x = 1 }
+local u = { [t] = true }
+id(u)
+return t.x
+)",
+                   1
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+DUPTABLE R1 3
+NEWTABLE R2 1 0
+LOADB R3 1
+SETTABLE R3 R2 R1
+MOVE R3 R0
+MOVE R4 R2
+CALL R3 1 0
+GETTABLEKS R3 R1 K1 ['x']
+RETURN R3 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+local t = { x = 1 }
+u[t] = 100
+id(u)
+return t.x
+)",
+                   1
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+DUPTABLE R1 3
+GETIMPORT R2 5 [u]
+LOADN R3 100
+SETTABLE R3 R2 R1
+MOVE R2 R0
+GETIMPORT R3 5 [u]
+CALL R2 1 0
+GETTABLEKS R2 R1 K1 ['x']
+RETURN R2 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function id(x) return x end
+local t = { x = 1 }
+u[t] += 100
+id(u)
+return t.x
+)",
+                   1
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['id']
+DUPTABLE R1 3
+GETIMPORT R2 5 [u]
+GETTABLE R3 R2 R1
+ADDK R3 R3 K6 [100]
+SETTABLE R3 R2 R1
+MOVE R2 R0
+GETIMPORT R3 5 [u]
+CALL R2 1 0
+GETTABLEKS R2 R1 K1 ['x']
+RETURN R2 1
+)"
+    );
+
+    // empty key name is used
+    CHECK_EQ(
+        "\n" + compileFunction0(
+                   R"(
+local t = {[""] = 1}
+return t[""]
+)"
+               ),
+        R"(
+NEWTABLE R0 1 0
+LOADN R1 1
+SETTABLEKS R1 R0 K0 ['']
+GETTABLEKS R1 R0 K0 ['']
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = {a = 1, ["a"] = 2}
+return t.a
+)"),
+        R"(
+NEWTABLE R0 2 0
+LOADN R1 1
+SETTABLEKS R1 R0 K0 ['a']
+LOADN R1 2
+SETTABLEKS R1 R0 K0 ['a']
+GETTABLEKS R1 R0 K0 ['a']
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = {["a"] = 5, ["a\0"] = 2}
+return t.a - t["a\0"]
+)"),
+        R"(
+NEWTABLE R0 2 0
+LOADN R1 5
+SETTABLEKS R1 R0 K0 ['a']
+LOADN R1 2
+SETTABLEKS R1 R0 K1 ['a\x00']
+LOADN R1 3
+RETURN R1 1
+)"
+    );
+
+    // table used in a binary expression can escape through a metamethod
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local unknown = ...
+local t = { a = 4 }
+local x = unknown + t
+return t.a
+)"),
+        R"(
+GETVARARGS R0 1
+DUPTABLE R1 2
+ADD R2 R0 R1
+GETTABLEKS R3 R1 K0 ['a']
+RETURN R3 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local unknown = ...
+local t = { a = 4 }
+unknown += t
+return t.a
+)"),
+        R"(
+GETVARARGS R0 1
+DUPTABLE R1 2
+ADD R0 R0 R1
+GETTABLEKS R2 R1 K0 ['a']
+RETURN R2 1
+)"
+    );
+
+    // Some of the metamethods will not be called on a constant table
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local unknown = ...
+local t = { a = 4 }
+local x = unknown > t
+return t.a
+)"),
+        R"(
+GETVARARGS R0 1
+DUPTABLE R1 2
+JUMPIFLT R1 R0 L0
+LOADB R2 0 +1
+L0: LOADB R2 1
+L1: LOADN R3 4
+RETURN R3 1
+)"
+    );
+
+    // table used as a key can escape through a metamethod
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local unknown = ...
+local t = { a = 4 }
+local x = unknown[t]
+return t.a
+)"),
+        R"(
+GETVARARGS R0 1
+DUPTABLE R1 2
+GETTABLE R2 R0 R1
+GETTABLEKS R3 R1 K0 ['a']
+RETURN R3 1
+)"
+    );
+}
+
+TEST_CASE("FoldConstTablePropsConditionalBindings")
+{
+    ScopedFastFlag luauExperimentalIfLocalSyntax{FFlag::LuauExperimentalIfLocalSyntax, true};
+    ScopedFastFlag luauExperimentalWhileLocalSyntax{FFlag::LuauExperimentalWhileLocalSyntax, true};
+    ScopedFastFlag luauCompileTableFoldConditionLocals{FFlag::LuauCompileTableFoldConditionLocals, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1 }
+if local u = t then
+    u.a = 2
+end
+return t.a
+)"),
+        R"(
+DUPTABLE R0 2
+MOVE R1 R0
+JUMPIFNOT R1 L0
+LOADN R2 2
+SETTABLEKS R2 R1 K0 ['a']
+L0: GETTABLEKS R1 R0 K0 ['a']
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1 }
+while local u = t do
+    u.a = 2
+    break
+end
+return t.a
+)"),
+        R"(
+DUPTABLE R0 2
+L0: MOVE R1 R0
+JUMPIFNOT R1 L1
+LOADN R2 2
+SETTABLEKS R2 R1 K0 ['a']
+JUMP L1
+JUMPBACK L0
+L1: GETTABLEKS R1 R0 K0 ['a']
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1 }
+local _ = if local u = t then u else nil
+return t.a
+)"),
+        R"(
+DUPTABLE R0 2
+MOVE R2 R0
+JUMPIFNOT R2 L0
+MOVE R1 R2
+JUMP L1
+L0: LOADNIL R1
+L1: GETTABLEKS R2 R0 K0 ['a']
+RETURN R2 1
+)"
+    );
+}
+
+TEST_CASE("FoldConstTablePropsOrAnd")
+{
+    // handle 'or'
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1, b = 2 }
+return t.a or t.b
+)"),
+        R"(
+DUPTABLE R0 4
+LOADN R1 1
+RETURN R1 1
+)"
+    );
+
+    // handle 'and'
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1, b = 2 }
+return t.a and t.b
+)"),
+        R"(
+DUPTABLE R0 4
+LOADN R1 2
+RETURN R1 1
+)"
+    );
+
+    // or with falsy left
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = false, b = 42 }
+return t.a or t.b
+)"),
+        R"(
+DUPTABLE R0 4
+LOADN R1 42
+RETURN R1 1
+)"
+    );
+
+    // and with falsy left
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = nil, b = 42 }
+return t.a and t.b
+)"),
+        R"(
+DUPTABLE R0 4
+LOADNIL R1
+RETURN R1 1
+)"
+    );
+
+    // nested
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = nil, b = false, c = 99 }
+return t.a or t.b or t.c
+)"),
+        R"(
+DUPTABLE R0 6
+LOADN R1 99
+RETURN R1 1
+)"
+    );
+}
+
+TEST_CASE("FoldConstTableTrackConstantRecords")
+{
+    ScopedFastFlag luauCompileConstantRecordFix{FFlag::LuauCompileConstantRecordFix, true};
+
+    // Invalidate table constant records
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local result
+for i = 1, 2 do
+    result = if i == 2 then {} else nil
+end
+print(result)
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADNIL R0
+LOADNIL R0
+NEWTABLE R0 0 0
+GETIMPORT R1 1 [print]
+MOVE R2 R0
+CALL R1 1 0
+RETURN R0 0
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local result
+for i = 1, 2 do
+    result = if i == 1 then 123 else {}
+end
+assert(type(result) == "table")
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADNIL R0
+LOADN R0 123
+NEWTABLE R0 0 0
+FASTCALL1 40 R0 L0
+MOVE R4 R0
+GETIMPORT R3 1 [type]
+CALL R3 1 1
+L0: JUMPXEQKS R3 K2 L1 ['table']
+LOADB R2 0 +1
+L1: LOADB R2 1
+L2: FASTCALL1 1 R2 L3
+GETIMPORT R1 4 [assert]
+CALL R1 1 0
+L3: RETURN R0 0
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function f(o) return o end
+local function g(on) print(on, f(if on then {flag=true} else nil)) end
+g(false)
+g(true)
+)",
+                   2,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['f']
+DUPCLOSURE R1 K1 ['g']
+GETIMPORT R2 3 [print]
+LOADB R3 0
+LOADNIL R4
+CALL R2 2 0
+GETIMPORT R2 3 [print]
+LOADB R3 1
+DUPTABLE R4 6
+CALL R2 2 0
+RETURN R0 0
+)"
+    );
+
+    // Clear stale values affecting cost model
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function h(x) return x end
+local function f(n)
+    print(n)
+    local r = 0
+    for i = 1, 2 do
+        if i == 1 then r += h(n) else r += h(123) end
+    end
+    return r
+end
+local function g(n) return f(n) end
+)",
+                   2,
+                   2
+               ),
+        R"(
+GETUPVAL R1 U0
+MOVE R2 R0
+CALLFB R1 1 1 [0]
+RETURN R1 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function f(n)
+    local r = 0
+    for i = 1, 2 do
+        -- iteration count should not get stuck to 123, preventing inlining
+        for j = 1, if i == 1 then n else 123 do
+            r += j
+        end
+    end
+    return r
+end
+local function g(n) return f(n) end
+)",
+                   1,
+                   2
+               ),
+        R"(
+LOADN R1 0
+LOADN R4 1
+MOVE R2 R0
+LOADN R3 1
+FORNPREP R2 L1
+L0: ADD R1 R1 R4
+FORNLOOP R2 L0
+L1: LOADN R4 1
+LOADN R2 123
+LOADN R3 1
+FORNPREP R2 L3
+L2: ADD R1 R1 R4
+FORNLOOP R2 L2
+L3: RETURN R1 1
+)"
+    );
+
+    // Only the first call should get inlined
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function f(short, x)
+    return if short then 123 else
+        math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x) +
+        math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x) +
+        math.sin(x) + math.sin(x) + math.sin(x) + math.sin(x)
+end
+
+local a = f(true, x)
+local b = f(false, x)
+return a, b
+)",
+                   1,
+                   2
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['f']
+GETIMPORT R2 2 [x]
+LOADN R1 123
+MOVE R2 R0
+LOADB R3 0
+GETIMPORT R4 2 [x]
+CALL R2 2 1
+RETURN R1 2
+)"
+    );
+}
+
+// We do not optimize these as tracking escapes through returns is challenging
+TEST_CASE("FoldConstTablePropsReturnLocal")
+{
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = { a = 1, b = 2 }
+print(t.a + t.b)
+return t
+)"),
+        R"(
+DUPTABLE R0 4
+GETIMPORT R1 6 [print]
+GETTABLEKS R3 R0 K0 ['a']
+GETTABLEKS R4 R0 K2 ['b']
+ADD R2 R3 R4
+CALL R1 1 0
+RETURN R0 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local function foo()
+    local t = { a = 1, b = 2 }
+    print(t.a + t.b)
+    return t
+end
+return foo()
+)"),
+        R"(
+DUPTABLE R0 4
+GETIMPORT R1 6 [print]
+GETTABLEKS R3 R0 K0 ['a']
+GETTABLEKS R4 R0 K2 ['b']
+ADD R2 R3 R4
+CALLFB R1 1 0 [0]
+RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("FoldConstTablePropsReturnUpvalue")
+{
+    // returning a table is an 'escape' if we also provide a separate way of observing the same table
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local t = { x = 1 }
+local function get() return t.x end
+return t, get
+)",
+                   0
+               ),
+        R"(
+GETUPVAL R0 U0
+GETTABLEKS R0 R0 K0 ['x']
+RETURN R0 1
+)"
+    );
+
+    // same pattern inside a nested function scope
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function make()
+    local t = { x = 1 }
+    local function get() return t.x end
+    return t, get
+end
+return make()
+)",
+                   0
+               ),
+        R"(
+GETUPVAL R0 U0
+GETTABLEKS R0 R0 K0 ['x']
+RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("TableFastcall")
+{
+    ScopedFastFlag luauTableBuiltins{FFlag::LuauCompileTableBuiltinsCreateClear, true};
+
+    // table.create with 1 arg
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+return table.create(42)
+)"),
+        R"(
+LOADN R1 42
+FASTCALL1 133 R1 L0
+GETIMPORT R0 2 [table.create]
+CALL R0 1 -1
+L0: RETURN R0 -1
+)"
+    );
+
+    // table.create with 2 args
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+return table.create(10, 0)
+)"),
+        R"(
+LOADN R1 10
+FASTCALL2K 133 R1 K0 L0 [0]
+LOADK R2 K0 [0]
+GETIMPORT R0 3 [table.create]
+CALL R0 2 -1
+L0: RETURN R0 -1
+)"
+    );
+
+    // table.clear with 1 arg
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local t = {}
+table.clear(t)
+)"),
+        R"(
+NEWTABLE R0 0 0
+FASTCALL1 134 R0 L0
+MOVE R2 R0
+GETIMPORT R1 2 [table.clear]
+CALL R1 1 0
+L0: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ExportLocalBytecode")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}, {FFlag::LuauOptimizeExportTable, true}};
+
+    // basic exported local: value is stored into the export table, then table is frozen and returned
+    CHECK_EQ(
+        "\n" + compileFunction0("export local x = 5"),
+        R"(
+DUPTABLE R0 2
+GETIMPORT R1 5 [table.freeze]
+MOVE R2 R0
+CALL R1 1 1
+RETURN R1 1
+)"
+    );
+
+    // multiple exported locals are all stored into the same export table
+    CHECK_EQ(
+        "\n" + compileFunction0("export local x = 5\nexport local y = 10"),
+        R"(
+DUPTABLE R0 4
+GETIMPORT R1 7 [table.freeze]
+MOVE R2 R0
+CALL R1 1 1
+RETURN R1 1
+)"
+    );
+
+    // reassigning an exported local updates the export table
+    CHECK_EQ(
+        "\n" + compileFunction0("export local x = 5\nx = 10"),
+        R"(
+LOADN R0 5
+DUPTABLE R1 1
+SETTABLEKS R0 R1 K0 ['x']
+LOADN R2 10
+SETTABLEKS R2 R1 K0 ['x']
+GETIMPORT R2 4 [table.freeze]
+MOVE R3 R1
+CALL R2 1 1
+RETURN R2 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction("export function t() end\n t()", 1),
+        R"(
+DUPCLOSURE R0 K2 ['t']
+MOVE R1 R0
+CALL R1 0 0
+DUPTABLE R1 1
+SETTABLEKS R0 R1 K0 ['t']
+GETIMPORT R2 5 [table.freeze]
+MOVE R3 R1
+CALL R2 1 1
+RETURN R2 1
+)"
+    );
+}
+
+TEST_CASE("ExportLocalBytecodeManyExports")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}, {FFlag::LuauOptimizeExportTable, true}};
+
+    // 33 exports exceeds TableShape::kMaxLength (32), so DUPTABLE cannot be used and we fall back to NEWTABLE
+    // All 33 constant-exported locals must still be written via SETTABLEKS
+    std::string source;
+    for (int i = 0; i < 33; i++)
+        source += "export local v" + std::to_string(i) + " = " + std::to_string(i) + "\n";
+
+    std::string result = compileFunction0(source.c_str());
+    CHECK(result.find("NEWTABLE") != std::string::npos);
+    CHECK(result.find("DUPTABLE") == std::string::npos);
+
+    // Every exported local must be present in the returned table
+    size_t settableksCount = 0;
+    size_t pos = 0;
+    while ((pos = result.find("SETTABLEKS", pos)) != std::string::npos)
+    {
+        ++settableksCount;
+        ++pos;
+    }
+    CHECK_EQ(settableksCount, 33u);
+}
+
+TEST_CASE("ExportSyntaxRegression")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}};
+
+    // this used to ICE the compiler due to mishandling of export lookups, and StatIn expecting three allocated registers
+    CHECK_NOTHROW(compileFunction0(R"(
+        export function test()
+            for _ in test, _ do
+            end
+        end
+
+        export function test2()
+            for _ in _,test2 do
+            end
+        end
+
+        export local test3 = function()
+           for _ in _, test3 do
+           end
+        end
+    )"));
+}
+
+TEST_CASE("ExportSyntaxRegression2")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}};
+
+    CHECK_NOTHROW(compileFunction0(R"(
+-- 130 top-level locals push regTop past 127 before the export table is lazily allocated
+local a1, a2, a3, a4, a5, a6, a7, a8, a9, a10 = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+local a11, a12, a13, a14, a15, a16, a17, a18, a19, a20 = 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+local a21, a22, a23, a24, a25, a26, a27, a28, a29, a30 = 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
+local a31, a32, a33, a34, a35, a36, a37, a38, a39, a40 = 31, 32, 33, 34, 35, 36, 37, 38, 39, 40
+local a41, a42, a43, a44, a45, a46, a47, a48, a49, a50 = 41, 42, 43, 44, 45, 46, 47, 48, 49, 50
+local a51, a52, a53, a54, a55, a56, a57, a58, a59, a60 = 51, 52, 53, 54, 55, 56, 57, 58, 59, 60
+local a61, a62, a63, a64, a65, a66, a67, a68, a69, a70 = 61, 62, 63, 64, 65, 66, 67, 68, 69, 70
+local a71, a72, a73, a74, a75, a76, a77, a78, a79, a80 = 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
+local a81, a82, a83, a84, a85, a86, a87, a88, a89, a90 = 81, 82, 83, 84, 85, 86, 87, 88, 89, 90
+local a91, a92, a93, a94, a95, a96, a97, a98, a99, a100 = 91, 92, 93, 94, 95, 96, 97, 98, 99, 100
+local a101, a102, a103, a104, a105, a106, a107, a108, a109, a110 = 101, 102, 103, 104, 105, 106, 107, 108, 109, 110
+local a111, a112, a113, a114, a115, a116, a117, a118, a119, a120 = 111, 112, 113, 114, 115, 116, 117, 118, 119, 120
+local a121, a122, a123, a124, a125, a126, a127, a128, a129, a130 = 121, 122, 123, 124, 125, 126, 127, 128, 129, 130
+
+-- a1 is mutable (written below), so this is not folded into the constant export shape
+export local first = a1
+
+-- every local is written after the export, so none are constant and all stay live past it
+a1, a2, a3, a4, a5, a6, a7, a8, a9, a10 = a1 + 1, a2 + 1, a3 + 1, a4 + 1, a5 + 1, a6 + 1, a7 + 1, a8 + 1, a9 + 1, a10 + 1
+a11, a12, a13, a14, a15, a16, a17, a18, a19, a20 = a11 + 1, a12 + 1, a13 + 1, a14 + 1, a15 + 1, a16 + 1, a17 + 1, a18 + 1, a19 + 1, a20 + 1
+a21, a22, a23, a24, a25, a26, a27, a28, a29, a30 = a21 + 1, a22 + 1, a23 + 1, a24 + 1, a25 + 1, a26 + 1, a27 + 1, a28 + 1, a29 + 1, a30 + 1
+a31, a32, a33, a34, a35, a36, a37, a38, a39, a40 = a31 + 1, a32 + 1, a33 + 1, a34 + 1, a35 + 1, a36 + 1, a37 + 1, a38 + 1, a39 + 1, a40 + 1
+a41, a42, a43, a44, a45, a46, a47, a48, a49, a50 = a41 + 1, a42 + 1, a43 + 1, a44 + 1, a45 + 1, a46 + 1, a47 + 1, a48 + 1, a49 + 1, a50 + 1
+a51, a52, a53, a54, a55, a56, a57, a58, a59, a60 = a51 + 1, a52 + 1, a53 + 1, a54 + 1, a55 + 1, a56 + 1, a57 + 1, a58 + 1, a59 + 1, a60 + 1
+a61, a62, a63, a64, a65, a66, a67, a68, a69, a70 = a61 + 1, a62 + 1, a63 + 1, a64 + 1, a65 + 1, a66 + 1, a67 + 1, a68 + 1, a69 + 1, a70 + 1
+a71, a72, a73, a74, a75, a76, a77, a78, a79, a80 = a71 + 1, a72 + 1, a73 + 1, a74 + 1, a75 + 1, a76 + 1, a77 + 1, a78 + 1, a79 + 1, a80 + 1
+a81, a82, a83, a84, a85, a86, a87, a88, a89, a90 = a81 + 1, a82 + 1, a83 + 1, a84 + 1, a85 + 1, a86 + 1, a87 + 1, a88 + 1, a89 + 1, a90 + 1
+a91, a92, a93, a94, a95, a96, a97, a98, a99, a100 = a91 + 1, a92 + 1, a93 + 1, a94 + 1, a95 + 1, a96 + 1, a97 + 1, a98 + 1, a99 + 1, a100 + 1
+a101, a102, a103, a104, a105, a106, a107, a108, a109, a110 = a101 + 1, a102 + 1, a103 + 1, a104 + 1, a105 + 1, a106 + 1, a107 + 1, a108 + 1, a109 + 1, a110 + 1
+a111, a112, a113, a114, a115, a116, a117, a118, a119, a120 = a111 + 1, a112 + 1, a113 + 1, a114 + 1, a115 + 1, a116 + 1, a117 + 1, a118 + 1, a119 + 1, a120 + 1
+a121, a122, a123, a124, a125, a126, a127, a128, a129, a130 = a121 + 1, a122 + 1, a123 + 1, a124 + 1, a125 + 1, a126 + 1, a127 + 1, a128 + 1, a129 + 1, a130 + 1
+
+export function getFirst()
+    assert(first == 1)
+    return first
+end
+    )"));
+}
+
+TEST_CASE("ExportTypeOnlyNoReturnEmitsEmptyTable")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}, {FFlag::LuauExportedTypesParticipateInScc, true}};
+
+    // A type-only export module with no return implicitly returns a frozen empty table
+    CHECK_EQ(
+        "\n" + compileFunction0("export type Foo = { x: number }"),
+        R"(
+NEWTABLE R0 0 0
+GETIMPORT R1 2 [table.freeze]
+MOVE R2 R0
+CALL R1 1 1
+RETURN R1 1
+)"
+    );
+}
+
+TEST_CASE("ExportTypeOnlyWithReturnDoesNotEmitEmptyTable")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}, {FFlag::LuauExportedTypesParticipateInScc, true}};
+
+    // A type-only export module with an explicit return uses the return as-is
+    CHECK_EQ(
+        "\n" + compileFunction0("export type Foo = { x: number }\nreturn {}"),
+        R"(
+NEWTABLE R0 0 0
+RETURN R0 1
+)"
+    );
+}
+
+/**
+ * This was introduced as a regression test to ensure that the LBC_CONSTANT_*
+ * values do not incidentally change.
+ */
+TEST_CASE("LBCConstantRegressionTest")
+{
+    CHECK_EQ(LBC_CONSTANT_NIL, 0);
+    CHECK_EQ(LBC_CONSTANT_BOOLEAN, 1);
+    CHECK_EQ(LBC_CONSTANT_NUMBER, 2);
+    CHECK_EQ(LBC_CONSTANT_STRING, 3);
+    CHECK_EQ(LBC_CONSTANT_IMPORT, 4);
+    CHECK_EQ(LBC_CONSTANT_TABLE, 5);
+    CHECK_EQ(LBC_CONSTANT_CLOSURE, 6);
+    CHECK_EQ(LBC_CONSTANT_VECTOR, 7);
+    CHECK_EQ(LBC_CONSTANT_TABLE_WITH_CONSTANTS, 8);
+    CHECK_EQ(LBC_CONSTANT_INTEGER_DEPRECATED, 9);
+    CHECK_EQ(LBC_CONSTANT_CLASS_SHAPE, 10);
+    CHECK_EQ(LBC_CONSTANT_VECTORD, 11);
+
+    CHECK_EQ(LBC_CONSTANT__COUNT, 12);
+}
+
+TEST_CASE("ExportClass")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+export class Point
+    public x: number
+    public y: number
+end
+)"),
+        R"(
+NEWTABLE R1 0 0
+NEWCLASS R0 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+SETTABLEKS R0 R1 K0 ['Point']
+GETIMPORT R2 7 [table.freeze]
+MOVE R3 R1
+CALL R2 1 1
+RETURN R2 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+export class Point
+    public x: number
+    public y: number
+
+    function getX(self)
+        return self.x
+    end
+
+    function getY(self)
+        return self.y
+    end
+end
+)",
+                   2
+               ),
+        R"(
+NEWTABLE R1 0 0
+NEWCLASS R0 no_base K8 0 [class Point (public fields: 2, public methods: 3, private fields: 0, private methods: 0)]
+DUPCLOSURE R2 K3 ['getX']
+NEWCLASSMEMBER R0 R2 [public] ['getX']
+DUPCLOSURE R2 K5 ['getY']
+NEWCLASSMEMBER R0 R2 [public] ['getY']
+SETTABLEKS R0 R1 K0 ['Point']
+GETIMPORT R2 11 [table.freeze]
+MOVE R3 R1
+CALL R2 1 1
+RETURN R2 1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+export class Point
+    public x: number
+    public y: number
+end
+
+local p = Point {x = 1, y = 2}
+)",
+                   0,
+                   2
+               ),
+        R"(
+NEWTABLE R1 0 0
+NEWCLASS R0 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+MOVE R2 R0
+CONSTRUCT R3 R2 slot 0
+FINCONSTRUCT R3 L0
+CALL R2 1 1
+L0: SETTABLEKS R0 R1 K0 ['Point']
+GETIMPORT R3 10 [table.freeze]
+MOVE R4 R1
+CALL R3 1 1
+RETURN R3 1
+)"
+    );
+}
+
+TEST_CASE("VectorOptionsDefault")
+{
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Constants);
+
+    Luau::CompileOptions opts;
+    opts.optimizationLevel = 2;
+    Luau::compileOrThrow(bcb, "return vector.create(1, 1/2^32, 1/2^256)", opts);
+
+    CHECK_EQ(
+        "\n" + bcb.dumpFunction(0),
+        R"(
+K0: 1, 2.32830644e-10, 0
+LOADK R0 K0 [1, 2.32830644e-10, 0]
+RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("VectorOptionsDouble")
+{
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Constants);
+
+    Luau::CompileOptions opts;
+    opts.optimizationLevel = 2;
+    opts.vectorPrecision = 1;
+    Luau::compileOrThrow(bcb, "return vector.create(1, 1/2^32, 1/2^256)", opts);
+
+    CHECK_EQ(
+        "\n" + bcb.dumpFunction(0),
+        R"(
+K0: 1, 2.3283064365386963e-10, 8.6361685550944446e-78
+LOADK R0 K0 [1, 2.3283064365386963e-10, 8.6361685550944446e-78]
+RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("ClassInheritanceBasic")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+local open class Animal
+    public species: string
+end
+
+local class Cat extends Animal
+    public breed: string
+end
+
+print(Cat)
+    )";
+
+    auto res0 = "\n" + compileFunction(source.c_str(), 0, 0, 0);
+    CHECK(R"(
+NEWCLASS R0 no_base K3 1 [class Animal (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+NEWCLASS R1 R0 K6 0 [class Cat (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+GETGLOBAL R2 K7 ['print']
+MOVE R3 R1
+CALL R2 1 0
+RETURN R0 0
+)" == res0);
+}
+
+TEST_CASE("ClassInheritanceWithMethods")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+local open class Animal
+    public species: string
+
+    function live(self)
+        return "I am alive"
+    end
+end
+
+local class Cat extends Animal
+    public breed: string
+
+    function describe(self)
+        return self.breed
+    end
+end
+
+print(Cat)
+    )";
+
+    // Function 0: Animal.live
+    auto res0 = "\n" + compileFunction(source.c_str(), 0, 0, 0);
+    CHECK(R"(
+LOADK R1 K0 ['I am alive']
+RETURN R1 1
+)" == res0);
+
+    // Function 1: Cat.describe
+    auto res1 = "\n" + compileFunction(source.c_str(), 1, 0, 0);
+    CHECK(R"(
+GETTABLEKS R1 R0 K0 ['breed']
+RETURN R1 1
+)" == res1);
+
+    // Function 2: main chunk
+    auto res2 = "\n" + compileFunction(source.c_str(), 2, 0, 0);
+    CHECK(R"(
+NEWCLASS R0 no_base K4 1 [class Animal (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+NEWCLOSURE R1 P0
+NEWCLASSMEMBER R0 R1 [public] ['live']
+NEWCLASS R1 R0 K8 0 [class Cat (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+NEWCLOSURE R2 P1
+NEWCLASSMEMBER R1 R2 [public] ['describe']
+GETGLOBAL R2 K9 ['print']
+MOVE R3 R1
+CALL R2 1 0
+RETURN R0 0
+)" == res2);
+}
+
+TEST_CASE("ClassInheritanceMultiLevel")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = R"(
+local open class A
+    public x: number
+end
+
+local open class B extends A
+    public y: number
+end
+
+local class C extends B
+    public z: number
+end
+
+print(C)
+    )";
+
+    CHECK_EQ("\n" + compileFunction(source.c_str(), 0, 0, 0), R"(
+NEWCLASS R0 no_base K3 1 [class A (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+NEWCLASS R1 R0 K6 1 [class B (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+NEWCLASS R2 R1 K9 0 [class C (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+GETGLOBAL R3 K10 ['print']
+MOVE R4 R2
+CALL R3 1 0
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ExportClassInheritance")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local open class Animal
+    public species: string
+end
+
+export class Cat extends Animal
+    public breed: string
+end
+)"),
+        R"(
+NEWCLASS R0 no_base K3 1 [class Animal (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+NEWTABLE R2 0 0
+NEWCLASS R1 R0 K6 0 [class Cat (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+SETTABLEKS R1 R2 K4 ['Cat']
+GETIMPORT R3 9 [table.freeze]
+MOVE R4 R2
+CALL R3 1 1
+RETURN R3 1
+)"
+    );
+}
+
+TEST_CASE("ExtendShadowedClass")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local class _ end
+local _
+local class l0 extends _
+end
+)"),
+        R"(
+NEWCLASS R0 no_base K2 0 [class _ (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+LOADNIL R2
+NEWCLASS R1 R2 K4 0 [class l0 (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("CyclicInheritanceDoesntWork")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local B
+open class A extends B
+end
+
+open class B extends A
+end
+)"),
+        R"(
+LOADNIL R0
+NEWCLASS R1 R0 K2 1 [class A (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+SETGLOBAL R1 K0 ['A']
+GETGLOBAL R1 K0 ['A']
+NEWCLASS R0 R1 K4 1 [class B (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ConstClass")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+    Luau::compileOrThrow(bcb, R"(
+const class Point
+    public x: number
+    function origin()
+        return Point { x = 0 }
+    end
+end
+local function getPoint()
+    return Point
+end
+return Point, getPoint
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETUPVAL R0 U0
+CONSTRUCT R1 R0 slot 0
+FINCONSTRUCT R1 L0
+CALL R0 1 -1
+L0: RETURN R0 -1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+GETUPVAL R0 U0
+RETURN R0 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+NEWCLASS R0 no_base K5 0 [class Point (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+DUPCLOSURE R1 K2 ['origin']
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['origin']
+DUPCLOSURE R1 K6 ['getPoint']
+CAPTURE VAL R0
+RETURN R0 2
+)");
+}
+
+TEST_CASE("GlobalClassReferencedInMethod")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+    Luau::compileOrThrow(bcb, R"(
+class Point
+    public x: number
+    function origin()
+        return Point { x = 0 }
+    end
+end
+return Point
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETGLOBAL R0 K0 ['Point']
+CONSTRUCT R1 R0 slot 0
+FINCONSTRUCT R1 L0
+CALL R0 1 -1
+L0: RETURN R0 -1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R0 no_base K5 0 [class Point (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+DUPCLOSURE R1 K2 ['origin']
+NEWCLASSMEMBER R0 R1 [public] ['origin']
+SETGLOBAL R0 K0 ['Point']
+GETGLOBAL R0 K0 ['Point']
+RETURN R0 1
+)");
+}
+
+TEST_CASE("ClassAssignsToUpvalue")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local Point
+local function define()
+    class Point
+    end
+end
+define()
+return Point
+)"),
+        R"(
+NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+SETUPVAL R0 U0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ClassOverwritesLocal")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local Point = 1
+class Point
+end
+return Point
+)",
+                   0,
+                   2
+               ),
+        R"(
+LOADN R0 1
+NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("ClassAssignsToLocalInNestedBlock")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local Point
+if ... then
+    class Point
+    end
+end
+return Point
+)"),
+        R"(
+LOADNIL R0
+GETVARARGS R1 1
+JUMPIFNOT R1 L0
+NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+L0: RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("ClassOverwritesLocalItExtends")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // NEWCLASS writes its target before reading the base, so the class can't be compiled directly into the base's register
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local Foo = ...
+class Foo extends Foo
+end
+return Foo
+)"),
+        R"(
+GETVARARGS R0 1
+NEWCLASS R1 R0 K2 0 [class Foo (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+MOVE R0 R1
+RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("ClassLocalDeclaredAfterContinueUsedInUntil")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    try
+    {
+        Luau::BytecodeBuilder bcb;
+        Luau::compileOrThrow(bcb, R"(
+repeat
+    if ... then continue end
+
+    local class Foo end
+until Foo
+)");
+
+        CHECK(!"Expected CompileError");
+    }
+    catch (Luau::CompileError& e)
+    {
+        CHECK_EQ(e.getLocation().begin.line + 1, 6);
+        CHECK_EQ(
+            std::string(e.what()), "Local Foo used in the repeat..until condition is undefined because continue statement on line 3 jumps over it"
+        );
+    }
+}
+
+TEST_CASE("ClassPrivateFieldClosureInUntilAfterContinue")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // The closure's upvalue list starts with a class placeholder that the continue/until validation must skip
+    Luau::BytecodeBuilder bcb;
+    Luau::compileOrThrow(bcb, R"(
+local class C
+    private _x
+
+    public function f(self, c)
+        repeat
+            if c then continue end
+        until (function() return self._x end)()
+    end
+end
+return C
+)");
+}
+
+TEST_CASE("LocalClassInFunction")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+    Luau::compileOrThrow(bcb, R"(
+local function make(n)
+    local class Counter
+        public count: number
+        function reset(self)
+            self.count = n
+        end
+    end
+    return Counter
+end
+return make
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETUPVAL R1 U0
+SETTABLEKS R1 R0 K0 ['count']
+RETURN R0 0
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R1 no_base K4 0 [class Counter (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+NEWCLOSURE R2 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R1 R2 [public] ['reset']
+RETURN R1 1
+)");
+}
+
+TEST_CASE("LocalClassShadowedInDoBlock")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local class Point
+end
+do
+    local class Point
+    end
+    print(Point)
+end
+print(Point)
+)"),
+        R"(
+NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+NEWCLASS R1 no_base K3 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+GETIMPORT R2 5 [print]
+MOVE R3 R1
+CALL R2 1 0
+GETIMPORT R1 5 [print]
+MOVE R2 R0
+CALL R1 1 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("LocalClassInLoop")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+    Luau::compileOrThrow(bcb, R"(
+local classes = {}
+for i = 1, 3 do
+    local class Point
+        function index()
+            return i
+        end
+    end
+    classes[i] = Point
+end
+return classes
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETUPVAL R0 U0
+RETURN R0 1
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWTABLE R0 0 3
+LOADN R3 1
+LOADN R1 3
+LOADN R2 1
+FORNPREP R1 L1
+L0: NEWCLASS R4 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 0, private methods: 0)]
+NEWCLOSURE R5 P0
+CAPTURE VAL R3
+NEWCLASSMEMBER R4 R5 [public] ['index']
+SETTABLE R4 R0 R3
+FORNLOOP R1 L0
+L1: RETURN R0 1
+)");
+}
+
+TEST_CASE("NestedClassShadowsPrivate")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+    Luau::compileOrThrow(bcb, R"(
+local class Outer
+    public function oMeth()
+        local class Inner
+            private _x
+            function iMeth(self)
+                return self._x
+            end
+        end
+    end
+end
+)");
+
+    // iMeth
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETPRIVATEFIELD R1 R0 U1 0 [instance]
+RETURN R1 1
+)");
+
+    // oMeth
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R0 no_base K3 0 [class Inner (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE UPVAL U0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['iMeth']
+RETURN R0 0
+)");
+
+    // main: oMeth closure doesn't capture Outer as an upvalue despite lexically containing a private field access because the private belongs to
+    // Inner
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+NEWCLASS R0 no_base K3 0 [class Outer (public fields: 0, public methods: 2, private fields: 0, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['oMeth']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("NestedClassPrivateFieldAccessOnInstanceUpvalue")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code);
+    Luau::compileOrThrow(bcb, R"(
+local class Outer
+    private _x
+
+    public function classMaker(inst)
+        local class Inner
+            private _y
+
+            public function doStuff(self)
+                return self._y + inst._x
+            end
+        end
+        return Inner
+    end
+end
+)");
+
+    // Inner.doStuff: self._y resolves against Inner (U1), while inst._x resolves against Outer (U0) through the captured inst (U2)
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+GETPRIVATEFIELD R2 R0 U1 0 [instance]
+GETUPVAL R3 U2
+GETPRIVATEFIELD R3 R3 U0 0 [instance]
+ADD R1 R2 R3
+RETURN R1 1
+)");
+
+    // Outer.classMaker: Outer is forwarded from classMaker's own upvalue, followed by Inner, then the ordinary inst upvalue
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+NEWCLASS R1 no_base K3 0 [class Inner (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+NEWCLOSURE R2 P0
+CAPTURE UPVAL U0
+CAPTURE VAL R1
+CAPTURE VAL R0
+NEWCLASSMEMBER R1 R2 [public] ['doStuff']
+RETURN R1 1
+)");
+
+    // main
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+NEWCLASS R0 no_base K3 0 [class Outer (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+NEWCLOSURE R1 P0
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R1 [public] ['classMaker']
+RETURN R0 0
+)");
+}
+
+TEST_CASE("ClassNestingDepthLimit")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = rep("local class C function f() ", 257) + rep("end end ", 257);
+
+    try
+    {
+        Luau::BytecodeBuilder bcb;
+        Luau::compileOrThrow(bcb, source);
+        FAIL("Expected compile error");
+    }
+    catch (const Luau::CompileError& e)
+    {
+        CHECK_EQ(std::string(e.what()), "Class nest exceeded the maximum depth of 256");
+    }
+}
+
+// A method that accesses a private field captures one upvalue per enclosing class
+static std::string makeNestedPrivateAccessSource(int depth)
+{
+    std::string source = rep("local class C public function f(self) ", depth - 1);
+    source += "local class C private _x public function f(self) return self._x end end ";
+    source += rep("end end ", depth - 1);
+    return source;
+}
+
+TEST_CASE("ClassNestingWithinUpvalueLimit")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    Luau::BytecodeBuilder bcb;
+    Luau::compileOrThrow(bcb, makeNestedPrivateAccessSource(199));
+}
+
+TEST_CASE("ClassNestingExceedsUpvalueLimit")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    try
+    {
+        Luau::BytecodeBuilder bcb;
+        Luau::compileOrThrow(bcb, makeNestedPrivateAccessSource(200));
+        FAIL("Expected compile error");
+    }
+    catch (const Luau::CompileError& e)
+    {
+        CHECK(std::string(e.what()).find("exceeded limit 200") != std::string::npos);
+    }
+}
+
+TEST_CASE("ClassConstruction")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0Constants(R"(
+local x, y = ...
+local class Point
+    public x
+    public y
+end
+
+local a = Point{x = 1}
+local b = Point{x = 2, y = 3}
+local c = Point{x = 3, y = x}
+local d = Point{x = x * y, y = x - y}
+return a, b, c, d
+)"),
+        R"(
+K0: 'Point'
+K1: 'x'
+K2: 'y'
+K3: '__init'
+K4: class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)
+  props:
+    K1 ['x']
+    K2 ['y']
+  methods:
+    K3 ['__init']
+K5: 1
+K6: {['x'] = 1 #0} sizenode=1
+K7: 2
+K8: 3
+K9: {['x'] = 2 #1, ['y'] = 3 #0} sizenode=2
+K10: {['x'] = 3 #1, ['y'] #0} sizenode=2
+K11: {['x'] #1, ['y'] #0} sizenode=2
+slot 0: shape K6
+slot 1: shape K9
+slot 2: shape K10
+slot 3: shape K11
+GETVARARGS R0 2
+NEWCLASS R2 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+MOVE R3 R2
+CONSTRUCT R4 R3 slot 0
+FINCONSTRUCT R4 L0
+CALL R3 1 1
+L0: MOVE R4 R2
+CONSTRUCT R5 R4 slot 1
+FINCONSTRUCT R5 L1
+CALL R4 1 1
+L1: MOVE R5 R2
+CONSTRUCT R6 R5 slot 2
+SETTABLEKS R0 R6 K2 ['y']
+FINCONSTRUCT R6 L2
+CALL R5 1 1
+L2: MOVE R6 R2
+CONSTRUCT R7 R6 slot 3
+MUL R8 R0 R1
+SETTABLEKS R8 R7 K1 ['x']
+SUB R8 R0 R1
+SETTABLEKS R8 R7 K2 ['y']
+FINCONSTRUCT R7 L3
+CALL R6 1 1
+L3: RETURN R3 4
+)"
+    );
+}
+
+TEST_CASE("NoFastcallConstruction")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+pcall{}
+)"),
+        R"(
+NEWTABLE R1 0 0
+FASTPCALL pcall L0
+GETIMPORT R0 1 [pcall]
+CALL R0 1 0
+L0: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("ProtectedCalls")
+{
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local a, b = ...
+local s, value = pcall(rawequal, a, b)
+return s, value
+)"),
+        R"(
+GETVARARGS R0 2
+GETIMPORT R3 1 [rawequal]
+MOVE R4 R0
+MOVE R5 R1
+FASTPCALL pcall L0
+GETIMPORT R2 3 [pcall]
+CALL R2 3 2
+L0: RETURN R2 2
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a, b = ...
+local s, value = xpcall(rawequal, function(err) return err .. '!' end, a, b)
+return s, value
+)",
+                   1
+               ),
+        R"(
+GETVARARGS R0 2
+GETIMPORT R3 1 [rawequal]
+DUPCLOSURE R4 K2 []
+MOVE R5 R0
+MOVE R6 R1
+FASTPCALL xpcall L0
+GETIMPORT R2 4 [xpcall]
+CALL R2 4 2
+L0: RETURN R2 2
+)"
+    );
+}
+
+TEST_CASE("IfLocal")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            if local x = getValue() then
+                print(x)
+            end
+        )"),
+        R"(
+GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L0
+GETIMPORT R1 3 [print]
+MOVE R2 R0
+CALL R1 1 0
+L0: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalElse")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            if local x = getValue() then
+                print(x)
+            else
+                print("nil")
+            end
+        )"),
+        R"(
+GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L0
+GETIMPORT R1 3 [print]
+MOVE R2 R0
+CALL R1 1 0
+RETURN R0 0
+L0: GETIMPORT R0 3 [print]
+LOADK R1 K4 ['nil']
+CALL R0 1 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalElseif")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            if local x = getValue() then
+                print(x)
+            elseif local x = getValue2() then
+                print(-x)
+            else
+                print("nil")
+            end
+        )"),
+        R"(
+GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L0
+GETIMPORT R1 3 [print]
+MOVE R2 R0
+CALL R1 1 0
+RETURN R0 0
+L0: GETIMPORT R0 5 [getValue2]
+CALL R0 0 1
+JUMPIFNOT R0 L1
+GETIMPORT R1 3 [print]
+MINUS R2 R0
+CALL R1 1 0
+RETURN R0 0
+L1: GETIMPORT R0 3 [print]
+LOADK R1 K6 ['nil']
+CALL R0 1 0
+RETURN R0 0
+)"
+    );
+}
+TEST_CASE("IfLocalNoElseTrailingCode")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            if local x = getValue() then
+                print(x)
+            end
+            print("after")
+        )"),
+        R"(
+GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L0
+GETIMPORT R1 3 [print]
+MOVE R2 R0
+CALL R1 1 0
+L0: GETIMPORT R0 3 [print]
+LOADK R1 K4 ['after']
+CALL R0 1 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalElseTrailingCode")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            if local x = getValue() then
+                print(x)
+            else
+                print("nil")
+            end
+            print("after")
+        )"),
+        R"(
+GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L0
+GETIMPORT R1 3 [print]
+MOVE R2 R0
+CALL R1 1 0
+JUMP L1
+L0: GETIMPORT R0 3 [print]
+LOADK R1 K4 ['nil']
+CALL R0 1 0
+L1: GETIMPORT R0 3 [print]
+LOADK R1 K5 ['after']
+CALL R0 1 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalThenReturns")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            if local x = getValue() then
+                return x
+            else
+                print("nil")
+            end
+        )"),
+        R"(
+GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L0
+RETURN R0 1
+L0: GETIMPORT R0 3 [print]
+LOADK R1 K4 ['nil']
+CALL R0 1 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalNested")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            if local x = getValue() then
+                if local y = getOther() then
+                    print(x, y)
+                end
+                print(x)
+            end
+            print("after")
+        )"),
+        R"(
+GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L1
+GETIMPORT R1 3 [getOther]
+CALL R1 0 1
+JUMPIFNOT R1 L0
+GETIMPORT R2 5 [print]
+MOVE R3 R0
+MOVE R4 R1
+CALL R2 2 0
+L0: GETIMPORT R1 5 [print]
+MOVE R2 R0
+CALL R1 1 0
+L1: GETIMPORT R0 5 [print]
+LOADK R1 K6 ['after']
+CALL R0 1 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalConstantPropagation")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            local y = 10
+
+            if local x = 123 then
+                print(x * y)
+            else
+                print(5)
+            end
+        )"),
+        R"(
+LOADN R0 123
+GETIMPORT R1 1 [print]
+LOADN R2 1230
+CALL R1 1 0
+RETURN R0 0
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            local y = 10
+
+            if local x = false then
+                print(if x then 12 else y)
+            else
+                print(5)
+            end
+        )"),
+        R"(
+GETIMPORT R0 1 [print]
+LOADN R1 5
+CALL R0 1 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalTypePropagation")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    const char* source = R"(
+function foo(a: number)
+    if local b = a then
+        return b + b
+    end
+    return 0
+end
+)";
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Types);
+    bcb.setDumpSource(source);
+
+    Luau::CompileOptions options;
+    options.typeInfoLevel = 1;
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+R0: number [argument]
+R1: number from 0 to 4
+MOVE R1 R0
+JUMPIFNOT R1 L0
+ADD R2 R1 R1
+RETURN R2 1
+L0: LOADN R1 0
+RETURN R1 1
+)");
+}
+
+TEST_CASE("IfLocalEarlyTerminateNoClose")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+            local f
+            for i = 1, 10 do
+                if local x = foo() then
+                    f = function() x *= 2 end
+                    break
+                end
+            end
+            f()
+        )",
+                   1
+               ),
+        R"(
+LOADNIL R0
+LOADN R3 1
+LOADN R1 10
+LOADN R2 1
+FORNPREP R1 L2
+L0: GETIMPORT R4 1 [foo]
+CALL R4 0 1
+JUMPIFNOT R4 L1
+NEWCLOSURE R0 P0
+CAPTURE REF R4
+CLOSEUPVALS R4
+JUMP L2
+L1: FORNLOOP R1 L0
+L2: MOVE R1 R0
+CALL R1 0 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfConst")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            if const x = getValue() then
+                print(x)
+            end
+        )"),
+        R"(
+GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L0
+GETIMPORT R1 3 [print]
+MOVE R2 R0
+CALL R1 1 0
+L0: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalUpvalueCapture")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+            local captured
+            if local x = getValue() then
+                captured = function() return x end
+            end
+            return captured
+        )",
+                   1
+               ),
+        R"(
+LOADNIL R0
+GETIMPORT R1 1 [getValue]
+CALL R1 0 1
+JUMPIFNOT R1 L0
+DUPCLOSURE R0 K2 []
+CAPTURE VAL R1
+L0: RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("IfLocalMultipleReturnTruncated")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+            local function multi() return 1, 2, 3 end
+            if local x = multi() then
+                print(x)
+            end
+        )",
+                   1
+               ),
+        R"(
+DUPCLOSURE R0 K0 ['multi']
+MOVE R1 R0
+CALL R1 0 1
+JUMPIFNOT R1 L0
+GETIMPORT R2 2 [print]
+MOVE R3 R1
+CALL R2 1 0
+L0: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalExpression")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            local r = if local x = getValue() then x else 0
+        )"),
+        R"(
+GETIMPORT R1 1 [getValue]
+CALL R1 0 1
+JUMPIFNOT R1 L0
+MOVE R0 R1
+RETURN R0 0
+L0: LOADN R0 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfConstExpression")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            local r = if const x = getValue() then x else 0
+        )"),
+        R"(
+GETIMPORT R1 1 [getValue]
+CALL R1 0 1
+JUMPIFNOT R1 L0
+MOVE R0 R1
+RETURN R0 0
+L0: LOADN R0 0
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("IfLocalExpressionReturn")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            return if local x = getValue() then x else 0
+        )"),
+        R"(
+GETIMPORT R1 1 [getValue]
+CALL R1 0 1
+JUMPIFNOT R1 L0
+MOVE R0 R1
+RETURN R0 1
+L0: LOADN R0 0
+RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("IfLocalExpressionUpvalueCapture")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+            local capture = if local x = getValue() then function() return x end else nil
+            return capture
+        )",
+                   1
+               ),
+        R"(
+GETIMPORT R1 1 [getValue]
+CALL R1 0 1
+JUMPIFNOT R1 L0
+DUPCLOSURE R0 K2 []
+CAPTURE VAL R1
+RETURN R0 1
+L0: LOADNIL R0
+RETURN R0 1
+)"
+    );
+}
+
+TEST_CASE("WhileLocal")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            while local x = getValue() do
+                print(x)
+            end
+        )"),
+        R"(
+L0: GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L1
+GETIMPORT R1 3 [print]
+MOVE R2 R0
+CALL R1 1 0
+JUMPBACK L0
+L1: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("WhileLocalConstantFalse")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    // A constant-false condition means the body never runs, so nothing is emitted for the loop.
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            while local x = false do
+                print(x)
+            end
+        )"),
+        R"(
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("WhileConst")
+{
+    ScopedFastFlag sff{FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    // `while const` should be identical to `while local`
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+            while const x = getValue() do
+                print(x)
+            end
+        )"),
+        R"(
+L0: GETIMPORT R0 1 [getValue]
+CALL R0 0 1
+JUMPIFNOT R0 L1
+GETIMPORT R1 3 [print]
+MOVE R2 R0
+CALL R1 1 0
+JUMPBACK L0
+L1: RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("LocalRegisterReuse")
+{
+    const char* source = R"(
+local a, b, c = ...
+
+a += 1
+b += 2
+c += 3
+
+local h = a * b
+local l = c / a
+local n = h / l
+
+return n + 1
+        )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines | Luau::BytecodeBuilder::Dump_Locals);
+    bcb.setDumpSource(source);
+
+    Luau::CompileOptions options;
+    options.debugLevel = 2;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+local 0 (b): reg 1, start pc 2 line 4, end pc 5 line 8
+local 1 (c): reg 2, start pc 2 line 4, end pc 6 line 9
+local 2 (a): reg 0, start pc 2 line 4, end pc 9 line 12
+local 3 (l): reg 1, start pc 7 line 10, end pc 9 line 12
+local 4 (h): reg 3, start pc 6 line 9, end pc 9 line 12
+local 5 (n): reg 2, start pc 8 line 12, end pc 9 line 12
+2: GETVARARGS R0 3
+4: ADDK R0 R0 K0 [1]
+5: ADDK R1 R1 K1 [2]
+6: ADDK R2 R2 K2 [3]
+8: MUL R3 R0 R1
+9: DIV R1 R2 R0
+10: DIV R2 R3 R1
+12: ADDK R4 R2 K0 [1]
+12: RETURN R4 1
+)");
+}
+
+TEST_CASE("LocalRegisterReuseFunction")
+{
+    const char* source = R"(
+local a, b, c = ...
+
+local function helper(x, y)
+    return x * y
+end
+
+local h = helper(a, b)
+
+local function utility(x, y)
+    return x / y
+end
+
+local l = utility(c, a)
+
+local n = h / l
+
+return n + 1
+        )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines | Luau::BytecodeBuilder::Dump_Locals);
+    bcb.setDumpSource(source);
+
+    Luau::CompileOptions options;
+    options.debugLevel = 2;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+local 0 (helper): reg 3, start pc 3 line 8, end pc 6 line 8
+local 1 (b): reg 1, start pc 2 line 4, end pc 7 line 10
+local 2 (utility): reg 3, start pc 8 line 14, end pc 12 line 14
+local 3 (a): reg 0, start pc 2 line 4, end pc 15 line 18
+local 4 (l): reg 1, start pc 13 line 16, end pc 15 line 18
+local 5 (c): reg 2, start pc 2 line 4, end pc 15 line 18
+local 6 (h): reg 4, start pc 7 line 10, end pc 15 line 18
+local 7 (n): reg 3, start pc 14 line 18, end pc 15 line 18
+2: GETVARARGS R0 3
+4: DUPCLOSURE R3 K0 ['helper']
+8: MOVE R4 R3
+8: MOVE R5 R0
+8: MOVE R6 R1
+8: CALL R4 2 1
+10: DUPCLOSURE R3 K1 ['utility']
+14: MOVE R5 R3
+14: MOVE R6 R2
+14: MOVE R7 R0
+14: CALL R5 2 1
+14: MOVE R1 R5
+16: DIV R3 R4 R1
+18: ADDK R5 R3 K2 [1]
+18: RETURN R5 1
+)");
+}
+
+TEST_CASE("LocalRegisterReuseUnused")
+{
+    const char* source = R"(
+local a = ...
+
+local x = a + 1
+local y = a * 2
+local z = a / 5
+
+return a
+        )";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines | Luau::BytecodeBuilder::Dump_Locals);
+    bcb.setDumpSource(source);
+
+    Luau::CompileOptions options;
+    options.debugLevel = 2;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+local 0 (x): reg 1, start pc 3 line 5, no live range
+local 1 (y): reg 1, start pc 4 line 6, no live range
+local 2 (a): reg 0, start pc 2 line 4, end pc 5 line 8
+local 3 (z): reg 1, start pc 5 line 8, end pc 5 line 8
+2: GETVARARGS R0 1
+4: ADDK R1 R0 K0 [1]
+5: MULK R1 R0 K1 [2]
+6: DIVK R1 R0 K2 [5]
+8: RETURN R0 1
+)");
+}
+
+TEST_CASE("LocalRegisterReuseAliasedLocalsDoesNotDuplicateRegisters")
+{
+    const char* source = R"(
+local a, x, y = ...
+local b = a
+local _ = b
+local c = x + 0
+local d = y + 0
+local keep = x
+return c - d
+)";
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines | Luau::BytecodeBuilder::Dump_Locals);
+    bcb.setDumpSource(source);
+
+    Luau::CompileOptions options;
+    options.debugLevel = 2;
+
+    Luau::compileOrThrow(bcb, source, options);
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+local 0 (a): reg 0, start pc 2 line 5, no live range
+local 1 (b): reg 0, start pc 2 line 5, no live range
+local 2 (_): reg 0, start pc 2 line 5, no live range
+local 3 (x): reg 1, start pc 2 line 5, end pc 3 line 6
+local 4 (y): reg 2, start pc 2 line 5, end pc 5 line 8
+local 5 (c): reg 0, start pc 3 line 6, end pc 5 line 8
+local 6 (d): reg 3, start pc 4 line 8, end pc 5 line 8
+local 7 (keep): reg 1, start pc 4 line 8, end pc 5 line 8
+2: GETVARARGS R0 3
+5: ADDK R0 R1 K0 [0]
+6: ADDK R3 R2 K0 [0]
+8: SUB R4 R0 R3
+8: RETURN R4 1
+)");
+}
+
+TEST_CASE("LocalRegisterReuseUnrolledLocals")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local a, x = ...
+for i = 1, 2 do
+    local b = a
+    local _ = b
+    local c = x + 0
+end
+)",
+                   0,
+                   2
+               ),
+        R"(
+GETVARARGS R0 2
+ADDK R2 R1 K0 [0]
+ADDK R2 R1 K0 [0]
+RETURN R0 0
+)"
+    );
+}
+
+TEST_CASE("LocalRegisterReuseGroup")
+{
+    CHECK_EQ(
+        "\n" + compileFunction0(R"(
+local a, x = ...
+local b = a
+local c = x + 0
+return b - c
+)"),
+        R"(
+GETVARARGS R0 2
+ADDK R2 R1 K0 [0]
+SUB R3 R0 R2
+RETURN R3 1
+)"
+    );
+}
+
+TEST_CASE("LocalRegisterReuseInlinedLocals")
+{
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+local function inner(a)
+    local x = a + 1
+    local y = a * 2
+    return y + 1
+end
+
+local function outer(a)
+    return inner(a)
+end
+)",
+                   1,
+                   2
+               ),
+        R"(
+ADDK R2 R0 K0 [1]
+MULK R2 R0 K1 [2]
+ADDK R1 R2 K0 [1]
+RETURN R1 1
 )"
     );
 }

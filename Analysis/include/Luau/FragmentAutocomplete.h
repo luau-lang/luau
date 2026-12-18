@@ -45,7 +45,7 @@ enum class FragmentTypeCheckStatus
 
 struct FragmentAutocompleteAncestryResult
 {
-    DenseHashMap<AstName, AstLocal*> localMap{AstName()};
+    DenseHashMap<AstName, AstLocal*> localMap;
     std::vector<AstLocal*> localStack;
     std::vector<AstNode*> ancestry;
     AstStat* nearestStatement = nullptr;
@@ -75,7 +75,6 @@ struct FragmentAutocompleteResult
 {
     ModulePtr incrementalModule;
     Scope* freshScope;
-    TypeArena arenaForAutocomplete_DEPRECATED;
     AutocompleteResult acResults;
 };
 
@@ -128,7 +127,8 @@ FragmentAutocompleteResult fragmentAutocomplete(
     StringCompletionCallback callback,
     std::optional<Position> fragmentEndPosition = std::nullopt,
     AstStatBlock* recentParse = nullptr,
-    IFragmentAutocompleteReporter* reporter = nullptr
+    IFragmentAutocompleteReporter* reporter = nullptr,
+    bool isInHotComment = false
 );
 
 enum class FragmentAutocompleteStatus

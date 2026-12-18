@@ -5,27 +5,25 @@
 
 #include <algorithm>
 
-#include "Luau/Clone.h"
 #include "Luau/Common.h"
 #include "Luau/RecursionCounter.h"
-#include "Luau/Set.h"
+#include "Luau/DenseHash.h"
 #include "Luau/Simplify.h"
 #include "Luau/Subtyping.h"
 #include "Luau/Type.h"
 #include "Luau/TypeFwd.h"
+#include "Luau/TypeUtils.h"
 #include "Luau/Unifier.h"
 
 LUAU_FASTFLAGVARIABLE(DebugLuauCheckNormalizeInvariant)
 
 LUAU_FASTINTVARIABLE(LuauNormalizeCacheLimit, 100000)
-LUAU_FASTINTVARIABLE(LuauNormalizeIntersectionLimit, 200)
-LUAU_FASTINTVARIABLE(LuauNormalizeUnionLimit, 100)
-LUAU_FASTFLAG(LuauSolverV2)
-LUAU_FASTFLAGVARIABLE(LuauNormalizationIntersectTablesPreservesExternTypes)
-LUAU_FASTFLAGVARIABLE(LuauNormalizationReorderFreeTypeIntersect)
-LUAU_FASTFLAG(LuauRefineTablesWithReadType)
-LUAU_FASTFLAG(LuauUseWorkspacePropToChooseSolver)
-LUAU_FASTFLAGVARIABLE(LuauNormalizationLimitTyvarUnionSize)
+LUAU_FASTINTVARIABLE(LuauNormalizerInitialFuel, 3000)
+LUAU_FASTFLAGVARIABLE(LuauRefactorStringSemanticSubtyping)
+LUAU_FASTFLAGVARIABLE(LuauFixNormalizeFunctionIntersections)
+LUAU_FASTFLAGVARIABLE(LuauSupportNegationOfIntersectionType)
+LUAU_FASTFLAGVARIABLE(LuauOrderedDenseHashMapConstFindDedup)
+LUAU_FASTFLAGVARIABLE(LuauNormalizerBuildsUnionsWithUnionBuilder)
 
 namespace Luau
 {
@@ -37,6 +35,32 @@ static bool shouldEarlyExit(NormalizationResult res)
         return true;
     return false;
 }
+
+class NormalizerHitLimits : public std::exception
+{
+};
+
+struct FuelInitializer
+{
+    NotNull<Normalizer> normalizer;
+    bool initializedFuel;
+
+    explicit FuelInitializer(NotNull<Normalizer> normalizer)
+        : normalizer(normalizer)
+        , initializedFuel(normalizer->initializeFuel())
+    {
+    }
+
+    FuelInitializer(const FuelInitializer& rhs) = delete;
+
+    FuelInitializer& operator=(const FuelInitializer&) = delete;
+
+    ~FuelInitializer()
+    {
+        if (initializedFuel)
+            normalizer->clearFuel();
+    }
+};
 
 NormalizedStringType::NormalizedStringType() {}
 
@@ -94,18 +118,81 @@ const NormalizedStringType NormalizedStringType::never;
 
 bool isSubtype(const NormalizedStringType& subStr, const NormalizedStringType& superStr)
 {
-    if (subStr.isUnion() && (superStr.isUnion() && !superStr.isNever()))
+    if (FFlag::LuauRefactorStringSemanticSubtyping)
     {
-        for (auto [name, ty] : subStr.singletons)
+        if (subStr.isIntersection() && superStr.isIntersection())
         {
-            if (!superStr.singletons.count(name))
-                return false;
+            // If we have two intersections, then we check that there's
+            // no exclusion in the superset that's also not excluded
+            // in the subset. For example, consider:
+            //
+            //  string & ~"a" & ~"b" & ~"d" </: string & ~"a" & ~"c"
+            //
+            // ... substr excludes "b" but superstr does not.
+            //
+            // NOTE: This case catches the trivial `string <: string`,
+            // as this is two intersections where the singleton part
+            // is empty (`unknown`).
+            for (const auto& [name, ty] : superStr.singletons)
+            {
+                if (subStr.singletons.count(name) == 0)
+                    return false;
+            }
+            return true;
         }
-    }
-    else if (subStr.isString() && superStr.isUnion())
-        return false;
 
-    return true;
+        if (subStr.isUnion() && superStr.isUnion())
+        {
+            // If we have two unions, then we check that every singleton in the
+            // substr is accounted for in the superstr, as in:
+            //
+            //  "a" | "b" <: "a" | "b" | "c"
+            //
+            for (const auto& [name, ty] : subStr.singletons)
+            {
+                if (superStr.singletons.count(name) == 0)
+                    return false;
+            }
+            return true;
+        }
+
+        if (subStr.isUnion() && superStr.isIntersection())
+        {
+            // If the substr is a union and the superstr is an intersection, then
+            // we have something of the form:
+            //
+            //  "a" | "b" | "c" <: string & ~"d" & ~"e" & ~"f"
+            //
+            // ... we just need to check that _none_ of the singletons in the
+            // substr are represented in the superstr.
+            for (const auto& [name, ty] : subStr.singletons)
+            {
+                if (superStr.singletons.count(name) != 0)
+                    return false;
+            }
+            return true;
+        }
+
+        // If the substr is an intersection and the superstr is a union,
+        // then we cannot possibly represent the union that would actually
+        // be a supertype (it would be an infinite set).
+        return false;
+    }
+    else
+    {
+        if (subStr.isUnion() && (superStr.isUnion() && !superStr.isNever()))
+        {
+            for (auto [name, ty] : subStr.singletons)
+            {
+                if (!superStr.singletons.count(name))
+                    return false;
+            }
+        }
+        else if (subStr.isString() && superStr.isUnion())
+            return false;
+
+        return true;
+    }
 }
 
 void NormalizedExternType::pushPair(TypeId ty, TypeIds negations)
@@ -120,6 +207,7 @@ void NormalizedExternType::resetToNever()
 {
     ordering.clear();
     externTypes.clear();
+    shapeExtensions.clear();
 }
 
 bool NormalizedExternType::isNever() const
@@ -145,7 +233,8 @@ bool NormalizedFunctionType::isNever() const
 }
 
 NormalizedType::NormalizedType(NotNull<BuiltinTypes> builtinTypes)
-    : tops(builtinTypes->neverType)
+    : builtinTypes(builtinTypes)
+    , tops(builtinTypes->neverType)
     , booleans(builtinTypes->neverType)
     , errors(builtinTypes->neverType)
     , nils(builtinTypes->neverType)
@@ -165,13 +254,13 @@ bool NormalizedType::isUnknown() const
     bool hasAllPrimitives = isPrim(booleans, PrimitiveType::Boolean) && isPrim(nils, PrimitiveType::NilType) && isNumber(numbers) &&
                             strings.isString() && isThread(threads) && isBuffer(buffers);
 
-    // Check is class
+    // Check is extern type
     bool isTopExternType = false;
     for (const auto& [t, disj] : externTypes.externTypes)
     {
-        if (auto ct = get<ExternType>(t))
+        if (get<ExternType>(t))
         {
-            if (ct->name == "class" && disj.empty())
+            if (t == builtinTypes->externType && disj.empty())
             {
                 isTopExternType = true;
                 break;
@@ -208,6 +297,12 @@ bool NormalizedType::isSubtypeOfBooleans() const
 {
     return hasBooleans() && !hasTops() && !hasExternTypes() && !hasErrors() && !hasNils() && !hasNumbers() && !hasStrings() && !hasThreads() &&
            !hasBuffers() && !hasTables() && !hasFunctions() && !hasTyvars();
+}
+
+bool NormalizedType::isSubtypeOfTable() const
+{
+    return hasTables() && !hasTops() && !hasBooleans() && !hasExternTypes() && !hasErrors() && !hasNils() && !hasNumbers() && !hasStrings() &&
+           !hasThreads() && !hasBuffers() && !hasFunctions() && !hasTyvars();
 }
 
 bool NormalizedType::shouldSuppressErrors() const
@@ -300,12 +395,21 @@ bool NormalizedType::isFalsy() const
     }
 
     return (hasAFalse || hasNils()) && (!hasTops() && !hasExternTypes() && !hasErrors() && !hasNumbers() && !hasStrings() && !hasThreads() &&
-                                        !hasBuffers() && !hasTables() && !hasFunctions() && !hasTyvars());
+                                     !hasBuffers() && !hasTables() && !hasFunctions() && !hasTyvars());
 }
 
 bool NormalizedType::isTruthy() const
 {
     return !isFalsy();
+}
+
+bool NormalizedType::isNil() const
+{
+    if (!hasNils())
+        return false;
+
+    return !hasTops() && !hasBooleans() && !hasExternTypes() && !hasNumbers() && !hasStrings() && !hasThreads() && !hasBuffers() &&
+           !hasTables() && !hasFunctions() && !hasTyvars();
 }
 
 static bool isShallowInhabited(const NormalizedType& norm)
@@ -318,16 +422,25 @@ static bool isShallowInhabited(const NormalizedType& norm)
 
 NormalizationResult Normalizer::isInhabited(const NormalizedType* norm)
 {
-    Set<TypeId> seen{nullptr};
-
-    return isInhabited(norm, seen);
+    DenseHashSet<TypeId> seen;
+    try
+    {
+        FuelInitializer fi{NotNull{this}};
+        return isInhabited(norm, seen);
+    }
+    catch (const NormalizerHitLimits&)
+    {
+        return NormalizationResult::HitLimits;
+    }
 }
 
-NormalizationResult Normalizer::isInhabited(const NormalizedType* norm, Set<TypeId>& seen)
+NormalizationResult Normalizer::isInhabited(const NormalizedType* norm, DenseHashSet<TypeId>& seen)
 {
     RecursionCounter _rc(&sharedState->counters.recursionCount);
     if (!withinResourceLimits() || !norm)
         return NormalizationResult::HitLimits;
+
+    consumeFuel();
 
     if (!get<NeverType>(norm->tops) || !get<NeverType>(norm->booleans) || !get<NeverType>(norm->errors) || !get<NeverType>(norm->nils) ||
         !get<NeverType>(norm->numbers) || !get<NeverType>(norm->threads) || !get<NeverType>(norm->buffers) || !norm->externTypes.isNever() ||
@@ -359,23 +472,32 @@ NormalizationResult Normalizer::isInhabited(TypeId ty)
             return *result ? NormalizationResult::True : NormalizationResult::False;
     }
 
-    Set<TypeId> seen{nullptr};
-    NormalizationResult result = isInhabited(ty, seen);
+    DenseHashSet<TypeId> seen;
+    try
+    {
+        FuelInitializer fi{NotNull{this}};
+        NormalizationResult result = isInhabited(ty, seen);
 
-    if (cacheInhabitance && result == NormalizationResult::True)
-        cachedIsInhabited[ty] = true;
-    else if (cacheInhabitance && result == NormalizationResult::False)
-        cachedIsInhabited[ty] = false;
+        if (cacheInhabitance && result == NormalizationResult::True)
+            cachedIsInhabited[ty] = true;
+        else if (cacheInhabitance && result == NormalizationResult::False)
+            cachedIsInhabited[ty] = false;
 
-    return result;
+        return result;
+    }
+    catch (const NormalizerHitLimits&)
+    {
+        return NormalizationResult::HitLimits;
+    }
 }
 
-NormalizationResult Normalizer::isInhabited(TypeId ty, Set<TypeId>& seen)
+NormalizationResult Normalizer::isInhabited(TypeId ty, DenseHashSet<TypeId>& seen)
 {
     RecursionCounter _rc(&sharedState->counters.recursionCount);
     if (!withinResourceLimits())
         return NormalizationResult::HitLimits;
 
+    consumeFuel();
     // TODO: use log.follow(ty), CLI-64291
     ty = follow(ty);
 
@@ -385,7 +507,7 @@ NormalizationResult Normalizer::isInhabited(TypeId ty, Set<TypeId>& seen)
     if (!get<IntersectionType>(ty) && !get<UnionType>(ty) && !get<TableType>(ty) && !get<MetatableType>(ty))
         return NormalizationResult::True;
 
-    if (seen.count(ty))
+    if (seen.contains(ty))
         return NormalizationResult::True;
 
     seen.insert(ty);
@@ -429,13 +551,28 @@ NormalizationResult Normalizer::isInhabited(TypeId ty, Set<TypeId>& seen)
 
 NormalizationResult Normalizer::isIntersectionInhabited(TypeId left, TypeId right)
 {
-    Set<TypeId> seen{nullptr};
-    SeenTablePropPairs seenTablePropPairs{{nullptr, nullptr}};
-    return isIntersectionInhabited(left, right, seenTablePropPairs, seen);
+    DenseHashSet<TypeId> seen;
+    SeenTablePropPairs seenTablePropPairs;
+    try
+    {
+        FuelInitializer fi{NotNull{this}};
+        return isIntersectionInhabited(left, right, seenTablePropPairs, seen);
+    }
+    catch (const NormalizerHitLimits&)
+    {
+        return NormalizationResult::HitLimits;
+    }
 }
 
-NormalizationResult Normalizer::isIntersectionInhabited(TypeId left, TypeId right, SeenTablePropPairs& seenTablePropPairs, Set<TypeId>& seenSet)
+NormalizationResult Normalizer::isIntersectionInhabited(
+    TypeId left,
+    TypeId right,
+    SeenTablePropPairs& seenTablePropPairs,
+    DenseHashSet<TypeId>& seenSet
+)
 {
+    consumeFuel();
+
     left = follow(left);
     right = follow(right);
     // We're asking if intersection is inhabited between left and right but we've already seen them ....
@@ -736,9 +873,9 @@ Normalizer::Normalizer(
 {
 }
 
-static bool isCacheable(TypeId ty, Set<TypeId>& seen);
+static bool isCacheable(TypeId ty, DenseHashSet<TypeId>& seen);
 
-static bool isCacheable(TypePackId tp, Set<TypeId>& seen)
+static bool isCacheable(TypePackId tp, DenseHashSet<TypeId>& seen)
 {
     tp = follow(tp);
 
@@ -759,7 +896,7 @@ static bool isCacheable(TypePackId tp, Set<TypeId>& seen)
     return true;
 }
 
-static bool isCacheable(TypeId ty, Set<TypeId>& seen)
+static bool isCacheable(TypeId ty, DenseHashSet<TypeId>& seen)
 {
     if (seen.contains(ty))
         return true;
@@ -790,7 +927,7 @@ static bool isCacheable(TypeId ty, Set<TypeId>& seen)
 
 static bool isCacheable(TypeId ty)
 {
-    Set<TypeId> seen{nullptr};
+    DenseHashSet<TypeId> seen;
     return isCacheable(ty, seen);
 }
 
@@ -804,11 +941,20 @@ std::shared_ptr<const NormalizedType> Normalizer::normalize(TypeId ty)
         return found->second;
 
     NormalizedType norm{builtinTypes};
-    Set<TypeId> seenSetTypes{nullptr};
-    SeenTablePropPairs seenTablePropPairs{{nullptr, nullptr}};
-    NormalizationResult res = unionNormalWithTy(norm, ty, seenTablePropPairs, seenSetTypes);
-    if (res != NormalizationResult::True)
+    DenseHashSet<TypeId> seenSetTypes;
+    SeenTablePropPairs seenTablePropPairs;
+
+    try
+    {
+        FuelInitializer fi{NotNull{this}};
+        NormalizationResult res = unionNormalWithTy(norm, ty, seenTablePropPairs, seenSetTypes);
+        if (res != NormalizationResult::True)
+            return nullptr;
+    }
+    catch (const NormalizerHitLimits&)
+    {
         return nullptr;
+    }
 
     if (norm.isUnknown())
     {
@@ -828,13 +974,16 @@ NormalizationResult Normalizer::normalizeIntersections(
     const std::vector<TypeId>& intersections,
     NormalizedType& outType,
     SeenTablePropPairs& seenTablePropPairs,
-    Set<TypeId>& seenSet
+    DenseHashSet<TypeId>& seenSet
 )
 {
     if (!arena)
         sharedState->iceHandler->ice("Normalizing types outside a module");
+
+    consumeFuel();
+
     NormalizedType norm{builtinTypes};
-    norm.tops = builtinTypes->anyType;
+    norm.tops = builtinTypes->unknownType;
     // Now we need to intersect the two types
     for (auto ty : intersections)
     {
@@ -881,6 +1030,8 @@ const TypeIds* Normalizer::cacheTypeIds(TypeIds tys)
 
 TypeId Normalizer::unionType(TypeId here, TypeId there)
 {
+    consumeFuel();
+
     here = follow(here);
     there = follow(there);
 
@@ -917,9 +1068,22 @@ TypeId Normalizer::unionType(TypeId here, TypeId there)
     if (cacheHit != cachedUnions.end())
         return cacheHit->second;
 
-    std::vector<TypeId> parts;
-    parts.insert(parts.end(), tmps.begin(), tmps.end());
-    TypeId result = arena->addType(UnionType{std::move(parts)});
+    TypeId result = nullptr;
+    if (FFlag::LuauNormalizerBuildsUnionsWithUnionBuilder)
+    {
+        UnionBuilder ub{NotNull{arena}, builtinTypes};
+        for (TypeId t: tmps)
+            ub.add(t);
+        result = ub.build();
+    }
+    else
+    {
+        std::vector<TypeId> parts;
+        parts.insert(parts.end(), tmps.begin(), tmps.end());
+
+        result = arena->addType(UnionType{std::move(parts)});
+    }
+
     cachedUnions[cacheTypeIds(std::move(tmps))] = result;
 
     return result;
@@ -927,6 +1091,8 @@ TypeId Normalizer::unionType(TypeId here, TypeId there)
 
 TypeId Normalizer::intersectionType(TypeId here, TypeId there)
 {
+    consumeFuel();
+
     here = follow(here);
     there = follow(there);
 
@@ -985,6 +1151,8 @@ void Normalizer::clearCaches()
 // ------- Normalizing unions
 TypeId Normalizer::unionOfTops(TypeId here, TypeId there)
 {
+    consumeFuel();
+
     if (get<NeverType>(here) || get<AnyType>(there))
         return there;
     else
@@ -993,6 +1161,8 @@ TypeId Normalizer::unionOfTops(TypeId here, TypeId there)
 
 TypeId Normalizer::unionOfBools(TypeId here, TypeId there)
 {
+    consumeFuel();
+
     if (get<NeverType>(here))
         return there;
     if (get<NeverType>(there))
@@ -1006,6 +1176,8 @@ TypeId Normalizer::unionOfBools(TypeId here, TypeId there)
 
 void Normalizer::unionExternTypesWithExternType(TypeIds& heres, TypeId there)
 {
+    consumeFuel();
+
     if (heres.count(there))
         return;
 
@@ -1028,6 +1200,8 @@ void Normalizer::unionExternTypesWithExternType(TypeIds& heres, TypeId there)
 
 void Normalizer::unionExternTypes(TypeIds& heres, const TypeIds& theres)
 {
+    consumeFuel();
+
     for (TypeId there : theres)
         unionExternTypesWithExternType(heres, there);
 }
@@ -1045,6 +1219,8 @@ static bool isSubclass(TypeId test, TypeId parent)
 
 void Normalizer::unionExternTypesWithExternType(NormalizedExternType& heres, TypeId there)
 {
+    consumeFuel();
+
     for (auto it = heres.ordering.begin(); it != heres.ordering.end();)
     {
         TypeId hereTy = *it;
@@ -1123,6 +1299,7 @@ void Normalizer::unionExternTypes(NormalizedExternType& heres, const NormalizedE
     // have negations to worry about combining. The two aspects combine to make
     // the tasks this method must perform different enough to warrant a separate
     // implementation.
+    consumeFuel();
 
     for (const TypeId thereTy : theres.ordering)
     {
@@ -1206,12 +1383,17 @@ void Normalizer::unionExternTypes(NormalizedExternType& heres, const NormalizedE
         if (insert)
         {
             heres.pushPair(thereTy, thereNegations);
+
+            for (TypeId shape : theres.shapeExtensions)
+                heres.shapeExtensions.insert(shape);
         }
     }
 }
 
 void Normalizer::unionStrings(NormalizedStringType& here, const NormalizedStringType& there)
 {
+    consumeFuel();
+
     if (there.isString())
         here.resetToString();
     else if (here.isUnion() && there.isUnion())
@@ -1256,6 +1438,8 @@ void Normalizer::unionStrings(NormalizedStringType& here, const NormalizedString
 
 std::optional<TypePackId> Normalizer::unionOfTypePacks(TypePackId here, TypePackId there)
 {
+    consumeFuel();
+
     if (here == there)
         return here;
 
@@ -1383,6 +1567,8 @@ std::optional<TypePackId> Normalizer::unionOfTypePacks(TypePackId here, TypePack
 
 std::optional<TypeId> Normalizer::unionOfFunctions(TypeId here, TypeId there)
 {
+    consumeFuel();
+
     if (get<ErrorType>(here))
         return here;
 
@@ -1399,7 +1585,7 @@ std::optional<TypeId> Normalizer::unionOfFunctions(TypeId here, TypeId there)
     if (hftv->genericPacks != tftv->genericPacks)
         return std::nullopt;
 
-    std::optional<TypePackId> argTypes = intersectionOfTypePacks(hftv->argTypes, tftv->argTypes);
+    std::optional<TypePackId> argTypes = intersectionOfTypePacks_INTERNAL(hftv->argTypes, tftv->argTypes);
     if (!argTypes)
         return std::nullopt;
 
@@ -1420,6 +1606,8 @@ std::optional<TypeId> Normalizer::unionOfFunctions(TypeId here, TypeId there)
 
 void Normalizer::unionFunctions(NormalizedFunctionType& heres, const NormalizedFunctionType& theres)
 {
+    consumeFuel();
+
     if (heres.isTop)
         return;
     if (theres.isTop)
@@ -1451,6 +1639,8 @@ void Normalizer::unionFunctions(NormalizedFunctionType& heres, const NormalizedF
 
 void Normalizer::unionFunctionsWithFunction(NormalizedFunctionType& heres, TypeId there)
 {
+    consumeFuel();
+
     if (heres.isNever())
     {
         TypeIds tmps;
@@ -1483,6 +1673,8 @@ void Normalizer::unionTablesWithTable(TypeIds& heres, TypeId there)
 
 void Normalizer::unionTables(TypeIds& heres, const TypeIds& theres)
 {
+    consumeFuel();
+
     for (TypeId there : theres)
     {
         if (there == builtinTypes->tableType)
@@ -1519,6 +1711,8 @@ void Normalizer::unionTables(TypeIds& heres, const TypeIds& theres)
 // That's what you get for having a type system with generics, intersection and union types.
 NormalizationResult Normalizer::unionNormals(NormalizedType& here, const NormalizedType& there, int ignoreSmallerTyvars)
 {
+    consumeFuel();
+
     here.isCacheable &= there.isCacheable;
 
     TypeId tops = unionOfTops(here.tops, there.tops);
@@ -1531,35 +1725,26 @@ NormalizationResult Normalizer::unionNormals(NormalizedType& here, const Normali
         return NormalizationResult::True;
     }
 
-    if (FFlag::LuauNormalizationLimitTyvarUnionSize)
+    for (const auto& [tyvar, interPtr] : there.tyvars)
     {
-        if (here.tyvars.size() * there.tyvars.size() >= size_t(FInt::LuauNormalizeUnionLimit))
-            return NormalizationResult::HitLimits;
-    }
-
-    for (auto it = there.tyvars.begin(); it != there.tyvars.end(); it++)
-    {
-        TypeId tyvar = it->first;
-        const NormalizedType& inter = *it->second;
+        const NormalizedType& inter = *interPtr;
         int index = tyvarIndex(tyvar);
         if (index <= ignoreSmallerTyvars)
             continue;
-        auto [emplaced, fresh] = here.tyvars.emplace(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
+        auto [emplaced, fresh] = here.tyvars.try_insert(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
+        // We grab this pointer ahead of time as subsequent calls to `unionNormals` might invalidate `emplaced`.
+        auto newval = emplaced.second.get();
         if (fresh)
         {
-            NormalizationResult res = unionNormals(*emplaced->second, here, index);
+            NormalizationResult res = unionNormals(*newval, here, index);
             if (res != NormalizationResult::True)
                 return res;
         }
 
-        NormalizationResult res = unionNormals(*emplaced->second, inter, index);
+        NormalizationResult res = unionNormals(*newval, inter, index);
         if (res != NormalizationResult::True)
             return res;
     }
-
-    // Limit based on worst-case expansion of the function unions
-    if (here.functions.parts.size() * there.functions.parts.size() >= size_t(FInt::LuauNormalizeUnionLimit))
-        return NormalizationResult::HitLimits;
 
     here.booleans = unionOfBools(here.booleans, there.booleans);
     unionExternTypes(here.externTypes, there.externTypes);
@@ -1600,15 +1785,20 @@ bool Normalizer::withinResourceLimits()
 
 bool Normalizer::useNewLuauSolver() const
 {
-    return FFlag::LuauUseWorkspacePropToChooseSolver ? (solverMode == SolverMode::New) : FFlag::LuauSolverV2;
+    return solverMode == SolverMode::New;
 }
 
 NormalizationResult Normalizer::intersectNormalWithNegationTy(TypeId toNegate, NormalizedType& intersect)
 {
+    consumeFuel();
 
     std::optional<NormalizedType> negated;
 
     std::shared_ptr<const NormalizedType> normal = normalize(toNegate);
+
+    if (!normal)
+        return NormalizationResult::False;
+
     negated = negateNormal(*normal);
 
     if (!negated)
@@ -1617,18 +1807,40 @@ NormalizationResult Normalizer::intersectNormalWithNegationTy(TypeId toNegate, N
     return NormalizationResult::True;
 }
 
+NormalizationResult Normalizer::unionNormalWithNegationTy(NormalizedType& here, TypeId there)
+{
+    consumeFuel();
+
+    std::optional<NormalizedType> negated;
+
+    std::shared_ptr<const NormalizedType> normal = normalize(there);
+
+    if (!normal)
+        return NormalizationResult::False;
+
+    negated = negateNormal(*normal);
+
+    if (!negated)
+        return NormalizationResult::False;
+
+    unionNormals(here, *negated);
+    return NormalizationResult::True;
+}
+
 // See above for an explanation of `ignoreSmallerTyvars`.
 NormalizationResult Normalizer::unionNormalWithTy(
     NormalizedType& here,
     TypeId there,
     SeenTablePropPairs& seenTablePropPairs,
-    Set<TypeId>& seenSetTypes,
+    DenseHashSet<TypeId>& seenSetTypes,
     int ignoreSmallerTyvars
 )
 {
     RecursionCounter _rc(&sharedState->counters.recursionCount);
     if (!withinResourceLimits())
         return NormalizationResult::HitLimits;
+
+    consumeFuel();
 
     there = follow(there);
 
@@ -1650,7 +1862,7 @@ NormalizationResult Normalizer::unionNormalWithTy(
     }
     else if (const UnionType* utv = get<UnionType>(there))
     {
-        if (seenSetTypes.count(there))
+        if (seenSetTypes.contains(there))
             return NormalizationResult::True;
         seenSetTypes.insert(there);
 
@@ -1669,12 +1881,12 @@ NormalizationResult Normalizer::unionNormalWithTy(
     }
     else if (const IntersectionType* itv = get<IntersectionType>(there))
     {
-        if (seenSetTypes.count(there))
+        if (seenSetTypes.contains(there))
             return NormalizationResult::True;
         seenSetTypes.insert(there);
 
         NormalizedType norm{builtinTypes};
-        norm.tops = builtinTypes->anyType;
+        norm.tops = builtinTypes->unknownType;
         for (IntersectionTypeIterator it = begin(itv); it != end(itv); ++it)
         {
             NormalizationResult res = intersectNormalWithTy(norm, *it, seenTablePropPairs, seenSetTypes);
@@ -1760,6 +1972,10 @@ NormalizationResult Normalizer::unionNormalWithTy(
         std::optional<NormalizedType> tn;
 
         std::shared_ptr<const NormalizedType> thereNormal = normalize(ntv->ty);
+
+        if (!thereNormal)
+            return NormalizationResult::False;
+
         tn = negateNormal(*thereNormal);
 
         if (!tn)
@@ -1791,6 +2007,8 @@ NormalizationResult Normalizer::unionNormalWithTy(
 
 std::optional<NormalizedType> Normalizer::negateNormal(const NormalizedType& here)
 {
+    consumeFuel();
+
     NormalizedType result{builtinTypes};
     result.isCacheable = here.isCacheable;
 
@@ -1887,6 +2105,8 @@ std::optional<NormalizedType> Normalizer::negateNormal(const NormalizedType& her
 
 TypeIds Normalizer::negateAll(const TypeIds& theres)
 {
+    consumeFuel();
+
     TypeIds tys;
     for (TypeId there : theres)
         tys.insert(negate(there));
@@ -1895,6 +2115,8 @@ TypeIds Normalizer::negateAll(const TypeIds& theres)
 
 TypeId Normalizer::negate(TypeId there)
 {
+    consumeFuel();
+
     there = follow(there);
     if (get<AnyType>(there))
         return there;
@@ -1924,6 +2146,8 @@ TypeId Normalizer::negate(TypeId there)
 
 void Normalizer::subtractPrimitive(NormalizedType& here, TypeId ty)
 {
+    consumeFuel();
+
     const PrimitiveType* ptv = get<PrimitiveType>(follow(ty));
     LUAU_ASSERT(ptv);
     switch (ptv->type)
@@ -1957,6 +2181,8 @@ void Normalizer::subtractPrimitive(NormalizedType& here, TypeId ty)
 
 void Normalizer::subtractSingleton(NormalizedType& here, TypeId ty)
 {
+    consumeFuel();
+
     const SingletonType* stv = get<SingletonType>(ty);
     LUAU_ASSERT(stv);
 
@@ -2000,14 +2226,26 @@ void Normalizer::subtractSingleton(NormalizedType& here, TypeId ty)
 // ------- Normalizing intersections
 TypeId Normalizer::intersectionOfTops(TypeId here, TypeId there)
 {
-    if (get<NeverType>(here) || get<AnyType>(there))
-        return here;
-    else
-        return there;
+    consumeFuel();
+    // NOTE: We need to wrap these in parens as C++'s parser isn't _quite_
+    // able to recognize these are generic function calls after macro
+    // expansion.
+    LUAU_ASSERT((is<NeverType, UnknownType, AnyType>(here)));
+    LUAU_ASSERT((is<NeverType, UnknownType, AnyType>(there)));
+
+    if (get<NeverType>(here) || get<NeverType>(there))
+        return builtinTypes->neverType;
+
+    if (get<AnyType>(here) || get<AnyType>(there))
+        return builtinTypes->anyType;
+
+    return builtinTypes->unknownType;
 }
 
 TypeId Normalizer::intersectionOfBools(TypeId here, TypeId there)
 {
+    consumeFuel();
+
     if (get<NeverType>(here))
         return here;
     if (get<NeverType>(there))
@@ -2023,6 +2261,8 @@ TypeId Normalizer::intersectionOfBools(TypeId here, TypeId there)
 
 void Normalizer::intersectExternTypes(NormalizedExternType& heres, const NormalizedExternType& theres)
 {
+    consumeFuel();
+
     if (theres.isNever())
     {
         heres.resetToNever();
@@ -2148,6 +2388,8 @@ void Normalizer::intersectExternTypes(NormalizedExternType& heres, const Normali
 
 void Normalizer::intersectExternTypesWithExternType(NormalizedExternType& heres, TypeId there)
 {
+    consumeFuel();
+
     for (auto it = heres.ordering.begin(); it != heres.ordering.end();)
     {
         TypeId hereTy = *it;
@@ -2217,8 +2459,84 @@ void Normalizer::intersectExternTypesWithExternType(NormalizedExternType& heres,
     }
 }
 
+void Normalizer::intersectExternTypesWithShape(NormalizedExternType& heres, TypeId there)
+{
+    consumeFuel();
+
+    // in this case, we want to take the foreign function types we have here, and we want to intersect a table type into them.
+    // the idea here is that table types function as structural definitions for the shape of some data type.
+
+    auto shape = get<TableType>(there);
+
+    // if the type we're intersecting with isn't a table type, it can't be used to describe a shape.
+    if (!shape)
+        return;
+
+    // we need to check that every property in the shape is compatible with the main extern type, `hereTy`.
+    // if any intersection of their property types is uninhabited, then the whole thing is uninhabited.
+    // but if the type is inhabited, we'll want to add it to the shapes on the externtype.
+
+    bool isCoincident = true;
+    for (const auto& [name, shapeProp] : shape->props)
+    {
+        for (auto it = heres.ordering.begin(); it != heres.ordering.end(); it++)
+        {
+            // TODO: do we need to take into account any of the negations here as well for the compatibility check?
+
+            TypeId hereTy = *it;
+            ExternType* externTy = getMutable<ExternType>(hereTy);
+
+            auto found = externTy->props.find(name);
+            // if the property isn't present, we can move onto the next property since it's a fine extension.
+            if (found == externTy->props.end())
+            {
+                isCoincident = false;
+                continue;
+            }
+
+            // if the property is present, we need to check that the two properties are compatible.
+            // if they're not, then the whole thing is `never`, as with other incompatible intersections.
+
+            Property prop = found->second;
+
+            // if they both have read properties, we have to check that the intersection of those read properties is inhabited
+            if (prop.readTy && shapeProp.readTy)
+            {
+                // if the intersection is uninhabited, then we can reset to `never` and we're done.
+                if (isIntersectionInhabited(*prop.readTy, *shapeProp.readTy) != NormalizationResult::True)
+                {
+                    heres.resetToNever();
+                    return;
+                }
+
+                if (relate(*prop.readTy, *shapeProp.readTy) != Relation::Coincident)
+                    isCoincident = false;
+            }
+
+            // if they both have write properties, we also want to check if they're coincident.
+            // unlike with read types, we don't have to check that the intersection is inhabited because
+            // even if the types don't overlap, something like `{ write prop: string } & { write prop: number }`
+            // behaviorally suggests that we could write `string` or `number` into `prop`.
+            if (prop.writeTy && shapeProp.writeTy)
+            {
+                // if the types aren't coincident, then the whole shapes can't be coincident
+                if (relate(*prop.writeTy, *shapeProp.writeTy) != Relation::Coincident)
+                    isCoincident = false;
+            }
+        }
+    }
+
+    // if we've made it here, then we should've validated that the intersection between the shape and the extern type is legal, so we can add it to
+    // the collection of shapes.
+    // TODO: we may want to look into some more deduplication here.
+    if (!isCoincident)
+        heres.shapeExtensions.insert(there);
+}
+
 void Normalizer::intersectStrings(NormalizedStringType& here, const NormalizedStringType& there)
 {
+    consumeFuel();
+
     /* There are 9 cases to worry about here
          Normalized Left    | Normalized Right
        C1 string            | string              ===> trivial
@@ -2285,6 +2603,22 @@ void Normalizer::intersectStrings(NormalizedStringType& here, const NormalizedSt
 
 std::optional<TypePackId> Normalizer::intersectionOfTypePacks(TypePackId here, TypePackId there)
 {
+    FuelInitializer fi{NotNull{this}};
+
+    try
+    {
+        return intersectionOfTypePacks_INTERNAL(here, there);
+    }
+    catch (const NormalizerHitLimits&)
+    {
+        return std::nullopt;
+    }
+}
+
+std::optional<TypePackId> Normalizer::intersectionOfTypePacks_INTERNAL(TypePackId here, TypePackId there)
+{
+    consumeFuel();
+
     if (here == there)
         return here;
 
@@ -2404,8 +2738,23 @@ std::optional<TypePackId> Normalizer::intersectionOfTypePacks(TypePackId here, T
         return arena->addTypePack({});
 }
 
-std::optional<TypeId> Normalizer::intersectionOfTables(TypeId here, TypeId there, SeenTablePropPairs& seenTablePropPairs, Set<TypeId>& seenSet)
+bool Normalizer::hasStringIndexer(const TableType* tt)
 {
+    if (!tt->indexer.has_value())
+        return false;
+
+    return isIntersectionInhabited(tt->indexer->indexType, builtinTypes->stringType) == NormalizationResult::True;
+}
+
+std::optional<TypeId> Normalizer::intersectionOfTables(
+    TypeId here,
+    TypeId there,
+    SeenTablePropPairs& seenTablePropPairs,
+    DenseHashSet<TypeId>& seenSet
+)
+{
+    consumeFuel();
+
     if (here == there)
         return here;
 
@@ -2564,14 +2913,26 @@ std::optional<TypeId> Normalizer::intersectionOfTables(TypeId here, TypeId there
 
     if (httv->indexer && tttv->indexer)
     {
-        // TODO: What should intersection of indexes be?
         TypeId index = unionType(httv->indexer->indexType, tttv->indexer->indexType);
-        TypeId indexResult = intersectionType(httv->indexer->indexResultType, tttv->indexer->indexResultType);
+        TableIndexer idx{index, {}};
+
+        if (httv->indexer->isReadOnly && tttv->indexer->isReadOnly)
+        {
+            // Both read-only: covariant -> intersect values, keep read-only.
+            idx.indexResultType = intersectionType(httv->indexer->indexResultType, tttv->indexer->indexResultType);
+            idx.isReadOnly = true;
+        }
+        else
+            idx.indexResultType = intersectionType(httv->indexer->indexResultType, tttv->indexer->indexResultType);
+
+        bool hereModeMatch = httv->indexer->isReadOnly == idx.isReadOnly;
+        bool thereModeMatch = tttv->indexer->isReadOnly == idx.isReadOnly;
+        hereSubThere &= hereModeMatch && (httv->indexer->indexType == index) && (httv->indexer->indexResultType == idx.indexResultType);
+        thereSubHere &= thereModeMatch && (tttv->indexer->indexType == index) && (tttv->indexer->indexResultType == idx.indexResultType);
+
         if (!result.get())
             result = std::make_unique<TableType>(TableType{state, level, scope});
-        result->indexer = {index, indexResult};
-        hereSubThere &= (httv->indexer->indexType == index) && (httv->indexer->indexResultType == indexResult);
-        thereSubHere &= (tttv->indexer->indexType == index) && (tttv->indexer->indexResultType == indexResult);
+        result->indexer = idx;
     }
     else if (httv->indexer)
     {
@@ -2634,8 +2995,10 @@ std::optional<TypeId> Normalizer::intersectionOfTables(TypeId here, TypeId there
         return table;
 }
 
-void Normalizer::intersectTablesWithTable(TypeIds& heres, TypeId there, SeenTablePropPairs& seenTablePropPairs, Set<TypeId>& seenSetTypes)
+void Normalizer::intersectTablesWithTable(TypeIds& heres, TypeId there, SeenTablePropPairs& seenTablePropPairs, DenseHashSet<TypeId>& seenSetTypes)
 {
+    consumeFuel();
+
     TypeIds tmp;
     for (TypeId here : heres)
     {
@@ -2648,13 +3011,15 @@ void Normalizer::intersectTablesWithTable(TypeIds& heres, TypeId there, SeenTabl
 
 void Normalizer::intersectTables(TypeIds& heres, const TypeIds& theres)
 {
+    consumeFuel();
+
     TypeIds tmp;
     for (TypeId here : heres)
     {
         for (TypeId there : theres)
         {
-            Set<TypeId> seenSetTypes{nullptr};
-            SeenTablePropPairs seenTablePropPairs{{nullptr, nullptr}};
+            DenseHashSet<TypeId> seenSetTypes;
+            SeenTablePropPairs seenTablePropPairs;
             if (std::optional<TypeId> inter = intersectionOfTables(here, there, seenTablePropPairs, seenSetTypes))
                 tmp.insert(*inter);
         }
@@ -2666,6 +3031,8 @@ void Normalizer::intersectTables(TypeIds& heres, const TypeIds& theres)
 
 std::optional<TypeId> Normalizer::intersectionOfFunctions(TypeId here, TypeId there)
 {
+    consumeFuel();
+
     const FunctionType* hftv = get<FunctionType>(here);
     LUAU_ASSERT(hftv);
     const FunctionType* tftv = get<FunctionType>(there);
@@ -2689,7 +3056,10 @@ std::optional<TypeId> Normalizer::intersectionOfFunctions(TypeId here, TypeId th
     }
     else if (hftv->argTypes == tftv->argTypes)
     {
-        std::optional<TypePackId> retTypesOpt = intersectionOfTypePacks(hftv->argTypes, tftv->argTypes);
+        std::optional<TypePackId> retTypesOpt = FFlag::LuauFixNormalizeFunctionIntersections
+                                                    ? intersectionOfTypePacks_INTERNAL(hftv->retTypes, tftv->retTypes)
+                                                    : intersectionOfTypePacks_INTERNAL(hftv->argTypes, tftv->argTypes);
+
         if (!retTypesOpt)
             return std::nullopt;
         argTypes = hftv->argTypes;
@@ -2800,6 +3170,8 @@ std::optional<TypeId> Normalizer::unionSaturatedFunctions(TypeId here, TypeId th
     //   Proc. Principles and practice of declarative programming 2005, pp 198–208
     //   https://doi.org/10.1145/1069774.1069793
 
+    consumeFuel();
+
     const FunctionType* hftv = get<FunctionType>(here);
     if (!hftv)
         return std::nullopt;
@@ -2827,6 +3199,8 @@ std::optional<TypeId> Normalizer::unionSaturatedFunctions(TypeId here, TypeId th
 
 void Normalizer::intersectFunctionsWithFunction(NormalizedFunctionType& heres, TypeId there)
 {
+    consumeFuel();
+
     if (heres.isNever())
         return;
 
@@ -2859,6 +3233,8 @@ void Normalizer::intersectFunctionsWithFunction(NormalizedFunctionType& heres, T
 
 void Normalizer::intersectFunctions(NormalizedFunctionType& heres, const NormalizedFunctionType& theres)
 {
+    consumeFuel();
+
     if (heres.isNever())
         return;
     else if (theres.isNever())
@@ -2877,19 +3253,19 @@ NormalizationResult Normalizer::intersectTyvarsWithTy(
     NormalizedTyvars& here,
     TypeId there,
     SeenTablePropPairs& seenTablePropPairs,
-    Set<TypeId>& seenSetTypes
+    DenseHashSet<TypeId>& seenSetTypes
 )
 {
-    for (auto it = here.begin(); it != here.end();)
+    consumeFuel();
+
+    for (auto& [tyvar, interPtr] : here)
     {
-        NormalizedType& inter = *it->second;
+        NormalizedType& inter = *interPtr;
         NormalizationResult res = intersectNormalWithTy(inter, there, seenTablePropPairs, seenSetTypes);
         if (res != NormalizationResult::True)
             return res;
-        if (isShallowInhabited(inter))
-            ++it;
-        else
-            it = here.erase(it);
+        if (!isShallowInhabited(inter))
+            here.erase(tyvar);
     }
     return NormalizationResult::True;
 }
@@ -2900,6 +3276,8 @@ NormalizationResult Normalizer::intersectNormals(NormalizedType& here, const Nor
     RecursionCounter _rc(&sharedState->counters.recursionCount);
     if (!withinResourceLimits())
         return NormalizationResult::HitLimits;
+
+    consumeFuel();
 
     if (!get<NeverType>(there.tops))
     {
@@ -2912,28 +3290,18 @@ NormalizationResult Normalizer::intersectNormals(NormalizedType& here, const Nor
         return unionNormals(here, there, ignoreSmallerTyvars);
     }
 
-    // Limit based on worst-case expansion of the table/function intersections
-    // This restriction can be relaxed when table intersection simplification is improved
-    if (here.tables.size() * there.tables.size() >= size_t(FInt::LuauNormalizeIntersectionLimit))
-        return NormalizationResult::HitLimits;
-
-    if (here.functions.parts.size() * there.functions.parts.size() >= size_t(FInt::LuauNormalizeIntersectionLimit))
-        return NormalizationResult::HitLimits;
-
-    if (FFlag::LuauNormalizationReorderFreeTypeIntersect)
+    for (auto& [tyvar, inter] : there.tyvars)
     {
-        for (auto& [tyvar, inter] : there.tyvars)
+        int index = tyvarIndex(tyvar);
+        if (ignoreSmallerTyvars < index)
         {
-            int index = tyvarIndex(tyvar);
-            if (ignoreSmallerTyvars < index)
+            auto [found, fresh] = here.tyvars.try_insert(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
+            if (fresh)
             {
-                auto [found, fresh] = here.tyvars.emplace(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
-                if (fresh)
-                {
-                    NormalizationResult res = unionNormals(*found->second, here, index);
-                    if (res != NormalizationResult::True)
-                        return res;
-                }
+                auto newval = found.second.get();
+                NormalizationResult res = unionNormals(*newval, here, index);
+                if (res != NormalizationResult::True)
+                    return res;
             }
         }
     }
@@ -2950,47 +3318,32 @@ NormalizationResult Normalizer::intersectNormals(NormalizedType& here, const Nor
     intersectFunctions(here.functions, there.functions);
     intersectTables(here.tables, there.tables);
 
-    if (!FFlag::LuauNormalizationReorderFreeTypeIntersect)
+    for (auto& [tyvar, interPtr] : here.tyvars)
     {
-        for (auto& [tyvar, inter] : there.tyvars)
-        {
-            int index = tyvarIndex(tyvar);
-            if (ignoreSmallerTyvars < index)
-            {
-                auto [found, fresh] = here.tyvars.emplace(tyvar, std::make_unique<NormalizedType>(NormalizedType{builtinTypes}));
-                if (fresh)
-                {
-                    NormalizationResult res = unionNormals(*found->second, here, index);
-                    if (res != NormalizationResult::True)
-                        return res;
-                }
-            }
-        }
-    }
-
-    for (auto it = here.tyvars.begin(); it != here.tyvars.end();)
-    {
-        TypeId tyvar = it->first;
-        NormalizedType& inter = *it->second;
+        NormalizedType& inter = *interPtr;
         int index = tyvarIndex(tyvar);
         LUAU_ASSERT(ignoreSmallerTyvars < index);
-        auto found = there.tyvars.find(tyvar);
-        if (found == there.tyvars.end())
+
+        if (auto found = there.tyvars.find(tyvar))
+        {
+            NormalizationResult res = intersectNormals(inter, **found, index);
+            if (res != NormalizationResult::True)
+                return res;
+        }
+        else
         {
             NormalizationResult res = intersectNormals(inter, there, index);
             if (res != NormalizationResult::True)
                 return res;
         }
-        else
+
+        if (!isShallowInhabited(inter))
         {
-            NormalizationResult res = intersectNormals(inter, *found->second, index);
-            if (res != NormalizationResult::True)
-                return res;
+            // Erasing `tyvar` leaves our iterator pointing to a value that
+            // is no longer part of the map, but it's OK because we immedately
+            // move to the next element.
+            here.tyvars.erase(tyvar);
         }
-        if (isShallowInhabited(inter))
-            it++;
-        else
-            it = here.tyvars.erase(it);
     }
     return NormalizationResult::True;
 }
@@ -2999,12 +3352,14 @@ NormalizationResult Normalizer::intersectNormalWithTy(
     NormalizedType& here,
     TypeId there,
     SeenTablePropPairs& seenTablePropPairs,
-    Set<TypeId>& seenSetTypes
+    DenseHashSet<TypeId>& seenSetTypes
 )
 {
     RecursionCounter _rc(&sharedState->counters.recursionCount);
     if (!withinResourceLimits())
         return NormalizationResult::HitLimits;
+
+    consumeFuel();
 
     there = follow(there);
 
@@ -3052,7 +3407,7 @@ NormalizationResult Normalizer::intersectNormalWithTy(
 
     NormalizedTyvars tyvars = std::move(here.tyvars);
 
-    if (const FunctionType* utv = get<FunctionType>(there))
+    if (get<FunctionType>(there))
     {
         NormalizedFunctionType functions = std::move(here.functions);
         clearNormal(here);
@@ -3061,12 +3416,23 @@ NormalizationResult Normalizer::intersectNormalWithTy(
     }
     else if (get<TableType>(there) || get<MetatableType>(there))
     {
-        if (useNewLuauSolver() && FFlag::LuauNormalizationIntersectTablesPreservesExternTypes)
+        if (useNewLuauSolver())
         {
             NormalizedExternType externTypes = std::move(here.externTypes);
             TypeIds tables = std::move(here.tables);
             clearNormal(here);
+
+            // We intersect this table against the table part of the
+            // normalized type, which may include the top table type.
             intersectTablesWithTable(tables, there, seenTablePropPairs, seenSetTypes);
+            if (!externTypes.isNever())
+            {
+                // If we have extern types present, intersect this table
+                // as a shape against the extern types of this normalized
+                // type.
+                intersectExternTypesWithShape(externTypes, there);
+            }
+
             here.tables = std::move(tables);
             here.externTypes = std::move(externTypes);
         }
@@ -3080,10 +3446,47 @@ NormalizationResult Normalizer::intersectNormalWithTy(
     }
     else if (get<ExternType>(there))
     {
-        NormalizedExternType nct = std::move(here.externTypes);
-        clearNormal(here);
-        intersectExternTypesWithExternType(nct, there);
-        here.externTypes = std::move(nct);
+        if (useNewLuauSolver())
+        {
+            NormalizedExternType nct = std::move(here.externTypes);
+            TypeIds tables = std::move(here.tables);
+            clearNormal(here);
+            // FIXME CLI-214308: The representation of NormalizedExternType
+            // does not support an intersection like ...
+            //
+            //  ExternType & (Tbl1 | Tbl2 | Tbl3)
+            //
+            // ... however, we can represent ...
+            //
+            //  ExternType & Tbl1
+            //
+            // ... so if the table part of this normalized type has a single
+            // table present, then intersect against *that*.
+            //
+            // In the future, we should allow intersections against more than
+            // one table in a union.
+            if (tables.size() == 0)
+            {
+                intersectExternTypesWithExternType(nct, there);
+                here.externTypes = std::move(nct);
+            }
+            else if (tables.size() == 1)
+            {
+                if (nct.isNever())
+                    nct.pushPair(there, {});
+                else
+                    intersectExternTypesWithExternType(nct, there);
+                intersectExternTypesWithShape(nct, tables.front());
+                here.externTypes = std::move(nct);
+            }
+        }
+        else
+        {
+            NormalizedExternType nct = std::move(here.externTypes);
+            clearNormal(here);
+            intersectExternTypesWithExternType(nct, there);
+            here.externTypes = std::move(nct);
+        }
     }
     else if (get<ErrorType>(there))
     {
@@ -3143,9 +3546,9 @@ NormalizationResult Normalizer::intersectNormalWithTy(
     else if (const NegationType* ntv = get<NegationType>(there))
     {
         TypeId t = follow(ntv->ty);
-        if (const PrimitiveType* ptv = get<PrimitiveType>(t))
+        if (get<PrimitiveType>(t))
             subtractPrimitive(here, ntv->ty);
-        else if (const SingletonType* stv = get<SingletonType>(t))
+        else if (get<SingletonType>(t))
             subtractSingleton(here, follow(ntv->ty));
         else if (get<ExternType>(t))
         {
@@ -3198,10 +3601,24 @@ NormalizationResult Normalizer::intersectNormalWithTy(
             here.tyvars = std::move(tyvars);
             return intersectNormalWithTy(here, nt->ty, seenTablePropPairs, seenSetTypes);
         }
+        else if (auto itv = get<IntersectionType>(t); FFlag::LuauSupportNegationOfIntersectionType && itv)
+        {
+            // ~(A & B & C) => ~A | ~B | ~C
+            NormalizedType thereNorm{builtinTypes};
+            for (auto part : itv)
+            {
+                if (auto res = unionNormalWithNegationTy(thereNorm, part); shouldEarlyExit(res))
+                    return res;
+            }
+
+            if (auto res = intersectNormals(here, thereNorm); shouldEarlyExit(res))
+                return res;
+        }
         else
         {
-            // TODO negated unions, intersections, table, and function.
-            // Report a TypeError for other types.
+            // TODO(CLI-234319): The rest of the types here (explicit tables
+            // and functions) are not negateable, so we probably should claim
+            // normalizing them fails.
             LUAU_ASSERT(!"Unimplemented");
         }
     }
@@ -3245,7 +3662,7 @@ void makeTableShared(TypeId ty, DenseHashSet<TypeId>& seen)
 
 void makeTableShared(TypeId ty)
 {
-    DenseHashSet<TypeId> seen{nullptr};
+    DenseHashSet<TypeId> seen;
     makeTableShared(ty, seen);
 }
 
@@ -3263,7 +3680,19 @@ TypeId Normalizer::typeFromNormal(const NormalizedType& norm)
 
     if (isTop(builtinTypes, norm.externTypes))
     {
-        result.push_back(builtinTypes->externType);
+        if (!norm.externTypes.shapeExtensions.empty())
+        {
+            std::vector<TypeId> intersection;
+            intersection.reserve(norm.externTypes.shapeExtensions.size() + 1);
+            intersection.emplace_back(builtinTypes->externType);
+            for (TypeId shape : norm.externTypes.shapeExtensions)
+                intersection.emplace_back(shape);
+            result.emplace_back(arena->addType(IntersectionType{std::move(intersection)}));
+        }
+        else
+        {
+            result.push_back(builtinTypes->externType);
+        }
     }
     else if (!norm.externTypes.isNever())
     {
@@ -3274,7 +3703,7 @@ TypeId Normalizer::typeFromNormal(const NormalizedType& norm)
         {
             const TypeIds& normNegations = norm.externTypes.externTypes.at(normTy);
 
-            if (normNegations.empty())
+            if (normNegations.empty() && norm.externTypes.shapeExtensions.empty())
             {
                 parts.push_back(normTy);
             }
@@ -3287,6 +3716,11 @@ TypeId Normalizer::typeFromNormal(const NormalizedType& norm)
                 for (TypeId negation : normNegations)
                 {
                     intersection.push_back(arena->addType(NegationType{negation}));
+                }
+
+                for (TypeId shape : norm.externTypes.shapeExtensions)
+                {
+                    intersection.push_back(shape);
                 }
 
                 parts.push_back(arena->addType(IntersectionType{std::move(intersection)}));
@@ -3347,11 +3781,7 @@ TypeId Normalizer::typeFromNormal(const NormalizedType& norm)
     {
         result.reserve(result.size() + norm.tables.size());
         for (auto table : norm.tables)
-        {
-            if (!FFlag::LuauRefineTablesWithReadType)
-                makeTableShared(table);
             result.push_back(table);
-        }
     }
     else
         result.insert(result.end(), norm.tables.begin(), norm.tables.end());
@@ -3361,7 +3791,7 @@ TypeId Normalizer::typeFromNormal(const NormalizedType& norm)
         if (get<NeverType>(intersect->tops))
         {
             TypeId ty = typeFromNormal(*intersect);
-            result.push_back(arena->addType(IntersectionType{{tyvar, ty}}));
+            result.push_back(addIntersection(NotNull{arena}, builtinTypes, {tyvar, ty}));
         }
         else
             result.push_back(tyvar);
@@ -3375,110 +3805,44 @@ TypeId Normalizer::typeFromNormal(const NormalizedType& norm)
         return arena->addType(UnionType{std::move(result)});
 }
 
+bool Normalizer::initializeFuel()
+{
+    if (fuel)
+        return false;
+
+    fuel = FInt::LuauNormalizerInitialFuel;
+    return true;
+}
+
+void Normalizer::clearFuel()
+{
+    fuel = std::nullopt;
+}
+
+void Normalizer::consumeFuel()
+{
+    if (fuel)
+    {
+        (*fuel)--;
+        if (fuel <= 0)
+            throw NormalizerHitLimits();
+    }
+}
+
 bool isSubtype(
     TypeId subTy,
     TypeId superTy,
-    NotNull<Scope> scope,
+    NotNull<TypeArena> arena,
     NotNull<BuiltinTypes> builtinTypes,
-    NotNull<Simplifier> simplifier,
-    InternalErrorReporter& ice,
-    SolverMode solverMode
+    NotNull<Scope> scope,
+    NotNull<Normalizer> normalizer,
+    NotNull<TypeFunctionRuntime> typeFunctionRuntime,
+    NotNull<InternalErrorReporter> reporter
 )
 {
-    UnifierSharedState sharedState{&ice};
-    TypeArena arena;
-    TypeCheckLimits limits;
-    TypeFunctionRuntime typeFunctionRuntime{
-        NotNull{&ice}, NotNull{&limits}
-    }; // TODO: maybe subtyping checks should not invoke user-defined type function runtime
-
-    if (FFlag::LuauUseWorkspacePropToChooseSolver)
-    {
-        Normalizer normalizer{&arena, builtinTypes, NotNull{&sharedState}, solverMode};
-        if (solverMode == SolverMode::New)
-        {
-            Subtyping subtyping{builtinTypes, NotNull{&arena}, simplifier, NotNull{&normalizer}, NotNull{&typeFunctionRuntime}, NotNull{&ice}};
-
-            return subtyping.isSubtype(subTy, superTy, scope).isSubtype;
-        }
-        else
-        {
-            Unifier u{NotNull{&normalizer}, scope, Location{}, Covariant};
-
-            u.tryUnify(subTy, superTy);
-            return !u.failure;
-        }
-    }
-    else
-    {
-        Normalizer normalizer{&arena, builtinTypes, NotNull{&sharedState}, FFlag::LuauSolverV2 ? SolverMode::New : SolverMode::Old};
-        if (FFlag::LuauSolverV2)
-        {
-            Subtyping subtyping{builtinTypes, NotNull{&arena}, simplifier, NotNull{&normalizer}, NotNull{&typeFunctionRuntime}, NotNull{&ice}};
-
-            return subtyping.isSubtype(subTy, superTy, scope).isSubtype;
-        }
-        else
-        {
-            Unifier u{NotNull{&normalizer}, scope, Location{}, Covariant};
-
-            u.tryUnify(subTy, superTy);
-            return !u.failure;
-        }
-    }
+    Subtyping subtyping{builtinTypes, arena, normalizer, typeFunctionRuntime, reporter};
+    return subtyping.isSubtype(subTy, superTy, scope).isSubtype;
 }
 
-bool isSubtype(
-    TypePackId subPack,
-    TypePackId superPack,
-    NotNull<Scope> scope,
-    NotNull<BuiltinTypes> builtinTypes,
-    NotNull<Simplifier> simplifier,
-    InternalErrorReporter& ice,
-    SolverMode solverMode
-)
-{
-    UnifierSharedState sharedState{&ice};
-    TypeArena arena;
-    TypeCheckLimits limits;
-    TypeFunctionRuntime typeFunctionRuntime{
-        NotNull{&ice}, NotNull{&limits}
-    }; // TODO: maybe subtyping checks should not invoke user-defined type function runtime
-
-    if (FFlag::LuauUseWorkspacePropToChooseSolver)
-    {
-        Normalizer normalizer{&arena, builtinTypes, NotNull{&sharedState}, solverMode};
-        if (solverMode == SolverMode::New)
-        {
-            Subtyping subtyping{builtinTypes, NotNull{&arena}, simplifier, NotNull{&normalizer}, NotNull{&typeFunctionRuntime}, NotNull{&ice}};
-
-            return subtyping.isSubtype(subPack, superPack, scope).isSubtype;
-        }
-        else
-        {
-            Unifier u{NotNull{&normalizer}, scope, Location{}, Covariant};
-
-            u.tryUnify(subPack, superPack);
-            return !u.failure;
-        }
-    }
-    else
-    {
-        Normalizer normalizer{&arena, builtinTypes, NotNull{&sharedState}, FFlag::LuauSolverV2 ? SolverMode::New : SolverMode::Old};
-        if (FFlag::LuauSolverV2)
-        {
-            Subtyping subtyping{builtinTypes, NotNull{&arena}, simplifier, NotNull{&normalizer}, NotNull{&typeFunctionRuntime}, NotNull{&ice}};
-
-            return subtyping.isSubtype(subPack, superPack, scope).isSubtype;
-        }
-        else
-        {
-            Unifier u{NotNull{&normalizer}, scope, Location{}, Covariant};
-
-            u.tryUnify(subPack, superPack);
-            return !u.failure;
-        }
-    }
-}
 
 } // namespace Luau

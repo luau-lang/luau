@@ -11,7 +11,8 @@ namespace Luau
 
 std::ostream& operator<<(std::ostream& stream, const Position& position)
 {
-    return stream << "{ line = " << position.line << ", col = " << position.column << " }";
+    // We add one so that the numbers we display match what people see in their text editors.
+    return stream << "{ line = " << (position.line + 1) << ", col = " << (position.column + 1) << " }";
 }
 
 std::ostream& operator<<(std::ostream& stream, const Location& location)
@@ -25,6 +26,22 @@ std::ostream& operator<<(std::ostream& stream, const AstName& name)
         return stream << name.value;
     else
         return stream << "<empty>";
+}
+
+static std::ostream& operator<<(std::ostream& stream, InvalidClassExtension::Context ctx)
+{
+    switch (ctx)
+    {
+    case InvalidClassExtension::ClassIsNotOpen:
+        return stream << "ClassIsNotOpen";
+    case InvalidClassExtension::NotAClass:
+        return stream << "NotAClass";
+    case InvalidClassExtension::BaseIsClassInstance:
+        return stream << "BaseIsClassInstance";
+    default:
+        LUAU_ASSERT(0);
+        return stream << "???";
+    }
 }
 
 template<typename T>
@@ -43,6 +60,8 @@ static void errorToString(std::ostream& stream, const T& err)
         stream << "NotATable { " << toString(err.ty) << " }";
     else if constexpr (std::is_same_v<T, CannotExtendTable>)
         stream << "CannotExtendTable { " << toString(err.tableType) << ", context " << err.context << ", prop \"" << err.prop << "\" }";
+    else if constexpr (std::is_same_v<T, CannotCompareUnrelatedTypes>)
+        stream << "CannotCompareUnrelatedTypes { " << toString(err.left) << ", " << toString(err.right) << ", op '" << toString(err.op) << "' }";
     else if constexpr (std::is_same_v<T, OnlyTablesCanHaveMethods>)
         stream << "OnlyTablesCanHaveMethods { " << toString(err.tableType) << " }";
     else if constexpr (std::is_same_v<T, DuplicateTypeDefinition>)
@@ -142,6 +161,9 @@ static void errorToString(std::ostream& stream, const T& err)
 
         stream << "}";
     }
+    else if constexpr (std::is_same_v<T, CyclicModuleTopLevelAccess>)
+        stream << "CyclicModuleTopLevelAccess { cyclicModuleName = " << err.cyclicModuleName << ", localName = " << err.localName
+               << ", propName = " << err.propName << " }";
     else if constexpr (std::is_same_v<T, IllegalRequire>)
         stream << "IllegalRequire { " << err.moduleName << ", reason = " << err.reason << " }";
     else if constexpr (std::is_same_v<T, FunctionExitsWithoutReturning>)
@@ -206,8 +228,8 @@ static void errorToString(std::ostream& stream, const T& err)
         for (auto [s, t] : err.recommendedArgs)
             recArgs += " " + s + ": " + toString(t);
         recArgs += " ]";
-        stream << "ExplicitFunctionAnnotationRecommended { recommmendedReturn = '" + toString(err.recommendedReturn) +
-                      "', recommmendedArgs = " + recArgs + "}";
+        stream << "ExplicitFunctionAnnotationRecommended { recommendedReturn = '" + toString(err.recommendedReturn) +
+                      "', recommendedArgs = " + recArgs + "}";
     }
     else if constexpr (std::is_same_v<T, UninhabitedTypePackFunction>)
         stream << "UninhabitedTypePackFunction { " << toString(err.tp) << " }";
@@ -232,6 +254,8 @@ static void errorToString(std::ostream& stream, const T& err)
         stream << "UnexpectedTypePackInSubtyping {  tp = '" + toString(err.tp) + "' }";
     else if constexpr (std::is_same_v<T, UserDefinedTypeFunctionError>)
         stream << "UserDefinedTypeFunctionError { " << err.message << " }";
+    else if constexpr (std::is_same_v<T, BuiltInTypeFunctionError>)
+        stream << "BuiltInTypeFunctionError { " << toString(err.error) << " }";
     else if constexpr (std::is_same_v<T, ReservedIdentifier>)
         stream << "ReservedIdentifier { " << err.name << " }";
     else if constexpr (std::is_same_v<T, CannotAssignToNever>)
@@ -267,6 +291,77 @@ static void errorToString(std::ostream& stream, const T& err)
     }
     else if constexpr (std::is_same_v<T, MultipleNonviableOverloads>)
         stream << "MultipleNonviableOverloads { attemptedArgCount = " << err.attemptedArgCount << " }";
+    else if constexpr (std::is_same_v<T, RecursiveRestraintViolation>)
+        stream << "RecursiveRestraintViolation";
+    else if constexpr (std::is_same_v<T, GenericBoundsMismatch>)
+    {
+        stream << "GenericBoundsMismatch { genericName = " << std::string{err.genericName} << ", lowerBounds = [";
+        for (size_t i = 0; i < err.lowerBounds.size(); ++i)
+        {
+            if (i > 0)
+                stream << ", ";
+            stream << toString(err.lowerBounds[i]);
+        }
+        stream << "], upperBounds = [";
+        for (size_t i = 0; i < err.upperBounds.size(); ++i)
+        {
+            if (i > 0)
+                stream << ", ";
+            stream << toString(err.upperBounds[i]);
+        }
+        stream << "] }";
+    }
+    else if constexpr (std::is_same_v<T, InstantiateGenericsOnNonFunction>)
+        stream << "InstantiateGenericsOnNonFunctionInstantiateGenericsOnNonFunction { interestingEdgeCase = " << err.interestingEdgeCase << " }";
+    else if constexpr (std::is_same_v<T, TypeInstantiationCountMismatch>)
+        stream << "TypeInstantiationCountMismatch { functionName = " << err.functionName.value_or("<unknown>")
+               << ", functionType = " << toString(err.functionType) << ", providedTypes = " << err.providedTypes
+               << ", maximumTypes = " << err.maximumTypes << ", providedTypePacks = " << err.providedTypePacks
+               << ", maximumTypePacks = " << err.maximumTypePacks << " }";
+    else if constexpr (std::is_same_v<T, UnappliedTypeFunction>)
+        stream << "UnappliedTypeFunction {}";
+    else if constexpr (std::is_same_v<T, AmbiguousFunctionCall>)
+        stream << "AmbiguousFunctionCall { " << toString(err.function) << ", " << toString(err.arguments) << " }";
+    else if constexpr (std::is_same_v<T, UninitializedFieldAccess>)
+        stream << "UninitializedFieldAccess { " << (err.fieldName ? *err.fieldName : "self") << " }";
+    else if constexpr (std::is_same_v<T, ConstructorsShouldNotReturnAnything>)
+        stream << "ConstructorsShouldNotReturnAnything {}";
+    else if constexpr (std::is_same_v<T, InvalidClassExtension>)
+        stream << "InvalidExtension { ctx = " << err.context << ", ty = " << toString(err.baseClass) << " }";
+    else if constexpr (std::is_same_v<T, IncompatibleClassMethodOverride>)
+        stream << "IncompatibleClassMethodOverride { method = " << err.method << ", className = " << err.className
+               << ", superName = " << err.superName << " }";
+    else if constexpr (std::is_same_v<T, IllegalClassPropertyOverride>)
+        stream << "IllegalClassPropertyOverride { property = " << err.property << ", className = " << err.className
+               << ", superName = " << err.superName << " }";
+    else if constexpr (std::is_same_v<T, MissingConstructor>)
+        stream << "MissingConstructor { className = " << err.className << ", superName = " << err.superName
+               << ", neededForPrivateProps = " << err.neededForPrivateProps << "}";
+    else if constexpr (std::is_same_v<T, NotIterable>)
+        stream << "NotIterable { " << toString(err.ty) << " }";
+    else if constexpr (std::is_same_v<T, IllegalPrivateAccess>)
+    {
+        stream << "IllegalPrivateAccess { className = " << err.className << ", propName = " << err.propName << ", reasoning = ";
+        switch (err.reasoning)
+        {
+        case IllegalPrivateAccess::Reasoning::UnknownProp:
+            stream << "UnknownProp";
+            break;
+        case IllegalPrivateAccess::Reasoning::NonMethodContext:
+            stream << "NonMethodContext";
+            break;
+        case IllegalPrivateAccess::Reasoning::NotAClass:
+            stream << "NotAClass";
+            break;
+        case IllegalPrivateAccess::Reasoning::UnknownPropOnClass:
+            stream << "UnknownPropOnClass";
+            break;
+        case IllegalPrivateAccess::Reasoning::UnknownPropOnInstance:
+            stream << "UnknownPropOnInstance";
+            break;
+        }
+        stream << "}";
+    }
     else
         static_assert(always_false_v<T>, "Non-exhaustive type switch");
 }
@@ -277,8 +372,26 @@ std::ostream& operator<<(std::ostream& stream, const CannotAssignToNever::Reason
     {
     case CannotAssignToNever::Reason::PropertyNarrowed:
         return stream << "PropertyNarrowed";
+    case Luau::CannotAssignToNever::Reason::IndexerNarrowed:
+        return stream << "IndexerNarrowed";
     default:
         return stream << "UnknownReason";
+    }
+}
+
+std::ostream& operator<<(std::ostream& stream, const InstantiateGenericsOnNonFunction::InterestingEdgeCase& edgeCase)
+{
+    switch (edgeCase)
+    {
+    case InstantiateGenericsOnNonFunction::InterestingEdgeCase::None:
+        return stream << "None";
+    case InstantiateGenericsOnNonFunction::InterestingEdgeCase::MetatableCall:
+        return stream << "MetatableCall";
+    case InstantiateGenericsOnNonFunction::InterestingEdgeCase::Intersection:
+        return stream << "Intersection";
+    default:
+        LUAU_ASSERT(false);
+        return stream << "Unknown";
     }
 }
 

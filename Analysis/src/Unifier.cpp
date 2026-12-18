@@ -6,7 +6,6 @@
 #include "Luau/RecursionCounter.h"
 #include "Luau/Scope.h"
 #include "Luau/StringUtils.h"
-#include "Luau/TimeTrace.h"
 #include "Luau/ToString.h"
 #include "Luau/TypePack.h"
 #include "Luau/TypeUtils.h"
@@ -16,12 +15,9 @@
 #include <algorithm>
 
 LUAU_FASTINT(LuauTypeInferTypePackLoopLimit)
-LUAU_FASTFLAG(LuauErrorRecoveryType)
 LUAU_FASTFLAGVARIABLE(LuauInstantiateInSubtyping)
-LUAU_FASTFLAGVARIABLE(LuauTransitiveSubtyping)
-LUAU_FASTFLAG(LuauSolverV2)
 LUAU_FASTFLAGVARIABLE(LuauFixIndexerSubtypingOrdering)
-LUAU_FASTFLAGVARIABLE(LuauUnifierRecursionOnRestart)
+LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 
 namespace Luau
 {
@@ -33,7 +29,7 @@ struct PromoteTypeLevels final : TypeOnceVisitor
     TypeLevel minLevel;
 
     PromoteTypeLevels(TxnLog& log, const TypeArena* typeArena, TypeLevel minLevel)
-        : TypeOnceVisitor("PromoteTypeLevels")
+        : TypeOnceVisitor("PromoteTypeLevels", /* skipBoundTypes */ false)
         , log(log)
         , typeArena(typeArena)
         , minLevel(minLevel)
@@ -146,7 +142,7 @@ void promoteTypeLevels(TxnLog& log, const TypeArena* typeArena, TypeLevel minLev
 struct SkipCacheForType final : TypeOnceVisitor
 {
     SkipCacheForType(const DenseHashMap<TypeId, bool>& skipCacheForType, const TypeArena* typeArena)
-        : TypeOnceVisitor("SkipCacheForType")
+        : TypeOnceVisitor("SkipCacheForType", /* skipBoundTypes */ false)
         , skipCacheForType(skipCacheForType)
         , typeArena(typeArena)
     {
@@ -506,49 +502,6 @@ void Unifier::tryUnify_(TypeId subTy, TypeId superTy, bool isFunctionCall, bool 
         }
 
         return;
-    }
-
-    if (hideousFixMeGenericsAreActuallyFree)
-    {
-        auto superGeneric = log.getMutable<GenericType>(superTy);
-        auto subGeneric = log.getMutable<GenericType>(subTy);
-
-        if (superGeneric && subGeneric && subsumes(superGeneric, subGeneric))
-        {
-            if (!occursCheck(subTy, superTy, /* reversed = */ false))
-                log.replace(subTy, BoundType(superTy));
-
-            return;
-        }
-        else if (superGeneric && subGeneric)
-        {
-            if (!occursCheck(superTy, subTy, /* reversed = */ true))
-                log.replace(superTy, BoundType(subTy));
-
-            return;
-        }
-        else if (superGeneric)
-        {
-            if (!occursCheck(superTy, subTy, /* reversed = */ true))
-            {
-                Widen widen{types, builtinTypes};
-                log.replace(superTy, BoundType(widen(subTy)));
-            }
-
-            return;
-        }
-        else if (subGeneric)
-        {
-            // Normally, if the subtype is free, it should not be bound to any, unknown, or error types.
-            // But for bug compatibility, we'll only apply this rule to unknown. Doing this will silence cascading type errors.
-            if (log.get<UnknownType>(superTy))
-                return;
-
-            if (!occursCheck(subTy, superTy, /* reversed = */ false))
-                log.replace(subTy, BoundType(superTy));
-
-            return;
-        }
     }
 
     if (log.get<AnyType>(superTy))
@@ -1002,7 +955,7 @@ void Unifier::tryUnifyIntersectionWithType(TypeId subTy, const IntersectionType*
         innerState->tryUnify_(type, superTy, isFunctionCall);
 
         // TODO: This sets errorSuppressed to true if any of the parts is error-suppressing,
-        // in paricular any & T is error-suppressing. Really, errorSuppressed should be true if
+        // in particular any & T is error-suppressing. Really, errorSuppressed should be true if
         // all of the parts are error-suppressing, but that fails to typecheck lua-apps.
         if (innerState->errors.empty())
         {
@@ -1194,11 +1147,10 @@ void Unifier::tryUnifyNormalizedTypes(
 
     for (auto& [tyvar, subIntersect] : subNorm.tyvars)
     {
-        auto found = superNorm.tyvars.find(tyvar);
-        if (found == superNorm.tyvars.end())
-            tryUnifyNormalizedTypes(subTy, superTy, *subIntersect, superNorm, reason, error);
+        if (const auto* found = superNorm.tyvars.find(tyvar))
+            tryUnifyNormalizedTypes(subTy, superTy, *subIntersect, **found, reason, error);
         else
-            tryUnifyNormalizedTypes(subTy, superTy, *subIntersect, *found->second, reason, error);
+            tryUnifyNormalizedTypes(subTy, superTy, *subIntersect, superNorm, reason, error);
         if (!errors.empty())
             return;
     }
@@ -1495,7 +1447,7 @@ void Unifier::tryUnify_(TypePackId subTp, TypePackId superTp, bool isFunctionCal
     else if (isBlocked(log, superTp))
         blockedTypePacks.push_back(superTp);
 
-    if (auto superFree = log.getMutable<FreeTypePack>(superTp))
+    if (log.getMutable<FreeTypePack>(superTp))
     {
         if (!occursCheck(superTp, subTp, /* reversed = */ true))
         {
@@ -1503,22 +1455,7 @@ void Unifier::tryUnify_(TypePackId subTp, TypePackId superTp, bool isFunctionCal
             log.replace(superTp, Unifiable::Bound<TypePackId>(widen(subTp)));
         }
     }
-    else if (auto subFree = log.getMutable<FreeTypePack>(subTp))
-    {
-        if (!occursCheck(subTp, superTp, /* reversed = */ false))
-        {
-            log.replace(subTp, Unifiable::Bound<TypePackId>(superTp));
-        }
-    }
-    else if (hideousFixMeGenericsAreActuallyFree && log.getMutable<GenericTypePack>(superTp))
-    {
-        if (!occursCheck(superTp, subTp, /* reversed = */ true))
-        {
-            Widen widen{types, builtinTypes};
-            log.replace(superTp, Unifiable::Bound<TypePackId>(widen(subTp)));
-        }
-    }
-    else if (hideousFixMeGenericsAreActuallyFree && log.getMutable<GenericTypePack>(subTp))
+    else if (log.getMutable<FreeTypePack>(subTp))
     {
         if (!occursCheck(subTp, superTp, /* reversed = */ false))
         {
@@ -1554,10 +1491,7 @@ void Unifier::tryUnify_(TypePackId subTp, TypePackId superTp, bool isFunctionCal
 
         auto mkFreshType = [this](Scope* scope, TypeLevel level)
         {
-            if (FFlag::LuauSolverV2)
-                return freshType(NotNull{types}, builtinTypes, scope);
-            else
-                return types->freshType(builtinTypes, scope, level);
+            return freshType(NotNull{types}, builtinTypes, scope);
         };
 
         const TypePackId emptyTp = types->addTypePack(TypePack{{}, std::nullopt});
@@ -2029,18 +1963,7 @@ void Unifier::tryUnifyTables(TypeId subTy, TypeId superTy, bool isIntersection, 
 
         // If one of the types stopped being a table altogether, we need to restart from the top
         if ((superTy != superTyNew || activeSubTy != subTyNew) && errors.empty())
-        {
-            if (FFlag::LuauUnifierRecursionOnRestart)
-            {
-                RecursionLimiter _ra("Unifier::tryUnifyTables", &sharedState.counters.recursionCount, sharedState.counters.recursionLimit);
-                tryUnify(subTy, superTy, false, isIntersection);
-                return;
-            }
-            else
-            {
-                return tryUnify(subTy, superTy, false, isIntersection);
-            }
-        }
+            return tryUnify(subTy, superTy, false, isIntersection);
 
         // Otherwise, restart only the table unification
         TableType* newSuperTable = log.getMutable<TableType>(superTyNew);
@@ -2119,18 +2042,7 @@ void Unifier::tryUnifyTables(TypeId subTy, TypeId superTy, bool isIntersection, 
 
         // If one of the types stopped being a table altogether, we need to restart from the top
         if ((superTy != superTyNew || activeSubTy != subTyNew) && errors.empty())
-        {
-            if (FFlag::LuauUnifierRecursionOnRestart)
-            {
-                RecursionLimiter _ra("Unifier::tryUnifyTables", &sharedState.counters.recursionCount, sharedState.counters.recursionLimit);
-                tryUnify(subTy, superTy, false, isIntersection);
-                return;
-            }
-            else
-            {
-                return tryUnify(subTy, superTy, false, isIntersection);
-            }
-        }
+            return tryUnify(subTy, superTy, false, isIntersection);
 
         // Recursive unification can change the txn log, and invalidate the old
         // table. If we detect that this has happened, we start over, with the updated
@@ -2253,7 +2165,7 @@ void Unifier::tryUnifyScalarShape(TypeId subTy, TypeId superTy, bool reversed)
 
     auto fail = [&](std::optional<TypeError> e)
     {
-        std::string reason = "The former's metatable does not satisfy the requirements.";
+        std::string reason = "The given type's metatable does not satisfy the requirements.";
         if (e)
             reportError(location, TypeMismatch{osuperTy, osubTy, std::move(reason), std::move(e), mismatchContext()});
         else
@@ -2275,7 +2187,7 @@ void Unifier::tryUnifyScalarShape(TypeId subTy, TypeId superTy, bool reversed)
             child->tryUnify_(ty, superTy);
 
             // To perform subtype <: free table unification, we have tried to unify (subtype's metatable) <: free table
-            // There is a chance that it was unified with the origial subtype, but then, (subtype's metatable) <: subtype could've failed
+            // There is a chance that it was unified with the original subtype, but then, (subtype's metatable) <: subtype could've failed
             // Here we check if we have a new supertype instead of the original free table and try original subtype <: new supertype check
             TypeId newSuperTy = child->log.follow(superTy);
 
@@ -2483,11 +2395,18 @@ void Unifier::tryUnifyNegations(TypeId subTy, TypeId superTy)
     if (!subNorm || !superNorm)
         return reportError(location, NormalizationTooComplex{});
 
-    // T </: ~U iff T <: U
-    std::unique_ptr<Unifier> state = makeChildUnifier();
-    state->tryUnifyNormalizedTypes(subTy, superTy, *subNorm, *superNorm, "");
-    if (state->errors.empty())
-        reportError(location, TypeMismatch{superTy, subTy, mismatchContext()});
+    if (FFlag::LuauRefactorStringSemanticSubtyping)
+    {
+        tryUnifyNormalizedTypes(subTy, superTy, *subNorm, *superNorm, "");
+    }
+    else
+    {
+        // T </: ~U iff T <: U
+        std::unique_ptr<Unifier> state = makeChildUnifier();
+        state->tryUnifyNormalizedTypes(subTy, superTy, *subNorm, *superNorm, "");
+        if (state->errors.empty())
+            reportError(location, TypeMismatch{superTy, subTy, mismatchContext()});
+    }
 }
 
 static void queueTypePack(std::vector<TypeId>& queue, DenseHashSet<TypePackId>& seenTypePacks, Unifier& state, TypePackId a, TypePackId anyTypePack)
@@ -2557,12 +2476,7 @@ void Unifier::tryUnifyVariadics(TypePackId subTp, TypePackId superTp, bool rever
                 tryUnify_(vtp->ty, variadicTy);
             }
             else if (get<GenericTypePack>(tail))
-            {
-                if (!hideousFixMeGenericsAreActuallyFree)
-                    reportError(location, GenericError{"Cannot unify variadic and generic packs"});
-                else
-                    log.replace(tail, BoundTypePack{superTp});
-            }
+                reportError(location, GenericError{"Cannot unify variadic and generic packs"});
             else if (get<ErrorTypePack>(tail))
             {
                 // Nothing to do here.
@@ -2683,7 +2597,7 @@ void Unifier::tryUnifyWithAny(TypePackId subTy, TypePackId anyTp)
 
 std::optional<TypeId> Unifier::findTablePropertyRespectingMeta(TypeId lhsType, Name name)
 {
-    return Luau::findTablePropertyRespectingMeta(builtinTypes, errors, lhsType, name, location);
+    return Luau::findTablePropertyRespectingMeta(builtinTypes, errors, lhsType, name, location, /* useNewSolver */ false);
 }
 
 TxnLog Unifier::combineLogsIntoUnion(std::vector<TxnLog> logs)
@@ -2755,13 +2669,13 @@ bool Unifier::occursCheck(DenseHashSet<TypeId>& seen, TypeId needle, TypeId hays
     if (log.getMutable<ErrorType>(needle))
         return false;
 
-    if (!log.getMutable<FreeType>(needle) && !(hideousFixMeGenericsAreActuallyFree && log.is<GenericType>(needle)))
+    if (!log.getMutable<FreeType>(needle))
         ice("Expected needle to be free");
 
     if (needle == haystack)
         return true;
 
-    if (log.getMutable<FreeType>(haystack) || (hideousFixMeGenericsAreActuallyFree && log.is<GenericType>(haystack)))
+    if (log.getMutable<FreeType>(haystack))
         return false;
     else if (auto a = log.getMutable<UnionType>(haystack))
     {
@@ -2805,7 +2719,7 @@ bool Unifier::occursCheck(DenseHashSet<TypePackId>& seen, TypePackId needle, Typ
     if (log.getMutable<ErrorTypePack>(needle))
         return false;
 
-    if (!log.getMutable<FreeTypePack>(needle) && !(hideousFixMeGenericsAreActuallyFree && log.is<GenericTypePack>(needle)))
+    if (!log.getMutable<FreeTypePack>(needle))
         ice("Expected needle pack to be free");
 
     RecursionLimiter _ra("Unifier::occursCheck", &sharedState.counters.recursionCount, sharedState.counters.recursionLimit);
@@ -2870,10 +2784,12 @@ void Unifier::checkChildUnifierTypeMismatch(const ErrorVec& innerErrors, const s
     if (auto e = hasUnificationTooComplex(innerErrors))
         reportError(*e);
     else if (!innerErrors.empty())
-        reportError(TypeError{
-            location,
-            TypeMismatch{wantedType, givenType, format("Property '%s' is not compatible.", prop.c_str()), innerErrors.front(), mismatchContext()}
-        });
+        reportError(
+            TypeError{
+                location,
+                TypeMismatch{wantedType, givenType, format("Property '%s' is not compatible.", prop.c_str()), innerErrors.front(), mismatchContext()}
+            }
+        );
 }
 
 void Unifier::ice(const std::string& message, const Location& location)

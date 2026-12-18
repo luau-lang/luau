@@ -8,6 +8,33 @@ namespace Luau
 
 int gCstRttiIndex = 0;
 
+CstAttr::CstAttr(bool hasAt)
+    : CstNode(CstClassIndex())
+    , hasAt(hasAt)
+{
+}
+
+CstParametrizedAttr::CstParametrizedAttr(Position openParenPosition, Position closeParenPosition, AstArray<Position> argsCommaPositions)
+    : CstNode(CstClassIndex())
+    , openParenPosition(openParenPosition)
+    , closeParenPosition(closeParenPosition)
+    , argsCommaPositions(argsCommaPositions)
+{
+}
+
+CstAttrList::CstAttrList(Position atBracketPosition, Position closeBracketPosition, AstArray<Position> commaPositions)
+    : atBracketPosition(atBracketPosition)
+    , closeBracketPosition(closeBracketPosition)
+    , commaPositions(commaPositions)
+{
+}
+
+CstExprGroup::CstExprGroup(Position closePosition)
+    : CstNode(CstClassIndex())
+    , closePosition(closePosition)
+{
+}
+
 CstExprConstantNumber::CstExprConstantNumber(const AstArray<char>& value)
     : CstNode(CstClassIndex())
     , value(value)
@@ -23,7 +50,7 @@ CstExprConstantString::CstExprConstantString(AstArray<char> sourceString, QuoteS
     LUAU_ASSERT(blockDepth == 0 || quoteStyle == QuoteStyle::QuotedRaw);
 }
 
-CstExprCall::CstExprCall(std::optional<Position> openParens, std::optional<Position> closeParens, AstArray<Position> commaPositions)
+CstExprCall::CstExprCall(Position openParens, Position closeParens, AstArray<Position> commaPositions)
     : CstNode(CstClassIndex())
     , openParens(openParens)
     , closeParens(closeParens)
@@ -61,11 +88,12 @@ CstExprTypeAssertion::CstExprTypeAssertion(Position opPosition)
 {
 }
 
-CstExprIfElse::CstExprIfElse(Position thenPosition, Position elsePosition, bool isElseIf)
+CstExprIfElse::CstExprIfElse(Position thenPosition, Position elsePosition, bool isElseIf, Position annotationColonPosition)
     : CstNode(CstClassIndex())
     , thenPosition(thenPosition)
     , elsePosition(elsePosition)
     , isElseIf(isElseIf)
+    , annotationColonPosition(annotationColonPosition)
 {
 }
 
@@ -76,8 +104,15 @@ CstExprInterpString::CstExprInterpString(AstArray<AstArray<char>> sourceStrings,
 {
 }
 
-CstStatDo::CstStatDo(Position endPosition)
+CstExprExplicitTypeInstantiation::CstExprExplicitTypeInstantiation(CstTypeInstantiation instantiation)
     : CstNode(CstClassIndex())
+    , instantiation(instantiation)
+{
+}
+
+CstStatDo::CstStatDo(Position statsStartPosition, Position endPosition)
+    : CstNode(CstClassIndex())
+    , statsStartPosition(statsStartPosition)
     , endPosition(endPosition)
 {
 }
@@ -106,12 +141,7 @@ CstStatLocal::CstStatLocal(
 {
 }
 
-CstStatFor::CstStatFor(
-    Position annotationColonPosition,
-    Position equalsPosition,
-    Position endCommaPosition,
-    std::optional<Position> stepCommaPosition
-)
+CstStatFor::CstStatFor(Position annotationColonPosition, Position equalsPosition, Position endCommaPosition, Position stepCommaPosition)
     : CstNode(CstClassIndex())
     , annotationColonPosition(annotationColonPosition)
     , equalsPosition(equalsPosition)
@@ -132,6 +162,18 @@ CstStatForIn::CstStatForIn(
 {
 }
 
+CstStatIf::CstStatIf(Position annotationColonPosition)
+    : CstNode(CstClassIndex())
+    , annotationColonPosition(annotationColonPosition)
+{
+}
+
+CstStatWhile::CstStatWhile(Position annotationColonPosition)
+    : CstNode(CstClassIndex())
+    , annotationColonPosition(annotationColonPosition)
+{
+}
+
 CstStatAssign::CstStatAssign(AstArray<Position> varsCommaPositions, Position equalsPosition, AstArray<Position> valuesCommaPositions)
     : CstNode(CstClassIndex())
     , varsCommaPositions(varsCommaPositions)
@@ -148,24 +190,41 @@ CstStatCompoundAssign::CstStatCompoundAssign(Position opPosition)
 
 CstStatFunction::CstStatFunction(Position functionKeywordPosition)
     : CstNode(CstClassIndex())
+    , attrLists({})
+    , functionKeywordPosition(functionKeywordPosition)
+{
+}
+
+CstStatFunction::CstStatFunction(AstArray<CstAttrList*> attrLists, Position functionKeywordPosition)
+    : CstNode(CstClassIndex())
+    , attrLists(attrLists)
     , functionKeywordPosition(functionKeywordPosition)
 {
 }
 
 CstStatLocalFunction::CstStatLocalFunction(Position localKeywordPosition, Position functionKeywordPosition)
     : CstNode(CstClassIndex())
+    , attrLists({})
     , localKeywordPosition(localKeywordPosition)
     , functionKeywordPosition(functionKeywordPosition)
 {
 }
 
-CstGenericType::CstGenericType(std::optional<Position> defaultEqualsPosition)
+CstStatLocalFunction::CstStatLocalFunction(AstArray<CstAttrList*> attrLists, Position localKeywordPosition, Position functionKeywordPosition)
+    : CstNode(CstClassIndex())
+    , attrLists(attrLists)
+    , localKeywordPosition(localKeywordPosition)
+    , functionKeywordPosition(functionKeywordPosition)
+{
+}
+
+CstGenericType::CstGenericType(Position defaultEqualsPosition)
     : CstNode(CstClassIndex())
     , defaultEqualsPosition(defaultEqualsPosition)
 {
 }
 
-CstGenericTypePack::CstGenericTypePack(Position ellipsisPosition, std::optional<Position> defaultEqualsPosition)
+CstGenericTypePack::CstGenericTypePack(Position ellipsisPosition, Position defaultEqualsPosition)
     : CstNode(CstClassIndex())
     , ellipsisPosition(ellipsisPosition)
     , defaultEqualsPosition(defaultEqualsPosition)
@@ -196,7 +255,7 @@ CstStatTypeFunction::CstStatTypeFunction(Position typeKeywordPosition, Position 
 }
 
 CstTypeReference::CstTypeReference(
-    std::optional<Position> prefixPointPosition,
+    Position prefixPointPosition,
     Position openParametersPosition,
     AstArray<Position> parametersCommaPositions,
     Position closeParametersPosition
@@ -221,7 +280,7 @@ CstTypeFunction::CstTypeFunction(
     AstArray<Position> genericsCommaPositions,
     Position closeGenericsPosition,
     Position openArgsPosition,
-    AstArray<std::optional<Position>> argumentNameColonPositions,
+    AstArray<Position> argumentNameColonPositions,
     AstArray<Position> argumentsCommaPositions,
     Position closeArgsPosition,
     Position returnArrowPosition
@@ -245,14 +304,14 @@ CstTypeTypeof::CstTypeTypeof(Position openPosition, Position closePosition)
 {
 }
 
-CstTypeUnion::CstTypeUnion(std::optional<Position> leadingPosition, AstArray<Position> separatorPositions)
+CstTypeUnion::CstTypeUnion(Position leadingPosition, AstArray<Position> separatorPositions)
     : CstNode(CstClassIndex())
     , leadingPosition(leadingPosition)
     , separatorPositions(separatorPositions)
 {
 }
 
-CstTypeIntersection::CstTypeIntersection(std::optional<Position> leadingPosition, AstArray<Position> separatorPositions)
+CstTypeIntersection::CstTypeIntersection(Position leadingPosition, AstArray<Position> separatorPositions)
     : CstNode(CstClassIndex())
     , leadingPosition(leadingPosition)
     , separatorPositions(separatorPositions)
@@ -265,21 +324,25 @@ CstTypeSingletonString::CstTypeSingletonString(AstArray<char> sourceString, CstE
     , quoteStyle(quoteStyle)
     , blockDepth(blockDepth)
 {
-    LUAU_ASSERT(quoteStyle != CstExprConstantString::QuotedInterp);
+    LUAU_ASSERT(quoteStyle != CstExprConstantString::QuoteStyle::QuotedInterp);
+}
+
+CstTypeGroup::CstTypeGroup(Position closePosition)
+    : CstNode(CstClassIndex())
+    , closePosition(closePosition)
+{
 }
 
 CstTypePackExplicit::CstTypePackExplicit()
     : CstNode(CstClassIndex())
-    , hasParentheses(false)
-    , openParenthesesPosition(Position{0, 0})
-    , closeParenthesesPosition(Position{0, 0})
+    , openParenthesesPosition(Position::missing())
+    , closeParenthesesPosition(Position::missing())
     , commaPositions({})
 {
 }
 
 CstTypePackExplicit::CstTypePackExplicit(Position openParenthesesPosition, Position closeParenthesesPosition, AstArray<Position> commaPositions)
     : CstNode(CstClassIndex())
-    , hasParentheses(true)
     , openParenthesesPosition(openParenthesesPosition)
     , closeParenthesesPosition(closeParenthesesPosition)
     , commaPositions(commaPositions)

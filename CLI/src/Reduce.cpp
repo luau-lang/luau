@@ -3,15 +3,17 @@
 #include "Luau/Ast.h"
 #include "Luau/Common.h"
 #include "Luau/Parser.h"
-#include "Luau/Transpiler.h"
+#include "Luau/PrettyPrinter.h"
 
 #include "Luau/FileUtils.h"
 
 #include <algorithm>
-#include <stdio.h>
 #include <string>
 #include <string_view>
 #include <queue>
+
+#include <stdlib.h>
+#include <stdio.h>
 
 #define VERBOSE 0 // 1 - print out commandline invocations.  2 - print out stdout
 
@@ -54,6 +56,7 @@ struct Reducer
     ParseOptions parseOptions;
 
     ParseResult parseResult;
+    CstNodeMap cstNodeMap;
     AstStatBlock* root;
 
     std::string scriptName;
@@ -64,6 +67,7 @@ struct Reducer
     Reducer()
     {
         parseOptions.captureComments = true;
+        parseOptions.storeCstData = true;
     }
 
     std::string readLine(FILE* f)
@@ -83,7 +87,7 @@ struct Reducer
 
     void writeTempScript(bool minify = false)
     {
-        std::string source = transpileWithTypes(*root);
+        std::string source = prettyPrintWithTypes(*root, cstNodeMap);
 
         if (minify)
         {
@@ -239,7 +243,7 @@ struct Reducer
     // Semiopen interval
     using Span = std::pair<size_t, size_t>;
 
-    // Generates 'chunks' semiopen spans of equal-ish size to span the indeces running from 0 to 'size'
+    // Generates 'chunks' semiopen spans of equal-ish size to span the indices running from 0 to 'size'
     // Also inverses.
     std::vector<std::pair<Span, Span>> generateSpans(size_t size, size_t chunks)
     {
@@ -454,6 +458,7 @@ struct Reducer
         }
 
         root = parseResult.root;
+        cstNodeMap = std::move(parseResult.cstNodeMap);
 
         const TestResult initialResult = run();
         if (initialResult == TestResult::NoBug)

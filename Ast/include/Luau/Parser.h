@@ -5,7 +5,6 @@
 #include "Luau/Lexer.h"
 #include "Luau/ParseOptions.h"
 #include "Luau/ParseResult.h"
-#include "Luau/StringUtils.h"
 #include "Luau/DenseHash.h"
 #include "Luau/Common.h"
 #include "Luau/Cst.h"
@@ -54,6 +53,16 @@ private:
 
 class Parser
 {
+    template<typename Node, typename F>
+    static ParseNodeResult<Node> runParse(
+        const char* buffer,
+        size_t bufferSize,
+        AstNameTable& names,
+        Allocator& allocator,
+        ParseOptions options,
+        F f
+    );
+
 public:
     static ParseResult parse(
         const char* buffer,
@@ -63,12 +72,20 @@ public:
         ParseOptions options = ParseOptions()
     );
 
-    static ParseExprResult parseExpr(
+    static ParseNodeResult<AstExpr> parseExpr(
         const char* buffer,
         std::size_t bufferSize,
         AstNameTable& names,
         Allocator& allocator,
         ParseOptions options = ParseOptions()
+    );
+
+    static ParseNodeResult<AstType> parseType(
+        const char* buffer,
+        std::size_t bufferSize,
+        AstNameTable& names,
+        Allocator& allocator,
+        ParseOptions options = {}
     );
 
 private:
@@ -105,8 +122,24 @@ private:
     // if exp then block {elseif exp then block} [else block] end
     AstStat* parseIf();
 
+    // (`if' | `elseif') (`local' | `const') binding `=' exp then block ... end -- parses an entire `if local`/`if const`
+    AstStat* parseIfLocalCondition(const Location& start);
+
+    // Parse the trailing `{elseif exp then block} [else block] end` shared by `parseIf` and `parseIfLocalCondition`
+    AstStat* parseElseBody(
+        const Location& start,
+        const Lexeme& matchThen,
+        AstStatBlock* thenbody,
+        Location& end,
+        std::optional<Location>& elseLocation
+    );
+
     // while exp do block end
     AstStat* parseWhile();
+
+    // while `local' binding `=' exp do block end -- parses an entire `while local`.
+    // `start` is the location of the already-consumed `while` keyword; the current lexeme is `local`.
+    AstStat* parseWhileLocalCondition(const Location& start);
 
     // repeat block until exp
     AstStat* parseRepeat();
@@ -128,16 +161,29 @@ private:
     AstExpr* parseFunctionName(bool& hasself, AstName& debugname);
 
     // function funcname funcbody
-    LUAU_FORCEINLINE AstStat* parseFunctionStat(const AstArray<AstAttr*>& attributes = {nullptr, 0});
+    LUAU_FORCEINLINE AstStatFunction* parseFunctionStat(const AstArray<AstAttr*>& attributes, TempVector<CstAttrList*>* cstAttrLists = nullptr);
 
-    std::pair<bool, AstAttr::Type> validateAttribute_DEPRECATED(const char* attributeName, const TempVector<AstAttr*>& attributes);
-    std::optional<AstAttr::Type> validateAttribute(const char* attributeName, const TempVector<AstAttr*>& attributes);
+    std::optional<AstAttr::Type> validateAttribute(
+        Location loc,
+        const char* attributeName,
+        const TempVector<AstAttr*>& attributes,
+        const AstArray<AstExpr*>& args
+    );
 
-    // attribute ::= '@' NAME
+    Location getAttributeStartLocation(
+        const AstArray<AstAttr*>& attributes,
+        const TempVector<CstAttrList*>* cstAttrLists,
+        const Location& defaultLocation
+    );
+
+    // attrlist = '@[' parattr {',' parattr} ']'
+    void parseAttrList(TempVector<AstAttr*>& attributes, TempVector<CstAttrList*>* cstAttrLists);
+
+    // attribute ::= '@' NAME | attrlist
     void parseAttribute(TempVector<AstAttr*>& attribute);
 
     // attributes ::= {attribute}
-    AstArray<AstAttr*> parseAttributes();
+    AstArray<AstAttr*> parseAttributes(TempVector<CstAttrList*>* cstAttrLists = nullptr);
 
     // attributes local function Name funcbody
     // attributes function funcname funcbody
@@ -147,13 +193,25 @@ private:
 
     // local function Name funcbody |
     // local namelist [`=' explist]
-    AstStat* parseLocal(const AstArray<AstAttr*>& attributes);
+    AstStat* parseLocal(
+        const Location start,
+        const Position keywordPosition,
+        const AstArray<AstAttr*>& attributes,
+        bool isConst,
+        TempVector<CstAttrList*>* cstAttrLists = nullptr
+    );
 
     // return [explist]
     AstStat* parseReturn();
 
     // type Name `=' Type
     AstStat* parseTypeAlias(const Location& start, bool exported, Position typeKeywordPosition);
+
+    AstStat* parseClassStat(const Location& start, AstStatClass::DeclModifier declModifier, bool open);
+
+    // True when the current lexeme begins a class declaration: `class Name` or `open class Name`. `class` and `open` are
+    // contextual keywords, so `local class = 5` must still parse as a binding list.
+    bool atClassKeyword();
 
     // type function Name ... end
     AstStat* parseTypeFunction(const Location& start, bool exported, Position typeKeywordPosition);
@@ -169,6 +227,13 @@ private:
     // varlist `=' explist
     AstStat* parseAssignment(AstExpr* initial);
 
+    AstStat* parseExportValue(
+        const Location& start,
+        const Position keywordPosition,
+        const AstArray<AstAttr*>& attributes,
+        TempVector<CstAttrList*>* cstAttrLists = nullptr
+    );
+
     // var [`+=' | `-=' | `*=' | `/=' | `%=' | `^=' | `..='] exp
     AstStat* parseCompoundAssignment(AstExpr* initial, AstExprBinary::Op op);
 
@@ -181,14 +246,16 @@ private:
         const Lexeme& matchFunction,
         const AstName& debugname,
         const Name* localName,
-        const AstArray<AstAttr*>& attributes
+        const AstArray<AstAttr*>& attributes,
+        const bool isConst = false,
+        TempVector<CstAttrList*>* cstAttrLists = nullptr
     );
 
     // explist ::= {exp `,'} exp
     void parseExprList(TempVector<AstExpr*>& result, TempVector<Position>* commaPositions = nullptr);
 
     // binding ::= Name [`:` Type]
-    Binding parseBinding();
+    Binding parseBinding(bool isConst = false);
     AstArray<Position> extractAnnotationColonPositions(const TempVector<Binding>& bindings);
 
     // bindinglist ::= (binding | `...') {`,' bindinglist}
@@ -198,7 +265,8 @@ private:
         bool allowDot3 = false,
         AstArray<Position>* commaPositions = nullptr,
         Position* initialCommaPosition = nullptr,
-        Position* varargAnnotationColonPosition = nullptr
+        Position* varargAnnotationColonPosition = nullptr,
+        bool isConst = false
     );
 
     AstType* parseOptionalType();
@@ -219,7 +287,7 @@ private:
         TempVector<AstType*>& result,
         TempVector<std::optional<AstArgumentName>>& resultNames,
         TempVector<Position>* commaPositions = nullptr,
-        TempVector<std::optional<Position>>* nameColonPositions = nullptr
+        TempVector<Position>* nameColonPositions = nullptr
     );
 
     AstTypePack* parseOptionalReturnType(Position* returnSpecifierPosition = nullptr);
@@ -279,8 +347,10 @@ private:
     // prefixexp -> NAME | '(' expr ')'
     AstExpr* parsePrefixExpr();
 
-    // primaryexp -> prefixexp { `.' NAME | `[' exp `]' | `:' NAME funcargs | funcargs }
+    // primaryexp -> prefixexp { `.' NAME | `[' exp `]' | TypeInstantiation | `:' NAME [TypeInstantiation] funcargs | funcargs }
     AstExpr* parsePrimaryExpr(bool asStatement);
+    AstExpr* parseIndexExpr(Position start, AstExpr* expr);
+    AstExpr* parseMethodCall(Position start, AstExpr* expr);
 
     // asexp -> simpleexp [`::' Type]
     AstExpr* parseAssertionExpr();
@@ -288,10 +358,13 @@ private:
     // simpleexp -> NUMBER | STRING | NIL | true | false | ... | constructor | [attributes] FUNCTION body | primaryexp
     AstExpr* parseSimpleExpr();
 
+    AstExpr* parseAttributedFunction(const Location& start);
+
+    std::tuple<AstArray<AstExpr*>, Location, Location> parseCallList(TempVector<Position>* commaPositions, Position* closeParenPosition = nullptr);
     // args ::=  `(' [explist] `)' | tableconstructor | String
     AstExpr* parseFunctionArgs(AstExpr* func, bool self);
 
-    std::optional<CstExprTable::Separator> tableSeparator();
+    CstExprTable::Separator tableSeparator();
 
     // tableconstructor ::= `{' [fieldlist] `}'
     // fieldlist ::= field {fieldsep field} [fieldsep]
@@ -302,8 +375,21 @@ private:
     // TODO: Add grammar rules here?
     AstExpr* parseIfElseExpr();
 
+    // (`if' | `elseif') (`local' | `const') binding `=' exp then exp ... else exp -- parses an entire `if local`/`if const` expression
+    AstExpr* parseIfElseExprLocalCondition(const Location& start);
+
+    // Parse the trailing `else exp` / `elseif ...` shared by `parseIfElseExpr` and `parseIfElseExprLocalCondition`
+    AstExpr* parseIfElseExprTail(bool& hasElse, bool& isElseIf);
+
     // stringinterp ::= <INTERP_BEGIN> exp {<INTERP_MID> exp} <INTERP_END>
     AstExpr* parseInterpString();
+
+    // TypeInstantiation ::= `<' `<' [TypeList] `>' `>'
+    AstArray<AstTypeOrPack> parseTypeInstantiationExpr(CstTypeInstantiation* cstNodeOut = nullptr, Location* endLocationOut = nullptr);
+
+    AstExpr* parseExplicitTypeInstantiationExpr(Position start, AstExpr& basedOnExpr);
+
+    AstExpr* parseClassRefExpr();
 
     // Name
     std::optional<Name> parseNameOpt(const char* context = nullptr);
@@ -341,6 +427,7 @@ private:
     // check that parser is at lexeme/symbol, move to next lexeme/symbol on success, report failure and continue on failure
     bool expectAndConsume(char value, const char* context = nullptr);
     bool expectAndConsume(Lexeme::Type type, const char* context = nullptr);
+    bool expectAndConsumeFailWithLookahead(Lexeme::Type type, const char* context);
     void expectAndConsumeFail(Lexeme::Type type, const char* context);
 
     struct MatchLexeme
@@ -360,7 +447,7 @@ private:
     bool expectMatchAndConsumeRecover(char value, const MatchLexeme& begin, bool searchForMissing);
 
     bool expectMatchEndAndConsume(Lexeme::Type type, const MatchLexeme& begin);
-    void expectMatchEndAndConsumeFail(Lexeme::Type type, const MatchLexeme& begin);
+    bool expectMatchEndAndConsumeFailWithLookahead(Lexeme::Type type, const MatchLexeme& begin);
 
     template<typename T>
     AstArray<T> copy(const T* data, std::size_t size);
@@ -388,13 +475,18 @@ private:
         ...
     ) LUAU_PRINTF_ATTR(5, 6);
     AstExprError* reportExprError(const Location& location, const AstArray<AstExpr*>& expressions, const char* format, ...) LUAU_PRINTF_ATTR(4, 5);
+    AstExprError* reportLValueError(AstExpr* expr);
     AstTypeError* reportTypeError(const Location& location, const AstArray<AstType*>& types, const char* format, ...) LUAU_PRINTF_ATTR(4, 5);
     // `parseErrorLocation` is associated with the parser error
     // `astErrorLocation` is associated with the AstTypeError created
     // It can be useful to have different error locations so that the parse error can include the next lexeme, while the AstTypeError can precisely
     // define the location (possibly of zero size) where a type annotation is expected.
-    AstTypeError* reportMissingTypeError(const Location& parseErrorLocation, const Location& astErrorLocation, const char* format, ...)
-        LUAU_PRINTF_ATTR(4, 5);
+    AstTypeError* reportMissingTypeError(
+        const Location& parseErrorLocation,
+        const Location& astErrorLocation,
+        const char* format,
+        ...
+    ) LUAU_PRINTF_ATTR(4, 5);
 
     AstExpr* reportFunctionArgsError(AstExpr* func, bool self);
     void reportAmbiguousCallError();
@@ -442,11 +534,13 @@ private:
         Name name;
         AstType* annotation;
         Position colonPosition;
+        bool isConst;
 
-        explicit Binding(const Name& name, AstType* annotation = nullptr, Position colonPosition = {0, 0})
+        explicit Binding(const Name& name, AstType* annotation = nullptr, Position colonPosition = {0, 0}, bool isConst = false)
             : name(name)
             , annotation(annotation)
             , colonPosition(colonPosition)
+            , isConst(isConst)
         {
         }
     };
@@ -473,12 +567,19 @@ private:
     std::vector<Function> functionStack;
     size_t typeFunctionDepth = 0;
 
+    // True while parsing the body of a class method, which is the only context where `._x` / `:_x` denotes a private member access. Set exclusively
+    // by parseClassStat.
+    bool inClassMethodBody = false;
+
     DenseHashMap<AstName, AstLocal*> localMap;
     std::vector<AstLocal*> localStack;
 
     std::vector<ParseError> parseErrors;
 
     std::vector<unsigned int> matchRecoveryStopOnToken;
+
+    DenseHashMap<AstName, Location> declaredExportBindings;
+    bool hasModuleReturn = false;
 
     std::vector<AstAttr*> scratchAttr;
     std::vector<AstStat*> scratchStat;
@@ -495,6 +596,7 @@ private:
     std::vector<AstType*> scratchType;
     std::vector<AstTypeOrPack> scratchTypeOrPack;
     std::vector<AstDeclaredExternTypeProperty> scratchDeclaredClassProps;
+    std::vector<AstClassMember> scratchClassDeclarations;
     std::vector<AstExprTable::Item> scratchItem;
     std::vector<CstExprTable::Item> scratchCstItem;
     std::vector<AstArgumentName> scratchArgName;
@@ -502,7 +604,8 @@ private:
     std::vector<AstGenericTypePack*> scratchGenericTypePacks;
     std::vector<std::optional<AstArgumentName>> scratchOptArgName;
     std::vector<Position> scratchPosition;
-    std::vector<std::optional<Position>> scratchOptPosition;
+    std::vector<Position> scratchPosition2;
+    std::vector<CstAttrList*> scratchCstAttrList;
     std::string scratchData;
 
     CstNodeMap cstNodeMap;

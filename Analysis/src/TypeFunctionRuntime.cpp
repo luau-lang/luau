@@ -3,15 +3,18 @@
 #include "Luau/TypeFunctionRuntime.h"
 
 #include "Luau/Allocator.h"
+#include "Luau/Common.h"
 #include "Luau/Lexer.h"
-#include "Luau/BuiltinTypeFunctions.h"
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/ParseResult.h"
 #include "Luau/Compiler.h"
 #include "Luau/DenseHash.h"
 #include "Luau/StringUtils.h"
+#include "Luau/Type.h"
 #include "Luau/TypeFunction.h"
 #include "Luau/TypeFunctionRuntimeBuilder.h"
+#include "Luau/RecursionCounter.h"
+#include "Luau/ToString.h"
 
 #include "lua.h"
 #include "lualib.h"
@@ -20,8 +23,9 @@
 #include <set>
 #include <vector>
 
+LUAU_FASTINTVARIABLE(DebugLuauTypeFunctionRuntimeHeapLimit, 0)
+
 LUAU_DYNAMIC_FASTINT(LuauTypeFunctionSerdeIterationLimit)
-LUAU_FASTFLAGVARIABLE(LuauTypeFunOptional)
 
 namespace Luau
 {
@@ -45,9 +49,18 @@ TypeFunctionRuntime::TypeFunctionRuntime(NotNull<InternalErrorReporter> ice, Not
 {
 }
 
-TypeFunctionRuntime::~TypeFunctionRuntime() {}
+TypeFunctionRuntime::~TypeFunctionRuntime()
+{
+    if (FInt::DebugLuauTypeFunctionRuntimeHeapLimit > 0)
+    {
+        // state depends on heapSize not being free'd first, so ensure the
+        // correct order here.
+        state.reset();
+        heapSize.reset();
+    }
+}
 
-std::optional<std::string> TypeFunctionRuntime::registerFunction(AstStatTypeFunction* function)
+std::optional<std::string> TypeFunctionRuntime::registerFunction_DEPRECATED(AstStatTypeFunction* function)
 {
     // If evaluation is disabled, we do not generate additional error messages
     if (!allowEvaluation)
@@ -85,7 +98,7 @@ std::optional<std::string> TypeFunctionRuntime::registerFunction(AstStatTypeFunc
     AstStat* stmtArray[] = {&stmtReturn};
     AstArray<AstStat*> stmts{stmtArray, 1};
     AstStatBlock exec{Location{}, stmts};
-    ParseResult parseResult{&exec, 1, {}, {}, {}, CstNodeMap{nullptr}};
+    ParseResult parseResult{&exec, 1, {}, {}, {}, CstNodeMap{}};
 
     BytecodeBuilder builder;
     try
@@ -111,12 +124,15 @@ std::optional<std::string> TypeFunctionRuntime::registerFunction(AstStatTypeFunc
     lua_setreadonly(L, -1, true);
     lua_pop(L, 1);
 
+    std::string chunkName = name.value;
+    chunkName.insert(0, "="); // in error messages, replaces the source location being `[string "name"]` with just `name`
+
     // Load bytecode into Luau state
-    if (auto error = checkResultForError(L, name.value, luau_load(L, name.value, bytecode.data(), bytecode.size(), 0)))
+    if (auto error = checkResultForError_DEPRECATED(L, name.value, luau_load(L, chunkName.c_str(), bytecode.data(), bytecode.size(), 0)))
         return error;
 
     // Execute the global function which should return our user-defined type function
-    if (auto error = checkResultForError(L, name.value, lua_resume(L, nullptr, 0)))
+    if (auto error = checkResultForError_DEPRECATED(L, name.value, lua_resume(L, nullptr, 0)))
         return error;
 
     if (!lua_isfunction(L, -1))
@@ -133,12 +149,110 @@ std::optional<std::string> TypeFunctionRuntime::registerFunction(AstStatTypeFunc
     return std::nullopt;
 }
 
+std::optional<TypeFunctionError> TypeFunctionRuntime::registerFunction(AstStatTypeFunction* function)
+{
+    // If evaluation is disabled, we do not generate additional error messages
+    if (!allowEvaluation)
+        return std::nullopt;
+
+    // Do not evaluate type functions with parse errors inside
+    if (function->hasErrors)
+        return std::nullopt;
+
+    prepareState();
+
+    lua_State* global = state.get();
+
+    // Fetch to check if function is already registered
+    lua_pushlightuserdata(global, function);
+    lua_gettable(global, LUA_REGISTRYINDEX);
+
+    if (!lua_isnil(global, -1))
+    {
+        lua_pop(global, 1);
+        return std::nullopt;
+    }
+
+    lua_pop(global, 1);
+
+    AstName name = function->name;
+
+    // Construct ParseResult containing the type function
+    Allocator allocator;
+    AstNameTable names(allocator);
+
+    AstExpr* exprFunction = function->body;
+    AstArray<AstExpr*> exprReturns{&exprFunction, 1};
+    AstStatReturn stmtReturn{Location{}, exprReturns};
+    AstStat* stmtArray[] = {&stmtReturn};
+    AstArray<AstStat*> stmts{stmtArray, 1};
+    AstStatBlock exec{Location{}, stmts};
+    ParseResult parseResult{&exec, 1, {}, {}, {}, CstNodeMap{}};
+
+    BytecodeBuilder builder;
+    try
+    {
+        compileOrThrow(builder, parseResult, names);
+    }
+    catch (CompileError& e)
+    {
+        return TypeFunctionError{Location{}, FailedToCompile{name.value, e.what()}};
+    }
+
+    std::string bytecode = builder.getBytecode();
+
+    // Separate sandboxed thread for individual execution and private globals
+    lua_State* L = lua_newthread(global);
+    LuauTempThreadPopper popper(global);
+
+    // Create individual environment for the type function
+    luaL_sandboxthread(L);
+
+    // Do not allow global writes to that environment
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    lua_setreadonly(L, -1, true);
+    lua_pop(L, 1);
+
+    std::string chunkName = name.value;
+    chunkName.insert(0, "="); // in error messages, replaces the source location being `[string "name"]` with just `name`
+
+    // Load bytecode into Luau state
+    if (auto error = checkResultForError(L, name.value, luau_load(L, chunkName.c_str(), bytecode.data(), bytecode.size(), 0)))
+        return error;
+
+    // Execute the global function which should return our user-defined type function
+    if (auto error = checkResultForError(L, name.value, lua_resume(L, nullptr, 0)))
+        return error;
+
+    if (!lua_isfunction(L, -1))
+    {
+        lua_pop(L, 1);
+        return TypeFunctionError{Location{}, TypeFunctionMissing{name.value}};
+    }
+
+    // Store resulting function in the registry
+    lua_pushlightuserdata(global, function);
+    lua_xmove(L, global, 1);
+    lua_settable(global, LUA_REGISTRYINDEX);
+
+    return std::nullopt;
+}
+
 void TypeFunctionRuntime::prepareState()
 {
     if (state)
         return;
 
-    state = StateRef(lua_newstate(typeFunctionAlloc, nullptr), lua_close);
+    if (FInt::DebugLuauTypeFunctionRuntimeHeapLimit > 0)
+    {
+        // Create a unique pointer so that the pointer given to the runtime
+        // is stable.
+        heapSize = std::make_unique<size_t>(0);
+        state = StateRef{lua_newstate(typeFunctionAllocWithLimit, heapSize.get()), lua_close};
+    }
+    else
+        state = StateRef(lua_newstate(typeFunctionAlloc, nullptr), lua_close);
+
     lua_State* L = state.get();
 
     lua_setthreaddata(L, this);
@@ -154,6 +268,19 @@ void TypeFunctionRuntime::prepareState()
 }
 
 constexpr int kTypeUserdataTag = 42;
+
+void* typeFunctionAllocWithLimit(void* ud, void* ptr, size_t osize, size_t nsize)
+{
+    size_t* heapSize = static_cast<size_t*>(ud);
+
+    if ((*heapSize) - osize + nsize > size_t(FInt::DebugLuauTypeFunctionRuntimeHeapLimit))
+        return nullptr;
+
+    (*heapSize) -= osize;
+    (*heapSize) += nsize;
+
+    return typeFunctionAlloc(ud, ptr, osize, nsize);
+}
 
 void* typeFunctionAlloc(void* ud, void* ptr, size_t osize, size_t nsize)
 {
@@ -177,7 +304,7 @@ void* typeFunctionAlloc(void* ud, void* ptr, size_t osize, size_t nsize)
     }
 }
 
-std::optional<std::string> checkResultForError(lua_State* L, const char* typeFunctionName, int luaResult)
+std::optional<std::string> checkResultForError_DEPRECATED(lua_State* L, const char* typeFunctionName, int luaResult)
 {
     switch (luaResult)
     {
@@ -194,6 +321,31 @@ std::optional<std::string> checkResultForError(lua_State* L, const char* typeFun
             return format("'%s' type function errored at runtime: %s", typeFunctionName, lua_tostring(L, -1));
 
         return format("'%s' type function errored at runtime: raised an error of type %s", typeFunctionName, lua_typename(L, -1));
+    }
+}
+
+std::optional<TypeFunctionError> checkResultForError(lua_State* L, const char* typeFunctionName, int luaResult)
+{
+    switch (luaResult)
+    {
+    case LUA_OK:
+        return std::nullopt;
+    case LUA_YIELD:
+    case LUA_BREAK:
+        return TypeFunctionError{Location{}, RuntimeError{format("'%s' type function errored: unexpected yield or break", typeFunctionName)}};
+    default:
+        if (!lua_gettop(L))
+            return TypeFunctionError{Location{}, RuntimeError{format("'%s' type function errored unexpectedly", typeFunctionName)}};
+
+        if (lua_isstring(L, -1))
+            return TypeFunctionError{
+                Location{}, RuntimeError{format("'%s' type function errored at runtime: %s", typeFunctionName, lua_tostring(L, -1))}
+            };
+
+        const char* tname = luaL_typename(L, -1);
+        return TypeFunctionError{
+            Location{}, RuntimeError{format("'%s' type function errored at runtime: raised an error of type %s", typeFunctionName, tname)}
+        };
     }
 }
 
@@ -214,16 +366,23 @@ TypeFunctionTypePackVar* allocateTypeFunctionTypePack(lua_State* L, TypeFunction
     return ctx->typePackArena.allocate(std::move(type));
 }
 
-// Pushes a new type userdata onto the stack
-void allocTypeUserData(lua_State* L, TypeFunctionTypeVariant type)
+void pushType(lua_State* L, TypeFunctionTypeId type)
 {
-    // allocate a new type userdata
-    TypeFunctionTypeId* ptr = static_cast<TypeFunctionTypeId*>(lua_newuserdatatagged(L, sizeof(TypeFunctionTypeId), kTypeUserdataTag));
-    *ptr = allocateTypeFunctionType(L, std::move(type));
+    luaL_checkstack(L, 2, "allocating type");
 
-    // set the new userdata's metatable to type metatable
-    luaL_getmetatable(L, "type");
-    lua_setmetatable(L, -2);
+    TypeFunctionTypeId* ptr = static_cast<TypeFunctionTypeId*>(lua_newuserdatataggedwithmetatable(L, sizeof(TypeFunctionTypeId), kTypeUserdataTag));
+    *ptr = type;
+}
+
+// Pushes a new type userdata onto the stack
+void allocTypeUserData(lua_State* L, TypeFunctionTypeVariant type, bool frozen)
+{
+    luaL_checkstack(L, 2, "allocating type");
+
+    // allocate a new type userdata
+    TypeFunctionTypeId* ptr = static_cast<TypeFunctionTypeId*>(lua_newuserdatataggedwithmetatable(L, sizeof(TypeFunctionTypeId), kTypeUserdataTag));
+    *ptr = allocateTypeFunctionType(L, std::move(type));
+    const_cast<TypeFunctionType*>(*ptr)->frozen = frozen;
 }
 
 void deallocTypeUserData(lua_State* L, void* data)
@@ -233,18 +392,12 @@ void deallocTypeUserData(lua_State* L, void* data)
 
 bool isTypeUserData(lua_State* L, int idx)
 {
-    if (!lua_isuserdata(L, idx))
-        return false;
-
     return lua_touserdatatagged(L, idx, kTypeUserdataTag) != nullptr;
 }
 
 TypeFunctionTypeId getTypeUserData(lua_State* L, int idx)
 {
-    if (auto typ = static_cast<TypeFunctionTypeId*>(lua_touserdatatagged(L, idx, kTypeUserdataTag)))
-        return *typ;
-
-    luaL_typeerrorL(L, idx, "type");
+    return *static_cast<TypeFunctionTypeId*>(luaL_checkudatatagged(L, idx, kTypeUserdataTag));
 }
 
 std::optional<TypeFunctionTypeId> optionalTypeUserData(lua_State* L, int idx)
@@ -276,7 +429,7 @@ static std::string getTag(lua_State* L, TypeFunctionTypeId ty)
         return "never";
     else if (get<TypeFunctionAnyType>(ty))
         return "any";
-    else if (auto s = get<TypeFunctionSingletonType>(ty))
+    else if (get<TypeFunctionSingletonType>(ty))
         return "singleton";
     else if (get<TypeFunctionNegationType>(ty))
         return "negation";
@@ -289,11 +442,11 @@ static std::string getTag(lua_State* L, TypeFunctionTypeId ty)
     else if (get<TypeFunctionFunctionType>(ty))
         return "function";
     else if (get<TypeFunctionExternType>(ty))
-        return "class";
+        return "extern";
     else if (get<TypeFunctionGenericType>(ty))
         return "generic";
 
-    LUAU_UNREACHABLE();
+    LUAU_ASSERT(!"Unsupported type in getTag");
     luaL_error(L, "VM encountered unexpected type variant when determining tag");
 }
 
@@ -395,11 +548,11 @@ static int createSingleton(lua_State* L)
         return 1;
     }
 
-    luaL_error(L, "types.singleton: can't create singleton from `%s` type", lua_typename(L, 1));
+    luaL_error(L, "types.singleton: can't create a singleton from a %s", luaL_typename(L, 1));
 }
 
 // Luau: `types.generic(name: string, ispack: boolean?) -> type
-// Create a generic type with the specified type. If an optinal boolean is set to true, result is a generic pack
+// Create a generic type with the specified type. If an optional boolean is set to true, result is a generic pack
 static int createGeneric(lua_State* L)
 {
     const char* name = luaL_checkstring(L, 1);
@@ -455,8 +608,6 @@ static int getSingletonValue(lua_State* L)
 // Otherwise, makes a union of the two things.
 static int createOptional(lua_State* L)
 {
-    LUAU_ASSERT(FFlag::LuauTypeFunOptional);
-
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "types.optional: expected 1 argument, but got %d", argumentCount);
@@ -487,16 +638,28 @@ static int createUnion(lua_State* L)
 {
     // get the number of arguments for union
     int argSize = lua_gettop(L);
-    if (argSize < 2)
-        luaL_error(L, "types.unionof: expected at least 2 types to union, but got %d", argSize);
 
     std::vector<TypeFunctionTypeId> components;
     components.reserve(argSize);
 
     for (int i = 1; i <= argSize; i++)
-        components.push_back(getTypeUserData(L, i));
+    {
+        TypeFunctionTypeId component = getTypeUserData(L, i);
 
-    allocTypeUserData(L, TypeFunctionUnionType{std::move(components)});
+        if (auto unionComponent = get<TypeFunctionUnionType>(component))
+            components.insert(components.end(), unionComponent->components.begin(), unionComponent->components.end());
+        else if (get<TypeFunctionNeverType>(component))
+            continue;
+        else
+            components.push_back(component);
+    }
+
+    if (components.size() == 0)
+        allocTypeUserData(L, TypeFunctionNeverType{});
+    else if (components.size() == 1)
+        pushType(L, components[0]);
+    else
+        allocTypeUserData(L, TypeFunctionUnionType{std::move(components)});
 
     return 1;
 }
@@ -507,16 +670,28 @@ static int createIntersection(lua_State* L)
 {
     // get the number of arguments for intersection
     int argSize = lua_gettop(L);
-    if (argSize < 2)
-        luaL_error(L, "types.intersectionof: expected at least 2 types to intersection, but got %d", argSize);
 
     std::vector<TypeFunctionTypeId> components;
     components.reserve(argSize);
 
     for (int i = 1; i <= argSize; i++)
-        components.push_back(getTypeUserData(L, i));
+    {
+        TypeFunctionTypeId component = getTypeUserData(L, i);
 
-    allocTypeUserData(L, TypeFunctionIntersectionType{std::move(components)});
+        if (auto intersectionComponent = get<TypeFunctionIntersectionType>(component))
+            components.insert(components.end(), intersectionComponent->components.begin(), intersectionComponent->components.end());
+        else if (get<TypeFunctionUnknownType>(component))
+            continue;
+        else
+            components.push_back(component);
+    }
+
+    if (components.size() == 0)
+        allocTypeUserData(L, TypeFunctionUnknownType{});
+    else if (components.size() == 1)
+        pushType(L, components[0]);
+    else
+        allocTypeUserData(L, TypeFunctionIntersectionType{std::move(components)});
 
     return 1;
 }
@@ -600,7 +775,7 @@ static int getNegatedValue(lua_State* L)
     return 1;
 }
 
-// Luau: `types.newtable(props: {[type]: type | { read: type, write: type }}?, indexer: {index: type, readresult: type, writeresult: type}?,
+// Luau: `types.newtable(props: {[type]: type | { read: type, write: type }}?, indexer: {index: type, readresult: type, writeresult: type?}?,
 // metatable: type?) -> type` Returns the type instance representing table
 static int createTable(lua_State* L)
 {
@@ -693,6 +868,9 @@ static int setTableProp(lua_State* L)
     if (!tftt)
         luaL_error(L, "type.setproperty: expected self to be a table, but got %s instead", getTag(L, self).c_str());
 
+    if (self->frozen)
+        luaL_error(L, "type.setproperty: cannot be called to mutate a frozen type, use `types.copy` to make a copy");
+
     TypeFunctionTypeId key = getTypeUserData(L, 2);
     auto tfst = get<TypeFunctionSingletonType>(key);
     if (!tfst)
@@ -726,6 +904,9 @@ static int setReadTableProp(lua_State* L)
     auto tftt = getMutable<TypeFunctionTableType>(self);
     if (!tftt)
         luaL_error(L, "type.setreadproperty: expected self to be a table, but got %s instead", getTag(L, self).c_str());
+
+    if (self->frozen)
+        luaL_error(L, "type.setreadproperty: cannot be called to mutate a frozen type, use `types.copy` to make a copy");
 
     TypeFunctionTypeId key = getTypeUserData(L, 2);
     auto tfst = get<TypeFunctionSingletonType>(key);
@@ -771,6 +952,9 @@ static int setWriteTableProp(lua_State* L)
     auto tftt = getMutable<TypeFunctionTableType>(self);
     if (!tftt)
         luaL_error(L, "type.setwriteproperty: expected self to be a table, but got %s instead", getTag(L, self).c_str());
+
+    if (self->frozen)
+        luaL_error(L, "type.setwriteproperty: cannot be called to mutate a frozen type, use `types.copy` to make a copy");
 
     TypeFunctionTypeId key = getTypeUserData(L, 2);
     auto tfst = get<TypeFunctionSingletonType>(key);
@@ -893,10 +1077,13 @@ static int setTableIndexer(lua_State* L)
     if (!tftt)
         luaL_error(L, "type.setindexer: expected self to be either a table, but got %s instead", getTag(L, self).c_str());
 
+    if (self->frozen)
+        luaL_error(L, "type.setindexer: cannot be called to mutate a frozen type, use `types.copy` to make a copy");
+
     TypeFunctionTypeId key = getTypeUserData(L, 2);
     TypeFunctionTypeId value = getTypeUserData(L, 3);
 
-    if (auto tfnt = get<TypeFunctionNeverType>(key))
+    if (get<TypeFunctionNeverType>(key))
     {
         tftt->indexer = std::nullopt;
         return 0;
@@ -934,9 +1121,14 @@ static int setTableMetatable(lua_State* L)
     if (!tftt)
         luaL_error(L, "type.setmetatable: expected self to be a table, but got %s instead", getTag(L, self).c_str());
 
+    if (self->frozen)
+        luaL_error(L, "type.setmetatable: cannot be called to mutate a frozen type, use `types.copy` to make a copy");
+
     TypeFunctionTypeId arg = getTypeUserData(L, 2);
     if (!get<TypeFunctionTableType>(arg))
-        luaL_error(L, "type.setmetatable: expected the argument to be a table, but got %s instead", getTag(L, self).c_str());
+    {
+        luaL_error(L, "type.setmetatable: expected the argument to be a table, but got %s instead", getTag(L, arg).c_str());
+    }
 
     tftt->metatable = arg;
 
@@ -1043,7 +1235,7 @@ static TypeFunctionTypePackId getTypePack(lua_State* L, int headIdx, int tailIdx
     return result;
 }
 
-static void pushTypePack(lua_State* L, TypeFunctionTypePackId tp)
+void pushTypePack(lua_State* L, TypeFunctionTypePackId tp)
 {
     if (auto tftp = get<TypeFunctionTypePack>(tp))
     {
@@ -1163,6 +1355,9 @@ static int setFunctionParameters(lua_State* L)
     if (!tfft)
         luaL_error(L, "type.setparameters: expected self to be a function, but got %s instead", getTag(L, self).c_str());
 
+    if (self->frozen)
+        luaL_error(L, "type.setparameters: cannot be called to mutate a frozen type, use `types.copy` to make a copy");
+
     tfft->argTypes = getTypePack(L, 2, 3);
 
     return 0;
@@ -1199,6 +1394,9 @@ static int setFunctionReturns(lua_State* L)
     if (!tfft)
         luaL_error(L, "type.setreturns: expected self to be a function, but got %s instead", getTag(L, self).c_str());
 
+    if (self->frozen)
+        luaL_error(L, "type.setreturns: cannot be called to mutate a frozen type, use `types.copy` to make a copy");
+
     tfft->retTypes = getTypePack(L, 2, 3);
 
     return 0;
@@ -1230,9 +1428,13 @@ static int setFunctionGenerics(lua_State* L)
     if (!tfft)
         luaL_error(L, "type.setgenerics: expected self to be a function, but got %s instead", getTag(L, self).c_str());
 
+    if (self->frozen)
+        luaL_error(L, "type.setgenerics: cannot be called to mutate a frozen type, use `types.copy` to make a copy");
+
     int argumentCount = lua_gettop(L);
-    if (argumentCount > 3)
-        luaL_error(L, "type.setgenerics: expected 3 arguments, but got %d", argumentCount);
+
+    if (argumentCount > 2)
+        luaL_error(L, "type.setgenerics: expected 2 arguments, but got %d", argumentCount);
 
     auto [genericTypes, genericPacks] = getGenerics(L, 2, "types.setgenerics");
 
@@ -1612,6 +1814,34 @@ static int checkTag(lua_State* L)
     return 1;
 }
 
+// Luau `self:issubtypeof(arg: type) -> boolean`
+// Returns true if self is a subtype of the given type
+static int isSubtypeOf(lua_State* L)
+{
+    int argumentCount = lua_gettop(L);
+    if (argumentCount != 2)
+        luaL_error(L, "type.issubtypeof: expected 2 arguments, but got %d", argumentCount);
+
+    TypeFunctionTypeId self = getTypeUserData(L, 1);
+    TypeFunctionTypeId arg = getTypeUserData(L, 2);
+
+    TypeFunctionRuntimeBuilderState* runtimeBuilder = Luau::getTypeFunctionRuntime(L)->runtimeBuilder;
+    NotNull<TypeFunctionContext> ctx = runtimeBuilder->ctx;
+
+    TypeId subTy = Luau::deserialize(self, runtimeBuilder);
+    if (!runtimeBuilder->errors.empty())
+        luaL_error(L, "failed to deserialize the self type");
+
+    TypeId superTy = Luau::deserialize(arg, runtimeBuilder);
+    if (!runtimeBuilder->errors.empty())
+        luaL_error(L, "failed to deserialize the argument type");
+
+    SubtypingResult result = ctx->subtyping->isSubtype(subTy, superTy, ctx->scope);
+
+    lua_pushboolean(L, static_cast<int>(result.isSubtype));
+    return 1;
+}
+
 TypeFunctionTypeId deepClone(NotNull<TypeFunctionRuntime> runtime, TypeFunctionTypeId ty); // Forward declaration
 
 // Luau: `types.copy(arg: type) -> type`
@@ -1625,6 +1855,10 @@ static int deepCopy(lua_State* L)
     TypeFunctionTypeId arg = getTypeUserData(L, 1);
 
     TypeFunctionTypeId copy = deepClone(NotNull{getTypeFunctionRuntime(L)}, arg);
+
+    if (!copy)
+        luaL_error(L, "types.copy: complexity limit reached during type copy");
+
     allocTypeUserData(L, copy->type);
     return 1;
 }
@@ -1641,6 +1875,23 @@ static int isEqualToType(lua_State* L)
     TypeFunctionTypeId arg = getTypeUserData(L, 2);
 
     lua_pushboolean(L, *self == *arg);
+    return 1;
+}
+
+// Luau: `tostring(self) -> string`,
+// or other cases where the `__tostring` metamethod is invoked
+static int typeToString(lua_State* L)
+{
+    TypeFunctionTypeId self = getTypeUserData(L, 1);
+
+    TypeFunctionRuntimeBuilderState* runtimeBuilder = Luau::getTypeFunctionRuntime(L)->runtimeBuilder;
+    TypeId selfTy = Luau::deserialize(self, runtimeBuilder);
+    if (!runtimeBuilder->errors.empty())
+        luaL_error(L, "failed to deserialize the self type");
+
+    std::string asString = Luau::toString(selfTy);
+
+    lua_pushlstring(L, asString.data(), asString.size());
     return 1;
 }
 
@@ -1663,12 +1914,12 @@ void registerTypesLibrary(lua_State* L)
         {"negationof", createNegation},
         {"unionof", createUnion},
         {"intersectionof", createIntersection},
+        {"optional", createOptional},
         {"newtable", createTable},
         {"newfunction", createFunction},
         {"copy", deepCopy},
         {"generic", createGeneric},
 
-        {(FFlag::LuauTypeFunOptional) ? "optional" : nullptr, (FFlag::LuauTypeFunOptional) ? createOptional : nullptr},
         {nullptr, nullptr}
     };
 
@@ -1742,10 +1993,6 @@ void registerTypeUserData(lua_State* L)
         {"readparent", getReadParent},
         {"writeparent", getWriteParent},
 
-        // Function type methods (cont.)
-        {"setgenerics", setFunctionGenerics},
-        {"generics", getFunctionGenerics},
-
         // Generic type methods
         {"name", getGenericName},
         {"ispack", getGenericIsPack},
@@ -1766,15 +2013,24 @@ void registerTypeUserData(lua_State* L)
     lua_pushcfunction(L, isEqualToType, "__eq");
     lua_setfield(L, -2, "__eq");
 
+    lua_pushcfunction(L, typeToString, "__tostring");
+    lua_setfield(L, -2, "__tostring");
+
     // Indexing will be a dynamic function because some type fields are dynamic
     lua_newtable(L);
     luaL_register(L, nullptr, typeUserdataMethods);
+
+    lua_pushcfunction(L, isSubtypeOf, "issubtypeof");
+    lua_setfield(L, -2, "issubtypeof");
+
     lua_setreadonly(L, -1, true);
     lua_pushcclosure(L, typeUserdataIndex, "__index", 1);
     lua_setfield(L, -2, "__index");
 
     lua_setreadonly(L, -1, true);
-    lua_pop(L, 1);
+
+    // Sets up the metatable for the type userdata.
+    lua_setuserdatametatable(L, kTypeUserdataTag);
 
     // Sets up a destructor for the type userdata.
     lua_setuserdatadtor(L, kTypeUserdataTag, deallocTypeUserData);
@@ -1784,7 +2040,6 @@ void registerTypeUserData(lua_State* L)
 static int unsupportedFunction(lua_State* L)
 {
     luaL_errorL(L, "this function is not supported in type functions");
-    return 0;
 }
 
 static int print(lua_State* L)
@@ -1843,7 +2098,7 @@ void setTypeFunctionEnvironment(lua_State* L)
     lua_pop(L, 1);
 
     // Remove certain global functions from the base library
-    static const char* unavailableGlobals[] = {"gcinfo", "getfenv", "newproxy", "setfenv", "pcall", "xpcall"};
+    static const char* unavailableGlobals[] = {"gcinfo", "getfenv", "newproxy", "setfenv"};
     for (auto& name : unavailableGlobals)
     {
         lua_pushcfunction(L, unsupportedFunction, name);
@@ -1865,26 +2120,30 @@ void resetTypeFunctionState(lua_State* L)
 
 /*
  * Below are helper methods for __eq
- * Same as one from Type.cpp
  */
-using SeenSet = std::set<std::pair<const void*, const void*>>;
-bool areEqual(SeenSet& seen, const TypeFunctionType& lhs, const TypeFunctionType& rhs);
-bool areEqual(SeenSet& seen, const TypeFunctionTypePackVar& lhs, const TypeFunctionTypePackVar& rhs);
+struct AreEqualState
+{
+    std::set<std::pair<const void*, const void*>> seen;
+    int recursionCount = 0;
+};
 
-bool seenSetContains(SeenSet& seen, const void* lhs, const void* rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionType& lhs, const TypeFunctionType& rhs);
+bool areEqual(AreEqualState& seen, const TypeFunctionTypePackVar& lhs, const TypeFunctionTypePackVar& rhs);
+
+bool seenSetContains(AreEqualState& seen, const void* lhs, const void* rhs)
 {
     if (lhs == rhs)
         return true;
 
     auto p = std::make_pair(lhs, rhs);
-    if (seen.find(p) != seen.end())
+    if (seen.seen.find(p) != seen.seen.end())
         return true;
 
-    seen.insert(p);
+    seen.seen.insert(p);
     return false;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionSingletonType& lhs, const TypeFunctionSingletonType& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionSingletonType& lhs, const TypeFunctionSingletonType& rhs)
 {
     if (seenSetContains(seen, &lhs, &rhs))
         return true;
@@ -1906,7 +2165,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionSingletonType& lhs, const TypeFun
     return false;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionUnionType& lhs, const TypeFunctionUnionType& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionUnionType& lhs, const TypeFunctionUnionType& rhs)
 {
     if (seenSetContains(seen, &lhs, &rhs))
         return true;
@@ -1928,7 +2187,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionUnionType& lhs, const TypeFunctio
     return true;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionIntersectionType& lhs, const TypeFunctionIntersectionType& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionIntersectionType& lhs, const TypeFunctionIntersectionType& rhs)
 {
     if (seenSetContains(seen, &lhs, &rhs))
         return true;
@@ -1950,7 +2209,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionIntersectionType& lhs, const Type
     return true;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionNegationType& lhs, const TypeFunctionNegationType& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionNegationType& lhs, const TypeFunctionNegationType& rhs)
 {
     if (seenSetContains(seen, &lhs, &rhs))
         return true;
@@ -1958,7 +2217,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionNegationType& lhs, const TypeFunc
     return areEqual(seen, *lhs.type, *rhs.type);
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionTableType& lhs, const TypeFunctionTableType& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionTableType& lhs, const TypeFunctionTableType& rhs)
 {
     if (seenSetContains(seen, &lhs, &rhs))
         return true;
@@ -2002,7 +2261,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionTableType& lhs, const TypeFunctio
     return true;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionFunctionType& lhs, const TypeFunctionFunctionType& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionFunctionType& lhs, const TypeFunctionFunctionType& rhs)
 {
     if (seenSetContains(seen, &lhs, &rhs))
         return true;
@@ -2046,7 +2305,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionFunctionType& lhs, const TypeFunc
     return true;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionExternType& lhs, const TypeFunctionExternType& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionExternType& lhs, const TypeFunctionExternType& rhs)
 {
     if (seenSetContains(seen, &lhs, &rhs))
         return true;
@@ -2054,8 +2313,9 @@ bool areEqual(SeenSet& seen, const TypeFunctionExternType& lhs, const TypeFuncti
     return lhs.externTy == rhs.externTy;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionType& lhs, const TypeFunctionType& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionType& lhs, const TypeFunctionType& rhs)
 {
+    RecursionLimiter _ra("areEqual", &seen.recursionCount, 100);
 
     if (lhs.type.index() != rhs.type.index())
         return false;
@@ -2135,7 +2395,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionType& lhs, const TypeFunctionType
     return false;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionTypePack& lhs, const TypeFunctionTypePack& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionTypePack& lhs, const TypeFunctionTypePack& rhs)
 {
     if (lhs.head.size() != rhs.head.size())
         return false;
@@ -2154,7 +2414,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionTypePack& lhs, const TypeFunction
     return true;
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionVariadicTypePack& lhs, const TypeFunctionVariadicTypePack& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionVariadicTypePack& lhs, const TypeFunctionVariadicTypePack& rhs)
 {
     if (seenSetContains(seen, &lhs, &rhs))
         return true;
@@ -2162,7 +2422,7 @@ bool areEqual(SeenSet& seen, const TypeFunctionVariadicTypePack& lhs, const Type
     return areEqual(seen, *lhs.type, *rhs.type);
 }
 
-bool areEqual(SeenSet& seen, const TypeFunctionTypePackVar& lhs, const TypeFunctionTypePackVar& rhs)
+bool areEqual(AreEqualState& seen, const TypeFunctionTypePackVar& lhs, const TypeFunctionTypePackVar& rhs)
 {
     {
         const TypeFunctionTypePack* lb = get<TypeFunctionTypePack>(&lhs);
@@ -2190,16 +2450,15 @@ bool areEqual(SeenSet& seen, const TypeFunctionTypePackVar& lhs, const TypeFunct
 
 bool TypeFunctionType::operator==(const TypeFunctionType& rhs) const
 {
-    SeenSet seen;
+    AreEqualState seen;
     return areEqual(seen, *this, rhs);
 }
 
 bool TypeFunctionTypePackVar::operator==(const TypeFunctionTypePackVar& rhs) const
 {
-    SeenSet seen;
+    AreEqualState seen;
     return areEqual(seen, *this, rhs);
 }
-
 
 TypeFunctionProperty TypeFunctionProperty::readonly(TypeFunctionTypeId ty)
 {
@@ -2226,6 +2485,11 @@ TypeFunctionProperty TypeFunctionProperty::rw(TypeFunctionTypeId read, TypeFunct
     p.readTy = read;
     p.writeTy = write;
     return p;
+}
+
+bool TypeFunctionProperty::isShared() const
+{
+    return readTy && writeTy && readTy == writeTy;
 }
 
 bool TypeFunctionProperty::isReadOnly() const
@@ -2376,11 +2640,11 @@ private:
                 break;
             }
         }
-        else if (auto u = get<TypeFunctionUnknownType>(ty))
+        else if (get<TypeFunctionUnknownType>(ty))
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionUnknownType{});
-        else if (auto a = get<TypeFunctionNeverType>(ty))
+        else if (get<TypeFunctionNeverType>(ty))
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionNeverType{});
-        else if (auto a = get<TypeFunctionAnyType>(ty))
+        else if (get<TypeFunctionAnyType>(ty))
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionAnyType{});
         else if (auto s = get<TypeFunctionSingletonType>(ty))
         {
@@ -2389,20 +2653,20 @@ private:
             else if (auto ss = get<TypeFunctionStringSingleton>(s))
                 target = typeFunctionRuntime->typeArena.allocate(TypeFunctionSingletonType{TypeFunctionStringSingleton{ss->value}});
         }
-        else if (auto u = get<TypeFunctionUnionType>(ty))
+        else if (get<TypeFunctionUnionType>(ty))
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionUnionType{{}});
-        else if (auto i = get<TypeFunctionIntersectionType>(ty))
+        else if (get<TypeFunctionIntersectionType>(ty))
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionIntersectionType{{}});
-        else if (auto n = get<TypeFunctionNegationType>(ty))
+        else if (get<TypeFunctionNegationType>(ty))
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionNegationType{{}});
-        else if (auto t = get<TypeFunctionTableType>(ty))
+        else if (get<TypeFunctionTableType>(ty))
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionTableType{{}, std::nullopt, std::nullopt});
-        else if (auto f = get<TypeFunctionFunctionType>(ty))
+        else if (get<TypeFunctionFunctionType>(ty))
         {
             TypeFunctionTypePackId emptyTypePack = typeFunctionRuntime->typePackArena.allocate(TypeFunctionTypePack{});
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionFunctionType{{}, {}, emptyTypePack, emptyTypePack});
         }
-        else if (auto c = get<TypeFunctionExternType>(ty))
+        else if (get<TypeFunctionExternType>(ty))
             target = ty; // Don't copy a class since they are immutable
         else if (auto g = get<TypeFunctionGenericType>(ty))
             target = typeFunctionRuntime->typeArena.allocate(TypeFunctionGenericType{g->isNamed, g->isPack, g->name});
@@ -2421,9 +2685,9 @@ private:
 
         // Create a shallow serialization
         TypeFunctionTypePackId target = {};
-        if (auto tPack = get<TypeFunctionTypePack>(tp))
+        if (get<TypeFunctionTypePack>(tp))
             target = typeFunctionRuntime->typePackArena.allocate(TypeFunctionTypePack{{}});
-        else if (auto vPack = get<TypeFunctionVariadicTypePack>(tp))
+        else if (get<TypeFunctionVariadicTypePack>(tp))
             target = typeFunctionRuntime->typePackArena.allocate(TypeFunctionVariadicTypePack{});
         else if (auto gPack = get<TypeFunctionGenericTypePack>(tp))
             target = typeFunctionRuntime->typePackArena.allocate(TypeFunctionGenericTypePack{gPack->isNamed, gPack->name});
@@ -2547,7 +2811,7 @@ private:
         }
 
         if (t1->indexer.has_value())
-            t2->indexer = TypeFunctionTableIndexer(shallowClone(t1->indexer->keyType), shallowClone(t1->indexer->valueType));
+            t2->indexer = TypeFunctionTableIndexer(shallowClone(t1->indexer->keyType), shallowClone(t1->indexer->valueType), t1->indexer->isReadOnly);
 
         if (t1->metatable.has_value())
             t2->metatable = shallowClone(*t1->metatable);
@@ -2565,6 +2829,7 @@ private:
 
         f2->argTypes = shallowClone(f1->argTypes);
         f2->retTypes = shallowClone(f1->retTypes);
+        f2->argNames = f1->argNames;
     }
 
     void cloneChildren(TypeFunctionExternType* c1, TypeFunctionExternType* c2)

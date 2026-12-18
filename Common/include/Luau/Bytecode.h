@@ -17,7 +17,7 @@
 //     E - least-significant byte for the opcode, followed by E (24-bit integer). E is a signed integer that commonly specifies a jump offset
 //
 // Instruction word is sometimes followed by one extra word, indicated as AUX - this is just a 32-bit word and is decoded according to the specification for each opcode.
-// For each opcode the encoding is *static* - that is, based on the opcode you know a-priory how large the instruction is, with the exception of NEWCLOSURE
+// For each opcode the encoding is *static* - that is, based on the opcode you know apriori how large the instruction is, with the exception of NEWCLOSURE
 
 // # Bytecode indices
 // Bytecode instructions commonly refer to integer values that define offsets or indices for various entities. For each type, there's a maximum encodable value.
@@ -47,10 +47,22 @@
 // Version 4: Adds Proto::flags, typeinfo, and floor division opcodes IDIV/IDIVK. Currently supported.
 // Version 5: Adds SUBRK/DIVRK and vector constants. Currently supported.
 // Version 6: Adds FASTCALL3. Currently supported.
+// Version 7: Adds LBC_CONSTANT_TABLE_WITH_CONSTANTS for DUPTABLE with pre-filled constant values. Currently supported.
+// Version 8: Adds LBC_CONSTANT_INTEGER for 64-bit integer constants. No longer supported when integers feature is enabled.
+// Version 9: Adds atom-based userdata field access acceleration. Currently supported.
+// Version 10: Adds LBC_CONSTANT_CLASS_SHAPE and NEWCLASSMEMBER for use with Luau Classes. No longer supported when class feature is enabled.
+// Version 11: Adds CALLFB, CMPPROTO and feedback vector description. Currently supported.
+// Version 12: Adds cost function serialized for proto and prepend each proto with size in bytes. Currently supported.
+// Version 13: Adds support for double-precision vector constants. Currently supported.
+// Version 14: Adds FASTPCALL. Currently supported.
+
+// WIP Versions: Used for in-progress features that might require multiple changes to bytecode. Since these versions are higher than the non-WIP versions, they are responsible for maintaining compatibility with them. For example, tests exercising WIP bytecode versions may need to enable flags for unreleased but non-WIP bytecode versions.
+// Version 100: Adds NEWCLASS, CONSTRUCT, FINCONSTRUCT, GETPRIVATEFIELD, and SETPRIVATEFIELD for use with Luau Classes. Future class-related bytecode changes should go in this version before release. Experimental.
 
 // # Bytecode type information history
 // Version 1: (from bytecode version 4) Type information for function signature. Currently supported.
 // Version 2: (from bytecode version 4) Type information for arguments, upvalues, locals and some temporaries. Currently supported.
+// Version 3: (from bytecode version 5) Type information for userdata type names and their index mapping. Currently supported.
 
 // Bytecode opcode, part of the instruction header
 enum LuauOpcode
@@ -357,7 +369,7 @@ enum LuauOpcode
 
     // CAPTURE: capture a local or an upvalue as an upvalue into a newly created closure; only valid after NEWCLOSURE
     // A: capture type, see LuauCaptureType
-    // B: source register (for VAL/REF) or upvalue index (for UPVAL/UPREF)
+    // B: source register (for VAL/REF) or upvalue index (for UPVAL)
     LOP_CAPTURE,
 
     // SUBRK, DIVRK: compute arithmetic operation between the constant and a source register and put the result into target register
@@ -418,6 +430,80 @@ enum LuauOpcode
     // C: constant table index (0..255)
     LOP_IDIVK,
 
+    // Atom-based userdata field access acceleration
+    // These are equivalent to their GETTABLEKS/SETTABLEKS/NAMECALL counterparts, except tailored towards userdata field accesses
+    // If the user has registered metamethods for a userdata tag, callbacks will be called by these instructions
+    // NOTE: it uses only lower 2 bytes in AUX for constant index. Higher bytes are used for runtime cache.
+    LOP_GETUDATAKS,
+    LOP_SETUDATAKS,
+    LOP_NAMECALLUDATA,
+
+    // NEWCLASSMEMBER: register this method on a class object.
+    // A: source register of class
+    // B: member visibility, see LuauClassMemberVisibility
+    // C: initial value of this member. currently must be a function.
+    // AUX: If method is public, the name of this member as a constant string. If private, the bottom 8 bits contain the private method index, and the upper 24 bits are reserved.
+    LOP_NEWCLASSMEMBER,
+
+    // CALLFB: call specified function with collecting runtime stats in a feedback slot
+    // A: register where the function object lives, followed by arguments; results are placed starting from the same register
+    // B: argument count + 1, or 0 to preserve all arguments up to top (MULTRET)
+    // C: result count + 1, or 0 to preserve all values and adjust top (MULTRET)
+    // AUX: feedback slot id. 0xFFFFFFFF - sealed
+    LOP_CALLFB,
+
+    // CMPPROTO: check if a register contains a closure with a specified Luau function proto id
+    // A: closure register
+    // D: jump offset if proto doesn't match
+    // AUX: proto id
+    LOP_CMPPROTO,
+
+    // FASTPCALL: perform a fastcall of a built-in protected call function
+    // A: protected function id (0 - pcall, 1 - xpcall)
+    // B: number of explicit arguments before a variadic tail
+    // C: jump offset to get to following CALL
+    LOP_FASTPCALL,
+
+    // The following instructions appear only in experimental bytecode versions and are subject to change
+
+    // NEWCLASS: reify a class object
+    // A: target register of class
+    // B: source register of superclass, or 0xFF if no superclass
+    // C: bottom bit is 1 if the class is open, else 0; upper 7 bits are reserved
+    // AUX: constant table index of unreified class object
+    LOP_NEWCLASS,
+
+    // CONSTRUCT: duplicate table to ra using the constant table template specified in the feedback slot. if rb is a class with default constructor and duplicated table matches shape required by the class, creates an object using class's default constructor
+    // A: target register
+    // B: register that is likely to hold a class
+    // C: reserved
+    // AUX: feedback slot id
+    LOP_CONSTRUCT,
+
+    // FINCONSTRUCT: checks if object construction initiated by a preceding CONSTRUCT succeeded and either finishes result placement or fallbacks to a CALL instruction
+    // Note that FINCONSTRUCT will read the actual call arguments, such as argument/result registers and counts, from the CALL instruction
+    // A: source register
+    // B: reserved
+    // C: jump offset to get to following CALL
+    LOP_FINCONSTRUCT,
+
+    // GETPRIVATEFIELD: retrieve the value of a private field from a class instance or its class
+    // A: target register of field value
+    // B: source register with class instance or class object
+    // C: upvalue index with expected class of instance or class object
+    // AUX: bottom 8 bits contain private field offset. 
+    //      bit 9 is 1 if the field is static, else 0; 
+    //      bit 10 is 1 if retrieval is for a namecall, else 0; 
+    //      remaining 22 bits are reserved
+    LOP_GETPRIVATEFIELD,
+
+    // SETPRIVATEFIELD: set the value of a private field on a class instance
+    // A: source register of field value
+    // B: source register with class instance
+    // C: upvalue index with expected class of instance
+    // AUX: bottom 8 bits contain private field offset. remaining 24 bits are reserved
+    LOP_SETPRIVATEFIELD,
+
     // Enum entry for number of opcodes, not a valid opcode by itself!
     LOP__COUNT
 };
@@ -437,13 +523,43 @@ enum LuauOpcode
 // E encoding: one signed 24-bit value
 #define LUAU_INSN_E(insn) (int32_t(insn) >> 8)
 
+// Auxiliary AB: two 8-bit values, containing registers or small numbers
+// Used in FASTCALL3
+#define LUAU_INSN_AUX_A(aux) ((aux) & 0xff)
+#define LUAU_INSN_AUX_B(aux) (((aux) >> 8) & 0xff)
+
+// Auxiliary KV: unsigned 24-bit constant index
+// Used in LOP_JUMPXEQK* instructions
+#define LUAU_INSN_AUX_KV(aux) ((aux) & 0xffffff)
+
+// Auxiliary KB: 1-bit constant value
+// Used in LOP_JUMPXEQKB instruction
+#define LUAU_INSN_AUX_KB(aux) ((aux) & 0x1)
+
+// Auxiliary NOT: 1-bit negation flag
+// Used in LOP_JUMPXEQK* instructions
+#define LUAU_INSN_AUX_NOT(aux) ((aux) >> 31)
+
+// Auxiliary 16-bit constant index and 16-bit cachedslot
+// Used in LOP_GETUDATAKS, LOP_SETUDATAKS and LOP_NAMECALLUDATA
+#define LUAU_INSN_AUX_KV16(aux) ((aux) & 0xffffu)
+#define LUAU_INSN_AUX_SLOT(aux) ((aux) >> 16)
+
+// Auxiliary NAMECALL, STATIC: 1-bit flags indicating if field is static or access is for namecall
+// Used in LOP_GETPRIVATEFIELD
+#define LUAU_INSN_AUX_STATIC(aux) (((aux) >> 8) & 0x1u)
+#define LUAU_INSN_AUX_NAMECALL(aux) (((aux) >> 9) & 0x1u)
+
+#define LUAU_INSN_FBSLOT_SEALED 0xFFFFFFFF
+
 // Bytecode tags, used internally for bytecode encoded as a string
 enum LuauBytecodeTag
 {
     // Bytecode version; runtime supports [MIN, MAX], compiler emits TARGET by default but may emit a higher version when flags are enabled
     LBC_VERSION_MIN = 3,
-    LBC_VERSION_MAX = 6,
-    LBC_VERSION_TARGET = 6,
+    LBC_VERSION_MAX = 14,
+    LBC_VERSION_TARGET = 14,
+    LBC_VERSION_CLASSES = 100,
     // Type encoding version
     LBC_TYPE_VERSION_MIN = 1,
     LBC_TYPE_VERSION_MAX = 3,
@@ -457,6 +573,13 @@ enum LuauBytecodeTag
     LBC_CONSTANT_TABLE,
     LBC_CONSTANT_CLOSURE,
     LBC_CONSTANT_VECTOR,
+    LBC_CONSTANT_TABLE_WITH_CONSTANTS,
+    LBC_CONSTANT_INTEGER_DEPRECATED, // integers are no longer supported
+    LBC_CONSTANT_CLASS_SHAPE,
+    LBC_CONSTANT_VECTORD,
+
+    /** WARNING: This must always be last. */
+    LBC_CONSTANT__COUNT
 };
 
 // Type table tags
@@ -472,6 +595,9 @@ enum LuauBytecodeType
     LBC_TYPE_USERDATA,
     LBC_TYPE_VECTOR,
     LBC_TYPE_BUFFER,
+    LBC_TYPE_INTEGER_DEPRECATED, // integers are no longer supported
+    LBC_TYPE_CLASS,
+    LBC_TYPE_OBJECT,
 
     LBC_TYPE_ANY = 15,
 
@@ -618,6 +744,28 @@ enum LuauBuiltinFunction
 
     // math.lerp
     LBF_MATH_LERP,
+
+    // vector.lerp
+    LBF_VECTOR_LERP,
+
+    // math.
+    LBF_MATH_ISNAN,
+    LBF_MATH_ISINF,
+    LBF_MATH_ISFINITE,
+
+    // table.create / table.clear
+    // IDs 94..132 are reserved for removed integer fastcalls
+    // when adding new fastcall functions, use slots above this to reclaim spots
+    LBF_TABLE_CREATE = 133,
+    LBF_TABLE_CLEAR,
+
+    // buffer.readvectorf32x* / buffer.writevectorf32x* (N contiguous f32 components)
+    LBF_BUFFER_READVECTORF32X2,
+    LBF_BUFFER_READVECTORF32X3,
+    LBF_BUFFER_READVECTORF32X4,
+    LBF_BUFFER_WRITEVECTORF32X2,
+    LBF_BUFFER_WRITEVECTORF32X3,
+    LBF_BUFFER_WRITEVECTORF32X4,
 };
 
 // Capture type, used in LOP_CAPTURE
@@ -626,6 +774,14 @@ enum LuauCaptureType
     LCT_VAL = 0,
     LCT_REF,
     LCT_UPVAL,
+};
+
+// Class member visibility, used in LOP_NEWCLASSMEMBER
+// Encoded in the bottom bit of B; the upper 7 bits are reserved and must be 0
+enum LuauClassMemberVisibility 
+{
+    LCMV_PUBLIC = 0,
+    LCMV_PRIVATE = 1,
 };
 
 // Proto flag bitmask, stored in Proto::flags
@@ -637,4 +793,16 @@ enum LuauProtoFlag
     LPF_NATIVE_COLD = 1 << 1,
     // used to tag main proto for modules that have at least one function with native attribute
     LPF_NATIVE_FUNCTION = 1 << 2,
+    // function can be inlined
+    LPF_INLINABLE = 1 << 3,
+    // top-level function uses export statements and returns the export table
+    LPF_USES_EXPORT = 1 << 4,
+};
+
+enum LuauFeedbackType
+{
+    LFT_CALLTARGET = 0,
+
+    // The following enumerations appear only in experimental bytecode versions and are subject to change
+    LFT_CONSTRUCT = 1,
 };

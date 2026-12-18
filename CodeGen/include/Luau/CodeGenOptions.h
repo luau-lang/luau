@@ -19,6 +19,16 @@ enum CodeGenFlags
     CodeGen_ColdFunctions = 1 << 1,
 };
 
+enum class CodeGenCounter : unsigned
+{
+    RegularBlockExecuted = 1,
+    FallbackBlockExecuted = 2,
+    VmExitTaken = 3,
+
+    VmRegTagMismatch = 4,
+    VmRegUserdataTag = 5,
+};
+
 using AllocationCallback = void(void* context, void* oldPointer, size_t oldSize, void* newPointer, size_t newSize);
 
 struct IrBuilder;
@@ -48,8 +58,17 @@ enum class HostMetamethod
 
 using HostUserdataOperationBytecodeType = uint8_t (*)(uint8_t type, const char* member, size_t memberLength);
 using HostUserdataMetamethodBytecodeType = uint8_t (*)(uint8_t lhsTy, uint8_t rhsTy, HostMetamethod method);
-using HostUserdataAccessHandler =
-    bool (*)(IrBuilder& builder, uint8_t type, const char* member, size_t memberLength, int resultReg, int sourceReg, int pcpos);
+// directAccessSlot: direct userdata access cachedslot (see lua.h) (0 if unset, -1 when not a direct userdata access)
+using HostUserdataAccessHandler = bool (*)(
+    IrBuilder& builder,
+    uint8_t type,
+    const char* member,
+    size_t memberLength,
+    int resultReg,
+    int sourceReg,
+    int pcpos,
+    int directAccessSlot
+);
 using HostUserdataMetamethodHandler =
     bool (*)(IrBuilder& builder, uint8_t lhsTy, uint8_t rhsTy, int resultReg, IrOp lhs, IrOp rhs, HostMetamethod method, int pcpos);
 using HostUserdataNamecallHandler = bool (*)(
@@ -63,6 +82,9 @@ using HostUserdataNamecallHandler = bool (*)(
     int results,
     int pcpos
 );
+
+using RuntimeBuildResultCallback = void (*)(void* context, const struct CompilationResult& result, const struct CompilationStats& stats);
+using RuntimeBuildLogCallback = void (*)(void* context, const std::string& message);
 
 struct HostIrHooks
 {
@@ -119,8 +141,23 @@ struct CompilationOptions
 
     // null-terminated array of userdata types names that might have custom lowering
     const char* const* userdataTypes = nullptr;
-};
 
+    bool recordCounters = false;
+
+    // Compile with runtime counters which will guide further recompilation of native code
+    bool runtimeFeedback = false;
+
+    // When true, random NOP sleds are inserted between blocks to
+    // make intra-function gadget offsets unpredictable.
+    bool nopPadding = false;
+
+    // Callbacks for runtime build result and internal event log
+    RuntimeBuildResultCallback runtimeBuildResult = nullptr;
+    RuntimeBuildLogCallback runtimeBuildLog = nullptr;
+
+    // Custom userdata provided to the callbacks
+    void* runtimeBuildContext = nullptr;
+};
 
 using AnnotatorFn = void (*)(void* context, std::string& result, int fid, int instpos);
 
@@ -138,7 +175,7 @@ enum class IncludeUseInfo
     Yes
 };
 
-// Output CFG informations like block predecessors, successors and etc
+// Output CFG information like block predecessors, successors and etc
 enum class IncludeCfgInfo
 {
     No,
@@ -173,6 +210,7 @@ struct AssemblyOptions
     bool includeIr = false;
     bool includeOutlinedCode = false;
     bool includeIrTypes = false;
+    bool includeRegSpills = false;
 
     IncludeIrPrefix includeIrPrefix = IncludeIrPrefix::Yes;
     IncludeUseInfo includeUseInfo = IncludeUseInfo::Yes;

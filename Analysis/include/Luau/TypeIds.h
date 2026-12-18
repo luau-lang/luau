@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Luau/DenseHash.h"
+#include "Luau/OrderedSet.h"
 #include "Luau/TypeFwd.h"
 
 #include <vector>
@@ -16,7 +17,7 @@ namespace Luau
 class TypeIds
 {
 private:
-    DenseHashMap<TypeId, bool> types{nullptr};
+    DenseHashMap<TypeId, bool> types;
     std::vector<TypeId> order;
     std::size_t hash = 0;
 
@@ -29,6 +30,12 @@ public:
 
     TypeIds(std::initializer_list<TypeId> tys);
 
+    template <typename Iterator>
+    TypeIds(Iterator first, Iterator last)
+    {
+        insert(first, last);
+    }
+
     TypeIds(const TypeIds&) = default;
     TypeIds& operator=(const TypeIds&) = default;
 
@@ -39,6 +46,8 @@ public:
     /// Erase every element that does not also occur in tys
     void retain(const TypeIds& tys);
     void clear();
+
+    void clearWithoutRealloc();
 
     TypeId front() const;
     iterator begin();
@@ -51,6 +60,9 @@ public:
     size_t size() const;
     bool empty() const;
     size_t count(TypeId ty) const;
+    bool contains(TypeId ty) const;
+
+    void reserve(size_t n);
 
     template<class Iterator>
     void insert(Iterator begin, Iterator end)
@@ -69,5 +81,7 @@ public:
      */
     std::vector<TypeId> take();
 };
+
+using TypePackIds = OrderedSet<TypePackId>;
 
 } // namespace Luau

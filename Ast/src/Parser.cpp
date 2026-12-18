@@ -1,13 +1,17 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "Luau/Parser.h"
 
+#include "Luau/Ast.h"
 #include "Luau/Common.h"
 #include "Luau/TimeTrace.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 #include <errno.h>
 #include <limits.h>
+#include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 LUAU_FASTINTVARIABLE(LuauRecursionLimit, 1000)
@@ -18,9 +22,17 @@ LUAU_FASTINTVARIABLE(LuauParseErrorLimit, 100)
 // flag so that we don't break production games by reverting syntax changes.
 // See docs/SyntaxChanges.md for an explanation.
 LUAU_FASTFLAGVARIABLE(LuauSolverV2)
-LUAU_FASTFLAGVARIABLE(LuauParseStringIndexer)
-LUAU_FASTFLAGVARIABLE(LuauParseAttributeFixUninit)
 LUAU_DYNAMIC_FASTFLAGVARIABLE(DebugLuauReportReturnTypeVariadicWithTypeSuffix, false)
+LUAU_FASTFLAGVARIABLE(LuauExportValueSyntax)
+LUAU_FLAGVERSION(LuauExportValueSyntax, 5)
+
+LUAU_FASTFLAGVARIABLE(LuauNoInline)
+LUAU_FASTFLAGVARIABLE(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAGVARIABLE(LuauExperimentalIfLocalSyntax)
+LUAU_FLAGVERSION(LuauExperimentalIfLocalSyntax, 2)
+LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAGVARIABLE(LuauDeclarationFixCrashOnBadUnicode)
+LUAU_FASTFLAGVARIABLE(LuauTypeGroupInTypeArgumentsLocation)
 
 // Clip with DebugLuauReportReturnTypeVariadicWithTypeSuffix
 bool luau_telemetry_parsed_return_type_variadic_with_type_suffix = false;
@@ -28,17 +40,69 @@ bool luau_telemetry_parsed_return_type_variadic_with_type_suffix = false;
 namespace Luau
 {
 
+using AttributeArgumentsValidator = std::function<std::vector<std::pair<Location, std::string>>(Location, const AstArray<AstExpr*>&)>;
+
 struct AttributeEntry
 {
     const char* name;
     AstAttr::Type type;
+    std::optional<AttributeArgumentsValidator> argsValidator;
+};
+
+std::vector<std::pair<Location, std::string>> deprecatedArgsValidator(Location attrLoc, const AstArray<AstExpr*>& args)
+{
+
+    if (args.size == 0)
+        return {};
+    if (args.size > 1)
+        return {{attrLoc, "@deprecated can be parametrized only by 1 argument"}};
+
+    if (!args.data[0]->is<AstExprTable>())
+        return {{args.data[0]->location, "Unknown argument type for @deprecated"}};
+
+    std::vector<std::pair<Location, std::string>> errors;
+    for (const AstExprTable::Item& item : args.data[0]->as<AstExprTable>()->items)
+    {
+        if (item.kind == AstExprTable::Item::Kind::Record)
+        {
+            AstArray<char> keyString = item.key->as<AstExprConstantString>()->value;
+            std::string key(keyString.data, keyString.size);
+            if (key != "use" && key != "reason")
+            {
+                errors.emplace_back(
+                    item.key->location,
+                    format("Unknown argument '%s' for @deprecated. Only string constants for 'use' and 'reason' are allowed", key.c_str())
+                );
+            }
+            else if (!item.value->is<AstExprConstantString>())
+            {
+                errors.emplace_back(item.value->location, format("Only constant string allowed as value for '%s'", key.c_str()));
+            }
+        }
+        else
+        {
+            errors.emplace_back(item.value->location, "Only constants keys 'use' and 'reason' are allowed for @deprecated attribute");
+        }
+    }
+    return errors;
+}
+
+AttributeEntry kAttributeEntries_DEPRECATED[] = {
+    {"@checked", AstAttr::Type::Checked, {}},
+    {"@native", AstAttr::Type::Native, {}},
+    {"@deprecated", AstAttr::Type::Deprecated, {}},
+    {nullptr, AstAttr::Type::Checked, {}}
 };
 
 AttributeEntry kAttributeEntries[] = {
-    {"@checked", AstAttr::Type::Checked},
-    {"@native", AstAttr::Type::Native},
-    {"@deprecated", AstAttr::Type::Deprecated},
-    {nullptr, AstAttr::Type::Checked}
+    {"checked", AstAttr::Type::Checked, {}},
+    {"native", AstAttr::Type::Native, {}},
+    {"deprecated", AstAttr::Type::Deprecated, deprecatedArgsValidator},
+    {nullptr, AstAttr::Type::Checked, {}}
+};
+
+std::pair<AttributeEntry, Luau::FValue<bool>&> kDebugAttributeEntries[] = {
+    {{"noinline", AstAttr::Type::NoInline, {}}, FFlag::LuauNoInline},
 };
 
 ParseError::ParseError(const Location& location, std::string message)
@@ -182,7 +246,8 @@ ParseResult Parser::parse(const char* buffer, size_t bufferSize, AstNameTable& n
     }
 }
 
-ParseExprResult Parser::parseExpr(const char* buffer, size_t bufferSize, AstNameTable& names, Allocator& allocator, ParseOptions options)
+template<typename Node, typename F>
+ParseNodeResult<Node> Parser::runParse(const char* buffer, size_t bufferSize, AstNameTable& names, Allocator& allocator, ParseOptions options, F f)
 {
     LUAU_TIMETRACE_SCOPE("Parser::parse", "Parser");
 
@@ -190,10 +255,17 @@ ParseExprResult Parser::parseExpr(const char* buffer, size_t bufferSize, AstName
 
     try
     {
-        AstExpr* expr = p.parseExpr();
+        Node* expr = f(p);
         size_t lines = p.lexer.current().location.end.line + (bufferSize > 0 && buffer[bufferSize - 1] != '\n');
 
-        return ParseExprResult{
+        Lexeme eof = p.lexer.next();
+        if (eof.type != Lexeme::Eof)
+        {
+            expr = nullptr;
+            p.parseErrors.emplace_back(eof.location, "Expected end of file");
+        }
+
+        return ParseNodeResult<Node>{
             expr, lines, std::move(p.hotcomments), std::move(p.parseErrors), std::move(p.commentLocations), std::move(p.cstNodeMap)
         };
     }
@@ -202,8 +274,38 @@ ParseExprResult Parser::parseExpr(const char* buffer, size_t bufferSize, AstName
         // when catching a fatal error, append it to the list of non-fatal errors and return
         p.parseErrors.push_back(err);
 
-        return ParseExprResult{nullptr, 0, {}, p.parseErrors, {}, std::move(p.cstNodeMap)};
+        return ParseNodeResult<Node>{nullptr, 0, {}, p.parseErrors, {}, std::move(p.cstNodeMap)};
     }
+}
+
+ParseNodeResult<AstExpr> Parser::parseExpr(const char* buffer, size_t bufferSize, AstNameTable& names, Allocator& allocator, ParseOptions options)
+{
+    return Parser::runParse<AstExpr>(
+        buffer,
+        bufferSize,
+        names,
+        allocator,
+        std::move(options),
+        [](auto&& parser)
+        {
+            return parser.parseExpr();
+        }
+    );
+}
+
+ParseNodeResult<AstType> Parser::parseType(const char* buffer, size_t bufferSize, AstNameTable& names, Allocator& allocator, ParseOptions options)
+{
+    return Parser::runParse<AstType>(
+        buffer,
+        bufferSize,
+        names,
+        allocator,
+        std::move(options),
+        [](auto&& parser)
+        {
+            return parser.parseType();
+        }
+    );
 }
 
 Parser::Parser(const char* buffer, size_t bufferSize, AstNameTable& names, Allocator& allocator, const ParseOptions& options)
@@ -212,8 +314,9 @@ Parser::Parser(const char* buffer, size_t bufferSize, AstNameTable& names, Alloc
     , allocator(allocator)
     , recursionCounter(0)
     , endMismatchSuspect(Lexeme(Location(), Lexeme::Eof))
-    , localMap(AstName())
-    , cstNodeMap(nullptr)
+    , localMap{}
+    , declaredExportBindings{}
+    , cstNodeMap{}
 {
     Function top;
     top.vararg = true;
@@ -334,6 +437,7 @@ AstStatBlock* Parser::parseBlockNoScope()
 // attributes function funcname funcbody |
 // local function Name funcbody |
 // local attributes function Name funcbody |
+// [export | const | local] [open] class Name ... end |
 // local namelist [`=' explist]
 // laststat ::= return [explist] | break
 AstStat* Parser::parseStat()
@@ -354,12 +458,16 @@ AstStat* Parser::parseStat()
     case Lexeme::ReservedFunction:
         return parseFunctionStat(AstArray<AstAttr*>({nullptr, 0}));
     case Lexeme::ReservedLocal:
-        return parseLocal(AstArray<AstAttr*>({nullptr, 0}));
+    {
+        Location start = lexer.current().location;
+        return parseLocal(start, start.begin, {nullptr, 0}, false);
+    }
     case Lexeme::ReservedReturn:
         return parseReturn();
     case Lexeme::ReservedBreak:
         return parseBreak();
     case Lexeme::Attribute:
+    case Lexeme::AttributeOpen:
         return parseAttributeStat();
     default:;
     }
@@ -386,15 +494,73 @@ AstStat* Parser::parseStat()
     if (ident == "type")
         return parseTypeAlias(expr->location, /* exported= */ false, expr->location.begin);
 
-    if (ident == "export" && lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "type")
+    if (FFlag::DebugLuauUserDefinedClasses && ident == "class")
+        return parseClassStat(start, AstStatClass::DeclModifier::None, /* open */ false);
+    else if (FFlag::DebugLuauUserDefinedClasses && ident == "open")
     {
-        Position typeKeywordPosition = lexer.current().location.begin;
-        nextLexeme();
-        return parseTypeAlias(expr->location, /* exported= */ true, typeKeywordPosition);
+        if (lexer.current().type != Lexeme::Name || AstName(lexer.current().name) != "class")
+            return reportStatError(expr->location, copy({expr}), {}, "Incomplete statement: expected a class definition after 'open'");
+
+        nextLexeme(); // consume `class`
+        return parseClassStat(start, AstStatClass::DeclModifier::None, /* open */ true);
     }
+
+    if (ident == "export")
+    {
+        if (FFlag::LuauExportValueSyntax)
+        {
+            Lexeme current = lexer.current();
+
+            bool isExportValue = current.type == Lexeme::ReservedLocal || current.type == Lexeme::ReservedFunction ||
+                                 (current.type == Lexeme::Name && AstName(current.name) == "const");
+
+            if (FFlag::DebugLuauUserDefinedClasses)
+                isExportValue |= current.type == Lexeme::Name && (AstName(current.name) == "class" || AstName(current.name) == "open");
+
+            if (isExportValue)
+            {
+                return parseExportValue(expr->location, expr->location.begin, AstArray<AstAttr*>({nullptr, 0}));
+            }
+            else if (current.type == Lexeme::Name && AstName(current.name) == "type")
+            {
+                Position typeKeywordPosition = current.location.begin;
+                nextLexeme();
+                return parseTypeAlias(expr->location, /* exported= */ true, typeKeywordPosition);
+            }
+        }
+        // TODO: remove with LuauExportValueSyntax
+        else if (FFlag::DebugLuauUserDefinedClasses && AstName(lexer.current().name) == "class")
+        {
+            nextLexeme();
+            return parseClassStat(start, AstStatClass::DeclModifier::Export, /* open */ false);
+        }
+        else if (FFlag::DebugLuauUserDefinedClasses && AstName(lexer.current().name) == "open")
+        {
+            nextLexeme(); // consume `open`
+
+            if (lexer.current().type != Lexeme::Name || AstName(lexer.current().name) != "class")
+                return reportStatError(expr->location, copy({expr}), {}, "Incomplete statement: expected a class definition after 'open'");
+
+            nextLexeme(); // consume `class`
+            return parseClassStat(start, AstStatClass::DeclModifier::Export, /* open */ true);
+        }
+        else
+        {
+            if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "type")
+            {
+                Position typeKeywordPosition = lexer.current().location.begin;
+                nextLexeme();
+                return parseTypeAlias(expr->location, /* exported= */ true, typeKeywordPosition);
+            }
+        }
+    }
+
 
     if (ident == "continue")
         return parseContinue(expr->location);
+
+    if (ident == "const")
+        return parseLocal(expr->location, expr->location.begin, AstArray<AstAttr*>({nullptr, 0}), true);
 
     if (options.allowDeclarationSyntax)
     {
@@ -416,6 +582,15 @@ AstStat* Parser::parseIf()
 
     nextLexeme(); // if / elseif
 
+    if (FFlag::LuauExperimentalIfLocalSyntax)
+    {
+        if (lexer.current().type == Lexeme::ReservedLocal)
+            return parseIfLocalCondition(start);
+
+        if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "const" && lexer.lookahead().type == Lexeme::Name)
+            return parseIfLocalCondition(start);
+    }
+
     AstExpr* cond = parseExpr();
 
     Lexeme matchThen = lexer.current();
@@ -425,9 +600,74 @@ AstStat* Parser::parseIf()
 
     AstStatBlock* thenbody = parseBlock();
 
-    AstStat* elsebody = nullptr;
     Location end = start;
     std::optional<Location> elseLocation;
+    AstStat* elsebody = parseElseBody(start, matchThen, thenbody, end, elseLocation);
+
+    return allocator.alloc<AstStatIf>(Location(start, end), cond, thenbody, elsebody, thenLocation, elseLocation);
+}
+
+// (`if' | `elseif') (`local' | `const') binding `=' exp then block {elseif exp then block} [else block] end
+//
+// LUAU_NOINLINE keeps the `if local`/`if const` locals off parseIf's frame: parseIf recurses through
+// long if/elseif chains and this variant is rarely taken. `start` is the location of the already-
+// consumed `if`/`elseif` keyword; the current lexeme is the `local`/`const` keyword.
+LUAU_NOINLINE AstStat* Parser::parseIfLocalCondition(const Location& start)
+{
+    LUAU_ASSERT(FFlag::LuauExperimentalIfLocalSyntax);
+
+    bool condIsConst = (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "const");
+    std::optional<Location> condKeywordLocation = lexer.current().location;
+    nextLexeme(); // consume 'local' or 'const'
+
+    Binding binding = parseBinding(condIsConst);
+
+    if (lexer.current().type == ',')
+        report(lexer.current().location, "Expected '=' after variable name in 'if local', got ','; only a single binding is allowed");
+
+    std::optional<Location> equalsPosition;
+    if (lexer.current().type == '=')
+        equalsPosition = lexer.current().location;
+    expectAndConsume('=', "if local declaration");
+
+    AstExpr* cond = parseExpr();
+
+    unsigned int localsBegin = saveLocals();
+    AstLocal* condLocal = pushLocal(binding);
+
+    Lexeme matchThen = lexer.current();
+    std::optional<Location> thenLocation;
+    if (expectAndConsume(Lexeme::ReservedThen, "if statement"))
+        thenLocation = matchThen.location;
+
+    AstStatBlock* thenbody = parseBlock();
+
+    // Restore locals after then-block so condLocal is not visible in else/elseif
+    restoreLocals(localsBegin);
+
+    Location end = start;
+    std::optional<Location> elseLocation;
+    AstStat* elsebody = parseElseBody(start, matchThen, thenbody, end, elseLocation);
+
+    AstStatIf* node = allocator.alloc<AstStatIf>(
+        Location(start, end), cond, thenbody, elsebody, thenLocation, elseLocation, condLocal, condIsConst, condKeywordLocation, equalsPosition
+    );
+    if (options.storeCstData)
+        cstNodeMap[node] = allocator.alloc<CstStatIf>(binding.annotation ? binding.colonPosition : Position::missing());
+    return node;
+}
+
+AstStat* Parser::parseElseBody(
+    const Location& start,
+    const Lexeme& matchThen,
+    AstStatBlock* thenbody,
+    Location& end,
+    std::optional<Location>& elseLocation
+)
+{
+    AstStat* elsebody = nullptr;
+    end = start;
+    elseLocation = std::nullopt;
 
     if (lexer.current().type == Lexeme::ReservedElseif)
     {
@@ -467,7 +707,7 @@ AstStat* Parser::parseIf()
             thenbody->hasEnd = hasEnd;
     }
 
-    return allocator.alloc<AstStatIf>(Location(start, end), cond, thenbody, elsebody, thenLocation, elseLocation);
+    return elsebody;
 }
 
 // while exp do block end
@@ -476,6 +716,15 @@ AstStat* Parser::parseWhile()
     Location start = lexer.current().location;
 
     nextLexeme(); // while
+
+    if (FFlag::LuauExperimentalWhileLocalSyntax)
+    {
+        if (lexer.current().type == Lexeme::ReservedLocal)
+            return parseWhileLocalCondition(start);
+
+        if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "const" && lexer.lookahead().type == Lexeme::Name)
+            return parseWhileLocalCondition(start);
+    }
 
     AstExpr* cond = parseExpr();
 
@@ -496,6 +745,59 @@ AstStat* Parser::parseWhile()
     return allocator.alloc<AstStatWhile>(Location(start, end), cond, body, hasDo, matchDo.location);
 }
 
+// while (`local' | `const') binding `=' exp do block end
+//
+// LUAU_NOINLINE keeps the `while local`/`while const` locals off parseWhile's frame since this variant is rarely taken.
+// `start` is the location of the already-consumed `while` keyword; the current lexeme is the `local`/`const` keyword.
+LUAU_NOINLINE AstStat* Parser::parseWhileLocalCondition(const Location& start)
+{
+    LUAU_ASSERT(FFlag::LuauExperimentalWhileLocalSyntax);
+
+    bool condIsConst = (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "const");
+    std::optional<Location> condKeywordLocation = lexer.current().location;
+    nextLexeme(); // consume 'local' or 'const'
+
+    Binding binding = parseBinding(condIsConst);
+
+    if (lexer.current().type == ',')
+        report(lexer.current().location, "Expected '=' after variable name in 'while local', got ','; only a single binding is allowed");
+
+    std::optional<Location> equalsPosition;
+    if (lexer.current().type == '=')
+        equalsPosition = lexer.current().location;
+    expectAndConsume('=', "while local declaration");
+
+    // The binding is not visible in its own condition expression; it is re-evaluated each iteration.
+    AstExpr* cond = parseExpr();
+
+    Lexeme matchDo = lexer.current();
+    bool hasDo = expectAndConsume(Lexeme::ReservedDo, "while loop");
+
+    // Push the binding so it is in scope for the loop body only, then restore after the body.
+    unsigned int localsBegin = saveLocals();
+    AstLocal* condLocal = pushLocal(binding);
+
+    functionStack.back().loopDepth++;
+
+    AstStatBlock* body = parseBlock();
+
+    functionStack.back().loopDepth--;
+
+    restoreLocals(localsBegin);
+
+    Location end = lexer.current().location;
+
+    bool hasEnd = expectMatchEndAndConsume(Lexeme::ReservedEnd, matchDo);
+    body->hasEnd = hasEnd;
+
+    AstStatWhile* node = allocator.alloc<AstStatWhile>(
+        Location{start, end}, cond, body, hasDo, matchDo.location, condLocal, condIsConst, condKeywordLocation, equalsPosition
+    );
+    if (options.storeCstData)
+        cstNodeMap[node] = allocator.alloc<CstStatWhile>(binding.annotation ? binding.colonPosition : Position::missing());
+    return node;
+}
+
 // repeat block until exp
 AstStat* Parser::parseRepeat()
 {
@@ -512,9 +814,9 @@ AstStat* Parser::parseRepeat()
 
     functionStack.back().loopDepth--;
 
-    Position untilPosition = lexer.current().location.begin;
     bool hasUntil = expectMatchEndAndConsume(Lexeme::ReservedUntil, matchRepeat);
     body->hasEnd = hasUntil;
+    Position untilPosition = hasUntil ? lexer.previousLocation().begin : Position::missing();
 
     AstExpr* cond = parseExpr();
 
@@ -534,6 +836,8 @@ AstStat* Parser::parseDo()
     Lexeme matchDo = lexer.current();
     nextLexeme(); // do
 
+    Position statsStart = lexer.current().location.begin;
+
     AstStatBlock* body = parseBlock();
 
     body->location.begin = start.begin;
@@ -544,7 +848,7 @@ AstStat* Parser::parseDo()
         body->location.end = endLocation.end;
 
     if (options.storeCstData)
-        cstNodeMap[body] = allocator.alloc<CstStatDo>(endLocation.begin);
+        cstNodeMap[body] = allocator.alloc<CstStatDo>(statsStart, body->hasEnd ? endLocation.begin : Position::missing());
 
     return body;
 }
@@ -590,12 +894,12 @@ AstStat* Parser::parseFor()
 
         AstExpr* from = parseExpr();
 
-        Position endCommaPosition = lexer.current().location.begin;
-        expectAndConsume(',', "index range");
+        bool hasEndComma = expectAndConsume(',', "index range");
+        Position endCommaPosition = hasEndComma ? lexer.previousLocation().begin : Position::missing();
 
         AstExpr* to = parseExpr();
 
-        std::optional<Position> stepCommaPosition = std::nullopt;
+        Position stepCommaPosition = Position::missing();
         AstExpr* step = nullptr;
 
         if (lexer.current().type == ',')
@@ -742,13 +1046,16 @@ AstExpr* Parser::parseFunctionName(bool& hasself, AstName& debugname)
     return expr;
 }
 
-// function funcname funcbody
-AstStat* Parser::parseFunctionStat(const AstArray<AstAttr*>& attributes)
+static bool isExprLValue(AstExpr* expr)
 {
-    Location start = lexer.current().location;
+    return (expr->is<AstExprLocal>() && !expr->as<AstExprLocal>()->local->isConst) || expr->is<AstExprGlobal>() || expr->is<AstExprIndexExpr>() ||
+           expr->is<AstExprIndexName>();
+}
 
-    if (attributes.size > 0)
-        start = attributes.data[0]->location;
+// function funcname funcbody
+AstStatFunction* Parser::parseFunctionStat(const AstArray<AstAttr*>& attributes, TempVector<CstAttrList*>* cstAttrLists)
+{
+    Location start = getAttributeStartLocation(attributes, cstAttrLists, lexer.current().location);
 
     Lexeme matchFunction = lexer.current();
     nextLexeme();
@@ -756,6 +1063,12 @@ AstStat* Parser::parseFunctionStat(const AstArray<AstAttr*>& attributes)
     bool hasself = false;
     AstName debugname;
     AstExpr* expr = parseFunctionName(hasself, debugname);
+
+    if (!isExprLValue(expr))
+    {
+        expr = FFlag::LuauExportValueSyntax ? reportLValueError(expr)
+                                            : reportExprError(expr->location, copy({expr}), "Assigned expression must be a variable or a field");
+    }
 
     matchRecoveryStopOnToken[Lexeme::ReservedEnd]++;
 
@@ -765,75 +1078,49 @@ AstStat* Parser::parseFunctionStat(const AstArray<AstAttr*>& attributes)
 
     AstStatFunction* node = allocator.alloc<AstStatFunction>(Location(start, body->location), expr, body);
     if (options.storeCstData)
-        cstNodeMap[node] = allocator.alloc<CstStatFunction>(matchFunction.location.begin);
+        cstNodeMap[node] = cstAttrLists ? allocator.alloc<CstStatFunction>(copy(*cstAttrLists), matchFunction.location.begin)
+                                        : allocator.alloc<CstStatFunction>(matchFunction.location.begin);
+
     return node;
 }
 
-
-std::pair<bool, AstAttr::Type> Parser::validateAttribute_DEPRECATED(const char* attributeName, const TempVector<AstAttr*>& attributes)
+std::optional<AstAttr::Type> Parser::validateAttribute(
+    Location loc,
+    const char* attributeName,
+    const TempVector<AstAttr*>& attributes,
+    const AstArray<AstExpr*>& args
+)
 {
-    LUAU_ASSERT(!FFlag::LuauParseAttributeFixUninit);
-
-    AstAttr::Type type;
-
-    // check if the attribute name is valid
-
-    bool found = false;
-
-    for (int i = 0; kAttributeEntries[i].name; ++i)
-    {
-        found = !strcmp(attributeName, kAttributeEntries[i].name);
-        if (found)
-        {
-            type = kAttributeEntries[i].type;
-            break;
-        }
-    }
-
-    if (!found)
-    {
-        if (strlen(attributeName) == 1)
-            report(lexer.current().location, "Attribute name is missing");
-        else
-            report(lexer.current().location, "Invalid attribute '%s'", attributeName);
-    }
-    else
-    {
-        // check that attribute is not duplicated
-        for (const AstAttr* attr : attributes)
-        {
-            if (attr->type == type)
-            {
-                report(lexer.current().location, "Cannot duplicate attribute '%s'", attributeName);
-            }
-        }
-    }
-
-    return {found, type};
-}
-
-std::optional<AstAttr::Type> Parser::validateAttribute(const char* attributeName, const TempVector<AstAttr*>& attributes)
-{
-    LUAU_ASSERT(FFlag::LuauParseAttributeFixUninit);
-
     // check if the attribute name is valid
     std::optional<AstAttr::Type> type;
+    std::optional<AttributeArgumentsValidator> argsValidator;
 
     for (int i = 0; kAttributeEntries[i].name; ++i)
     {
         if (strcmp(attributeName, kAttributeEntries[i].name) == 0)
         {
             type = kAttributeEntries[i].type;
+            argsValidator = kAttributeEntries[i].argsValidator;
+            break;
+        }
+    }
+
+    for (const auto& [attributeEntry, fflagBool] : kDebugAttributeEntries)
+    {
+        if (fflagBool && strcmp(attributeName, attributeEntry.name) == 0)
+        {
+            type = attributeEntry.type;
+            argsValidator = attributeEntry.argsValidator;
             break;
         }
     }
 
     if (!type)
     {
-        if (strlen(attributeName) == 1)
-            report(lexer.current().location, "Attribute name is missing");
+        if (strlen(attributeName) == 0)
+            report(loc, "Attribute name is missing");
         else
-            report(lexer.current().location, "Invalid attribute '%s'", attributeName);
+            report(loc, "Invalid attribute '@%s'", attributeName);
     }
     else
     {
@@ -841,55 +1128,188 @@ std::optional<AstAttr::Type> Parser::validateAttribute(const char* attributeName
         for (const AstAttr* attr : attributes)
         {
             if (attr->type == *type)
-                report(lexer.current().location, "Cannot duplicate attribute '%s'", attributeName);
+                report(loc, "Cannot duplicate attribute '@%s'", attributeName);
+        }
+        if (argsValidator)
+        {
+            auto errorsToReport = (*argsValidator)(loc, args);
+            for (const auto& [errorLoc, msg] : errorsToReport)
+            {
+                report(errorLoc, "%s", msg.c_str());
+            }
         }
     }
 
     return type;
 }
 
+// attrlist = '@[' parattr {',' parattr} ']'
+void Parser::parseAttrList(TempVector<AstAttr*>& attributes, TempVector<CstAttrList*>* cstAttrLists)
+{
+    Lexeme open = lexer.current();
+
+    LUAU_ASSERT(open.type == Lexeme::Type::AttributeOpen);
+
+    nextLexeme();
+
+    AstArray<AstExpr*> empty;
+    TempVector<Position> commaPositions(scratchPosition);
+
+    if (lexer.current().type != ']')
+    {
+        while (true)
+        {
+            Name name = parseName("attribute name");
+
+            Location nameLoc = name.location;
+            const char* attrName = name.name.value;
+
+            Lexeme argOpen = lexer.current();
+            Lexeme::Type argOpenType = argOpen.type;
+
+            if (argOpenType == Lexeme::RawString || argOpenType == Lexeme::QuotedString || argOpenType == '{' || argOpenType == '(')
+            {
+                Position openParenPosition = argOpenType == '(' ? argOpen.location.begin : Position::missing();
+                TempVector<Position> argCommaPositions(scratchPosition2);
+                Position closeParenPosition = Position::missing();
+
+                auto [args, argsLocation, _exprLocation] =
+                    options.storeCstData ? parseCallList(&argCommaPositions, &closeParenPosition) : parseCallList(nullptr, nullptr);
+
+                for (const AstExpr* arg : args)
+                {
+                    if (!isConstantLiteral(arg) && !isLiteralTable(arg))
+                        report(argsLocation, "Only literals can be passed as arguments for attributes");
+                }
+
+                std::optional<AstAttr::Type> type = validateAttribute(nameLoc, attrName, attributes, args);
+
+                AstAttr* node =
+                    allocator.alloc<AstAttr>(Location(nameLoc, argsLocation), type.value_or(AstAttr::Type::Unknown), args, AstName(attrName));
+
+                if (options.storeCstData)
+                    cstNodeMap[node] = allocator.alloc<CstParametrizedAttr>(openParenPosition, closeParenPosition, copy(argCommaPositions));
+
+                attributes.push_back(node);
+            }
+            else
+            {
+                std::optional<AstAttr::Type> type = validateAttribute(nameLoc, attrName, attributes, empty);
+
+                AstAttr* node = allocator.alloc<AstAttr>(nameLoc, type.value_or(AstAttr::Type::Unknown), empty, AstName(attrName));
+
+                if (options.storeCstData)
+                    cstNodeMap[node] = allocator.alloc<CstAttr>(/* hasAt */ false);
+
+                attributes.push_back(node);
+            }
+
+            const Lexeme& current = lexer.current();
+            if (current.type == ',')
+            {
+                if (options.storeCstData)
+                    commaPositions.push_back(current.location.begin);
+
+                nextLexeme();
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
+    else
+    {
+        report(Location(open.location, lexer.current().location), "Attribute list cannot be empty");
+
+        // autocomplete expects at least one unknown attribute.
+        AstAttr* node = allocator.alloc<AstAttr>(Location(open.location, lexer.current().location), AstAttr::Type::Unknown, empty, nameError);
+
+        if (options.storeCstData)
+            cstNodeMap[node] = allocator.alloc<CstAttr>(/* hasAt */ false);
+
+        attributes.push_back(node);
+    }
+
+    bool closingBracketFound = expectMatchAndConsume(']', open);
+
+    if (options.storeCstData)
+    {
+        LUAU_ASSERT(cstAttrLists);
+        cstAttrLists->push_back(allocator.alloc<CstAttrList>(
+            open.location.begin, closingBracketFound ? lexer.previousLocation().begin : Position::missing(), copy(commaPositions)
+        ));
+    }
+}
+
 // attribute ::= '@' NAME
 void Parser::parseAttribute(TempVector<AstAttr*>& attributes)
 {
+    AstArray<AstExpr*> empty;
+
     LUAU_ASSERT(lexer.current().type == Lexeme::Type::Attribute);
 
     Location loc = lexer.current().location;
 
-    if (FFlag::LuauParseAttributeFixUninit)
-    {
-        const char* name = lexer.current().name;
-        std::optional<AstAttr::Type> type = validateAttribute(name, attributes);
+    const char* name = lexer.current().name;
+    std::optional<AstAttr::Type> type = validateAttribute(loc, name, attributes, empty);
 
-        nextLexeme();
+    nextLexeme();
 
-        if (type)
-            attributes.push_back(allocator.alloc<AstAttr>(loc, *type));
-    }
-    else
-    {
-        const char* name = lexer.current().name;
-        const auto [found, type] = validateAttribute_DEPRECATED(name, attributes);
-
-        nextLexeme();
-
-        if (found)
-            attributes.push_back(allocator.alloc<AstAttr>(loc, type));
-    }
+    AstAttr* node = allocator.alloc<AstAttr>(loc, type.value_or(AstAttr::Type::Unknown), empty, AstName(name));
+    attributes.push_back(node);
+    if (options.storeCstData)
+        cstNodeMap[node] = allocator.alloc<CstAttr>(/* hasAt */ true);
 }
 
 // attributes ::= {attribute}
-AstArray<AstAttr*> Parser::parseAttributes()
+AstArray<AstAttr*> Parser::parseAttributes(TempVector<CstAttrList*>* cstAttrLists)
 {
     Lexeme::Type type = lexer.current().type;
 
-    LUAU_ASSERT(type == Lexeme::Attribute);
+    LUAU_ASSERT(type == Lexeme::Attribute || type == Lexeme::AttributeOpen);
 
     TempVector<AstAttr*> attributes(scratchAttr);
 
-    while (lexer.current().type == Lexeme::Attribute)
-        parseAttribute(attributes);
+    while (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
+    {
+        if (lexer.current().type == Lexeme::Type::Attribute)
+            parseAttribute(attributes);
+        else
+            parseAttrList(attributes, cstAttrLists);
+    }
 
     return copy(attributes);
+}
+
+Location Parser::getAttributeStartLocation(
+    const AstArray<AstAttr*>& attributes,
+    const TempVector<CstAttrList*>* cstAttrLists,
+    const Location& defaultLocation
+)
+{
+    if (attributes.size > 0)
+    {
+        if (cstAttrLists && cstAttrLists->size() > 0)
+        {
+            Location firstAttrLocation = attributes.data[0]->location;
+            const Position atBracketPosition = (*cstAttrLists)[0]->atBracketPosition;
+
+            if (firstAttrLocation.begin < atBracketPosition)
+                return firstAttrLocation;
+            else
+                return Location(atBracketPosition, atBracketPosition);
+        }
+        else
+            return attributes.data[0]->location;
+    }
+    else if (cstAttrLists && cstAttrLists->size() > 0)
+    {
+        const Position atBracketPosition = (*cstAttrLists)[0]->atBracketPosition;
+        return Location(atBracketPosition, atBracketPosition);
+    }
+    else
+        return defaultLocation;
 }
 
 // attributes local function Name funcbody
@@ -898,45 +1318,92 @@ AstArray<AstAttr*> Parser::parseAttributes()
 // declare Name '{' Name ':' attributes `(' [parlist] `)' [`:` Type] '}'
 AstStat* Parser::parseAttributeStat()
 {
-    AstArray<AstAttr*> attributes = parseAttributes();
+    const Location startLocation = lexer.current().location;
+
+    AstArray<AstAttr*> attributes;
+    TempVector<CstAttrList*> cstAttrLists(scratchCstAttrList);
+    attributes = parseAttributes(&cstAttrLists);
 
     Lexeme::Type type = lexer.current().type;
 
     switch (type)
     {
     case Lexeme::Type::ReservedFunction:
-        return parseFunctionStat(attributes);
+        return parseFunctionStat(attributes, &cstAttrLists);
     case Lexeme::Type::ReservedLocal:
-        return parseLocal(attributes);
+        return parseLocal(
+            getAttributeStartLocation(attributes, &cstAttrLists, startLocation), lexer.current().location.begin, attributes, false, &cstAttrLists
+        );
     case Lexeme::Type::Name:
+    {
+        if (FFlag::LuauExportValueSyntax && AstName(lexer.current().name) == "export")
+        {
+            Location keywordLoc = lexer.current().location;
+            nextLexeme();
+            return parseExportValue(getAttributeStartLocation(attributes, &cstAttrLists, startLocation), keywordLoc.begin, attributes, &cstAttrLists);
+        }
+
+        if (strcmp("const", lexer.current().data) == 0)
+        {
+            Location keywordLoc = lexer.current().location;
+            nextLexeme();
+            return parseLocal(getAttributeStartLocation(attributes, &cstAttrLists, startLocation), keywordLoc.begin, attributes, true, &cstAttrLists);
+        }
         if (options.allowDeclarationSyntax && !strcmp("declare", lexer.current().data))
         {
             AstExpr* expr = parsePrimaryExpr(/* asStatement= */ true);
             return parseDeclaration(expr->location, attributes);
         }
+    }
         [[fallthrough]];
     default:
         return reportStatError(
             lexer.current().location,
             {},
             {},
-            "Expected 'function', 'local function', 'declare function' or a function type declaration after attribute, but got %s instead",
+            "Expected 'function', 'local function', 'const function', 'declare function' or a function type declaration after attribute, but got "
+            "%s instead",
             lexer.current().toString().c_str()
         );
     }
 }
 
-// local function Name funcbody |
-// local bindinglist [`=' explist]
-AstStat* Parser::parseLocal(const AstArray<AstAttr*>& attributes)
+bool isEnoughValues(TempVector<AstExpr*>& values, size_t expected)
 {
-    Location start = lexer.current().location;
+    if (values.size() > 0)
+    {
+        AstExpr* last = values.back();
+        if (last->is<AstExprCall>() || last->is<AstExprVarargs>())
+            return true;
+    }
+    return values.size() == expected;
+}
 
-    if (attributes.size > 0)
-        start = attributes.data[0]->location;
+AstStat* Parser::parseLocal(
+    const Location start,
+    const Position keywordPosition,
+    const AstArray<AstAttr*>& attributes,
+    bool isConst,
+    TempVector<CstAttrList*>* cstAttrLists
+)
+{
+    if (!isConst)
+        nextLexeme(); // local
 
-    Position localKeywordPosition = lexer.current().location.begin;
-    nextLexeme(); // local
+    if (FFlag::DebugLuauUserDefinedClasses && atClassKeyword())
+    {
+        bool open = AstName(lexer.current().name) == "open";
+        if (open)
+            nextLexeme(); // consume `open`
+
+        nextLexeme(); // consume `class`
+
+        // Attributes on classes are not supported yet (CLI-200853); report and keep parsing the body for recovery.
+        if (attributes.size != 0)
+            report(start, "Attributes are not supported on class declarations");
+
+        return parseClassStat(start, isConst ? AstStatClass::DeclModifier::Const : AstStatClass::DeclModifier::Local, open);
+    }
 
     if (lexer.current().type == Lexeme::ReservedFunction)
     {
@@ -953,15 +1420,20 @@ AstStat* Parser::parseLocal(const AstArray<AstAttr*>& attributes)
 
         matchRecoveryStopOnToken[Lexeme::ReservedEnd]++;
 
-        auto [body, var] = parseFunctionBody(false, matchFunction, name.name, &name, attributes);
+        auto [body, var] = parseFunctionBody(false, matchFunction, name.name, &name, attributes, isConst);
 
         matchRecoveryStopOnToken[Lexeme::ReservedEnd]--;
 
         Location location{start.begin, body->location.end};
 
-        AstStatLocalFunction* node = allocator.alloc<AstStatLocalFunction>(location, var, body);
+        AstStatLocalFunction* node =
+            allocator.alloc<AstStatLocalFunction>(location, var, body, isConst, isConst ? keywordPosition : Position::missing());
         if (options.storeCstData)
-            cstNodeMap[node] = allocator.alloc<CstStatLocalFunction>(localKeywordPosition, functionKeywordPosition);
+        {
+            cstNodeMap[node] = cstAttrLists != nullptr
+                                   ? allocator.alloc<CstStatLocalFunction>(copy(*cstAttrLists), keywordPosition, functionKeywordPosition)
+                                   : allocator.alloc<CstStatLocalFunction>(keywordPosition, functionKeywordPosition);
+        }
         return node;
     }
     else
@@ -982,9 +1454,9 @@ AstStat* Parser::parseLocal(const AstArray<AstAttr*>& attributes)
         TempVector<Binding> names(scratchBinding);
         AstArray<Position> varsCommaPositions;
         if (options.storeCstData)
-            parseBindingList(names, false, &varsCommaPositions);
+            parseBindingList(names, false, &varsCommaPositions, nullptr, nullptr, isConst);
         else
-            parseBindingList(names);
+            parseBindingList(names, false, nullptr, nullptr, nullptr, isConst);
 
         matchRecoveryStopOnToken['=']--;
 
@@ -1009,11 +1481,23 @@ AstStat* Parser::parseLocal(const AstArray<AstAttr*>& attributes)
 
         Location end = values.empty() ? lexer.previousLocation() : values.back()->location;
 
-        AstStatLocal* node = allocator.alloc<AstStatLocal>(Location(start, end), copy(vars), copy(values), equalsSignLocation);
+        AstStatLocal* node = allocator.alloc<AstStatLocal>(Location(start, end), copy(vars), copy(values), equalsSignLocation, isConst);
         if (options.storeCstData)
         {
             cstNodeMap[node] = allocator.alloc<CstStatLocal>(extractAnnotationColonPositions(names), varsCommaPositions, copy(valuesCommaPositions));
         }
+
+        // It is a syntax error when a const declaration *definitely* does
+        // not have enough values, for example:
+        //
+        //  const foo
+        //  const bar, baz = 42
+        //
+        // Both error as there's probably user error (`foo` and `baz` can
+        // only ever be `nil`). We report an error but return the
+        // declaration as-is, as it's still reasonable syntactically.
+        if (isConst && !isEnoughValues(values, vars.size()))
+            report(node->location, "Missing initializer in const declaration");
 
         return node;
     }
@@ -1037,6 +1521,15 @@ AstStat* Parser::parseReturn()
     AstStatReturn* node = allocator.alloc<AstStatReturn>(Location(start, end), copy(list));
     if (options.storeCstData)
         cstNodeMap[node] = allocator.alloc<CstStatReturn>(copy(commaPositions));
+
+    if (FFlag::LuauExportValueSyntax && functionStack.size() == 1)
+    {
+        if (!declaredExportBindings.empty())
+            report(node->location, "Exporting values is not compatible with top-level return (export/return conflict)");
+
+        hasModuleReturn = true;
+    }
+
     return node;
 }
 
@@ -1057,17 +1550,17 @@ AstStat* Parser::parseTypeAlias(const Location& start, bool exported, Position t
     if (!name)
         name = Name(nameError, lexer.current().location);
 
-    Position genericsOpenPosition{0, 0};
+    Position genericsOpenPosition = Position::missing();
     AstArray<Position> genericsCommaPositions;
-    Position genericsClosePosition{0, 0};
+    Position genericsClosePosition = Position::missing();
     auto [generics, genericPacks] = options.storeCstData
                                         ? parseGenericTypeList(
                                               /* withDefaultValues= */ true, &genericsOpenPosition, &genericsCommaPositions, &genericsClosePosition
                                           )
                                         : parseGenericTypeList(/* withDefaultValues= */ true);
 
-    Position equalsPosition = lexer.current().location.begin;
-    expectAndConsume('=', "type alias");
+    bool equalsFound = expectAndConsume('=', "type alias");
+    Position equalsPosition = equalsFound ? lexer.previousLocation().begin : Position::missing();
 
     AstType* type = parseType();
 
@@ -1078,6 +1571,311 @@ AstStat* Parser::parseTypeAlias(const Location& start, bool exported, Position t
             typeKeywordPosition, genericsOpenPosition, genericsCommaPositions, genericsClosePosition, equalsPosition
         );
     return node;
+}
+
+namespace
+{
+
+const std::unordered_set<std::string> kAllowedMetamethods{
+    "__init",
+    "__call",
+    "__concat",
+    "__unm",
+    "__add",
+    "__sub",
+    "__mul",
+    "__div",
+    "__mod",
+    "__pow",
+    "__tostring",
+    "__eq",
+    "__lt",
+    "__le",
+    "__iter",
+    "__len",
+    "__idiv",
+};
+
+const std::unordered_set<std::string> kExplicitlyDisallowedMetamethods{
+    "__index",
+    "__newindex",
+    "__mode",
+    "__metatable",
+    "__type",
+};
+
+constexpr size_t kMaxClassPrivateProperties = 255;
+
+// A single leading underscore marks a private member. Metamethod names begin with
+// '__' and are public, so they are deliberately excluded: `self.__tostring` inside
+// a method body must remain an ordinary property access.
+bool isPrivateFieldName(const AstName& name)
+{
+    return name.value && name.value[0] == '_' && name.value[1] != '_';
+}
+
+// Returns the diagnostic for a class member whose name is illegal for its access
+// modifier, or nullptr when the name is acceptable. Public '__' names are reported
+// as nullptr here because they are metamethods, validated against
+// kAllowedMetamethods / kExplicitlyDisallowedMetamethods instead.
+const char* getClassFieldNameError(const AstName& name, AstClassAccess access)
+{
+    LUAU_ASSERT(name.value);
+
+    if (access == AstClassAccess::Private)
+    {
+        if (strncmp(name.value, "__", 2) == 0)
+            return "Private class properties cannot start with '__'";
+        else if (name.value[0] != '_')
+            return "Private class properties must begin with '_'";
+    }
+    else if (isPrivateFieldName(name))
+        return "Public class properties cannot begin with '_'";
+
+    return nullptr;
+}
+
+} // namespace
+
+bool Parser::atClassKeyword()
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+    if (lexer.current().type != Lexeme::Name)
+        return false;
+
+    // `class` and `open` are contextual keywords, so `local class = 5` and `local open, x = 1, 2` must keep parsing as
+    // binding lists. We commit to a class declaration only when a name follows, which is the same heuristic `const` uses.
+    if (AstName(lexer.current().name) == "class")
+        return lexer.lookahead().type == Lexeme::Name;
+
+    if (AstName(lexer.current().name) == "open")
+        return lexer.lookahead().type == Lexeme::Name && AstName(lexer.lookahead().name) == "class";
+
+    return false;
+}
+
+// classStatement ::= [`local` | `const` | `export`] [`open`] `class` Name classProps `end`
+// classProps ::= classProp [classProps]
+// classProp ::= name [: classQualifier* type]
+LUAU_NOINLINE AstStat* Parser::parseClassStat(const Location& start, AstStatClass::DeclModifier declModifier, bool open)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+    std::optional<Name> name = parseNameOpt("class name");
+
+    // Use error name if the name is missing
+    if (!name)
+        name = Name(nameError, lexer.current().location);
+
+    AstExpr* super = nullptr;
+    if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "extends")
+    {
+        nextLexeme();
+
+        super = parseClassRefExpr();
+    }
+
+    AstLocal* nameLocal = nullptr;
+    AstExpr* nameExpr = nullptr;
+
+    if (declModifier == AstStatClass::DeclModifier::None)
+    {
+        // The assignment form writes to an existing binding, so the name resolves exactly as it would in an expression.
+        if (AstLocal* const* existing = localMap.find(name->name); existing && *existing)
+        {
+            AstLocal* local = *existing;
+            if (local->functionDepth < typeFunctionDepth)
+                return reportStatError(lexer.current().location, {}, {}, "Type function cannot assign to outer local '%s'", local->name.value);
+
+            nameExpr = allocator.alloc<AstExprLocal>(name->location, local, local->functionDepth != functionStack.size() - 1);
+        }
+        else
+            nameExpr = allocator.alloc<AstExprGlobal>(name->location, name->name);
+
+        if (!isExprLValue(nameExpr))
+            nameExpr = reportLValueError(nameExpr);
+    }
+    else
+    {
+        nameLocal = pushLocal(
+            Binding(*name, nullptr, {0, 0}, declModifier == AstStatClass::DeclModifier::Const || declModifier == AstStatClass::DeclModifier::Export)
+        );
+    }
+
+    TempVector<AstClassMember> declarations(scratchClassDeclarations);
+
+    // TODO: This does not seem particularly performant, but we need to
+    // establish the invariant that properties and methods share a
+    // namespace, so writing something like:
+    //
+    //  class Foo
+    //      public x
+    //      function x() end
+    //  end
+    //
+    // ... must fail. This gets the job done but maybe we can do something
+    // slightly more performant here (e.g.: a "scratch" set).
+    DenseHashSet<AstName> classMemberNamespace;
+
+    size_t privateFieldCount = 0;
+    size_t privateMethodCount = 0;
+
+    while (lexer.current().type != Lexeme::ReservedEnd && lexer.current().type != Lexeme::Eof)
+    {
+        std::optional<AstClassAccess> access;
+        std::optional<Location> qualifierLocation;
+        if (lexer.current().type == Lexeme::Name)
+        {
+            AstName currName = AstName(lexer.current().name);
+            if (currName == "public")
+            {
+                access = AstClassAccess::Public;
+                qualifierLocation = lexer.current().location;
+                nextLexeme();
+            }
+            else if (currName == "private")
+            {
+                access = AstClassAccess::Private;
+                qualifierLocation = lexer.current().location;
+                nextLexeme();
+            }
+        }
+
+        // If we saw a qualifier _and_ the current token is not `function`,
+        // assume this is a property.
+        if (access && lexer.current().type != Lexeme::ReservedFunction)
+        {
+            std::optional<Name> propName = parseNameOpt("class property name");
+            if (!propName)
+                continue;
+
+            AstType* propType = nullptr;
+            std::optional<Location> typeColonLocation;
+
+            if (lexer.current().type == ':')
+            {
+                typeColonLocation = lexer.current().location;
+                nextLexeme();
+                propType = parseType();
+            }
+
+            if (const char* nameError = getClassFieldNameError(propName->name, *access))
+                report(propName->location, "%s", nameError);
+            else if (strncmp(propName->name.value, "__", 2) == 0)
+                report(propName->location, "Class properties cannot start with '__'");
+            else if (classMemberNamespace.contains(propName->name))
+                report(propName->location, "Duplicate class member '%s'", propName->name.value);
+            else
+            {
+                classMemberNamespace.insert(propName->name);
+
+                if (*access == AstClassAccess::Private)
+                    privateFieldCount++;
+
+                // Either both of these are present or neither are.
+                LUAU_ASSERT((bool)propType == (bool)typeColonLocation);
+                declarations.push_back(
+                    AstClassProperty{
+                        *qualifierLocation,
+                        propName->name,
+                        propName->location,
+                        typeColonLocation,
+                        propType,
+                        *access,
+                    }
+                );
+            }
+        }
+        else if (lexer.current().type == Lexeme::ReservedFunction)
+        {
+            if (!access.has_value())
+                access = AstClassAccess::Public;
+
+            auto matchFunction = lexer.current();
+            nextLexeme();
+
+            Name name = parseName("method name");
+            // This is a little funky as we pass in a debug name but not a
+            // local name. The reason is that // in the declaration:
+            //
+            //  class Student
+            //      public name
+            //      function print(self)
+            //          print(`Hello, I'm a student and my name is {self.name}`)
+            //      end
+            //  end
+            //
+            // ... `print` inside `Student.print` is the _global_ print, and not
+            // the class' print. That would be `self.print`.
+            matchRecoveryStopOnToken[Lexeme::ReservedEnd]++;
+
+            bool oldInClassMethodBody = inClassMethodBody;
+            inClassMethodBody = true;
+
+            auto [body, _] = parseFunctionBody(false, matchFunction, name.name, nullptr, {});
+
+            inClassMethodBody = oldInClassMethodBody;
+
+            matchRecoveryStopOnToken[Lexeme::ReservedEnd]--;
+
+            if (body->args.size > 0 && body->args.data[0]->name == "self" && body->args.data[0]->annotation != nullptr)
+                report(body->args.data[0]->annotation->location, "The 'self' parameter cannot have a type annotation");
+
+            if (const char* nameError = getClassFieldNameError(name.name, *access))
+                report(name.location, "%s", nameError);
+            else if (strncmp(name.name.value, "__", 2) == 0)
+            {
+                if (kExplicitlyDisallowedMetamethods.count(name.name.value) > 0)
+                    report(name.location, "Classes cannot define '%s' as a metamethod", name.name.value);
+                else if (kAllowedMetamethods.count(name.name.value) == 0)
+                    report(name.location, "Cannot use '%s' as a method name: names starting with '__' are reserved", name.name.value);
+            }
+
+            // TODO CLI-200853: We should support attributes, we do not need to support them prior to the full launch.
+            if (classMemberNamespace.contains(name.name))
+            {
+                report(name.location, "Duplicate class member '%s'", name.name.value);
+            }
+            else
+            {
+                classMemberNamespace.insert(name.name);
+
+                if (*access == AstClassAccess::Private)
+                    privateMethodCount++;
+
+                declarations.push_back(
+                    AstClassMethod{
+                        qualifierLocation,
+                        matchFunction.location,
+                        name.name,
+                        name.location,
+                        body,
+                        *access,
+                    }
+                );
+            }
+        }
+        else
+        {
+            report(lexer.current().location, "Only class properties and functions can be declared within a class");
+            nextLexeme(); // skip the unexpected token to avoid an infinite loop
+        }
+    }
+
+    if (privateFieldCount > kMaxClassPrivateProperties)
+        report(name->location, "Exceeded the maximum of %zu private fields in a class", kMaxClassPrivateProperties);
+
+    if (privateMethodCount > kMaxClassPrivateProperties)
+        report(name->location, "Exceeded the maximum of %zu private methods in a class", kMaxClassPrivateProperties);
+
+    // TODO: We should use `expectMatchEndAndConsume`. It is difficult as we
+    // are treating "class" as a contextual keyword (and we must as we also)
+    // plan to add a `class` library.
+    Location end = lexer.current().location;
+    expectAndConsume(Lexeme::ReservedEnd, "class");
+    Location location{start, end};
+
+    return allocator.alloc<AstStatClass>(location, nameExpr, nameLocal, super, copy(declarations), declModifier, open);
 }
 
 // type function Name `(' arglist `)' `=' funcbody `end'
@@ -1098,9 +1896,21 @@ AstStat* Parser::parseTypeFunction(const Location& start, bool exported, Positio
     size_t oldTypeFunctionDepth = typeFunctionDepth;
     typeFunctionDepth = functionStack.size();
 
+    bool oldInClassMethodBody = false;
+    if (FFlag::DebugLuauUserDefinedClasses)
+    {
+        oldInClassMethodBody = inClassMethodBody;
+        // We don't support capturing classes outside the type function for private field accesses
+        // Classes defined inside the type function are ok though
+        inClassMethodBody = false;
+    }
+
     AstExprFunction* body = parseFunctionBody(/* hasself */ false, matchFn, fnName->name, nullptr, AstArray<AstAttr*>({nullptr, 0})).first;
 
     typeFunctionDepth = oldTypeFunctionDepth;
+
+    if (FFlag::DebugLuauUserDefinedClasses)
+        inClassMethodBody = oldInClassMethodBody;
 
     matchRecoveryStopOnToken[Lexeme::ReservedEnd]--;
 
@@ -1248,33 +2058,65 @@ AstStat* Parser::parseDeclaration(const Location& start, const AstArray<AstAttr*
             retTypes
         );
     }
-    else if (AstName(lexer.current().name) == "class" || AstName(lexer.current().name) == "extern")
+    else if ((!FFlag::LuauDeclarationFixCrashOnBadUnicode || lexer.current().type == Lexeme::Name) && AstName(lexer.current().name) == "extern")
     {
-        bool foundExtern = false;
-        if (AstName(lexer.current().name) == "extern")
+        if (FFlag::LuauDeclarationFixCrashOnBadUnicode)
         {
-            foundExtern = true;
-            nextLexeme();
-            if (AstName(lexer.current().name) != "type")
+            nextLexeme(); // consume the `extern` token
+
+            if (lexer.current().type != Lexeme::Name)
+                return reportStatError(
+                    lexer.current().location, {}, {}, "Expected `type` keyword after `extern`, but got %s instead", lexer.current().toString().c_str()
+                );
+            else if (AstName(lexer.current().name) != "type")
                 return reportStatError(
                     lexer.current().location, {}, {}, "Expected `type` keyword after `extern`, but got %s instead", lexer.current().name
+                );
+
+            nextLexeme(); // consume the `type` token.
+        }
+        else
+        {
+            if (AstName(lexer.current().name) == "extern")
+            {
+                nextLexeme();
+                if (AstName(lexer.current().name) != "type")
+                    return reportStatError(
+                        lexer.current().location, {}, {}, "Expected `type` keyword after `extern`, but got %s instead", lexer.current().name
                     );
             }
 
-
-        nextLexeme();
+            nextLexeme();
+        }
 
         Location classStart = lexer.current().location;
         Name className = parseName("type name");
         std::optional<AstName> superName = std::nullopt;
 
-        if (AstName(lexer.current().name) == "extends")
+        if ((!FFlag::LuauDeclarationFixCrashOnBadUnicode || lexer.current().type == Lexeme::Name) && AstName(lexer.current().name) == "extends")
         {
             nextLexeme();
             superName = parseName("supertype name").name;
         }
 
-        if (foundExtern)
+        if (FFlag::LuauDeclarationFixCrashOnBadUnicode)
+        {
+            if (lexer.current().type != Lexeme::Name)
+                report(
+                    lexer.current().location,
+                    "Expected `with` keyword before listing properties of the external type, but got %s instead",
+                    lexer.current().toString().c_str()
+                );
+            else if (AstName(lexer.current().name) != "with")
+                report(
+                    lexer.current().location,
+                    "Expected `with` keyword before listing properties of the external type, but got %s instead",
+                    lexer.current().name
+                );
+            else
+                nextLexeme();
+        }
+        else
         {
             if (AstName(lexer.current().name) != "with")
                 report(
@@ -1286,7 +2128,6 @@ AstStat* Parser::parseDeclaration(const Location& start, const AstArray<AstAttr*
                 nextLexeme();
         }
 
-
         TempVector<AstDeclaredExternTypeProperty> props(scratchDeclaredClassProps);
         AstTableIndexer* indexer = nullptr;
 
@@ -1294,7 +2135,7 @@ AstStat* Parser::parseDeclaration(const Location& start, const AstArray<AstAttr*
         {
             AstArray<AstAttr*> attributes{nullptr, 0};
 
-            if (lexer.current().type == Lexeme::Attribute)
+            if (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
             {
                 attributes = Parser::parseAttributes();
 
@@ -1308,85 +2149,18 @@ AstStat* Parser::parseDeclaration(const Location& start, const AstArray<AstAttr*
                     );
             }
 
-            if (FFlag::LuauParseStringIndexer)
+            // There are two possibilities: Either it's a property or a function.
+            if (lexer.current().type == Lexeme::ReservedFunction)
             {
-                // There are two possibilities: Either it's a property or a function.
-                if (lexer.current().type == Lexeme::ReservedFunction)
-                {
-                    props.push_back(parseDeclaredExternTypeMethod(attributes));
-                }
-                else if (lexer.current().type == '[')
-                {
-                    const Lexeme begin = lexer.current();
-                    nextLexeme(); // [
-
-                    if ((lexer.current().type == Lexeme::RawString || lexer.current().type == Lexeme::QuotedString) && lexer.lookahead().type == ']')
-                    {
-                        const Location nameBegin = lexer.current().location;
-                        std::optional<AstArray<char>> chars = parseCharArray();
-
-                        const Location nameEnd = lexer.previousLocation();
-
-                        expectMatchAndConsume(']', begin);
-                        expectAndConsume(':', "property type annotation");
-                        AstType* type = parseType();
-
-                        // since AstName contains a char*, it can't contain null
-                        bool containsNull = chars && (memchr(chars->data, 0, chars->size) != nullptr);
-
-                        if (chars && !containsNull)
-                        {
-                            props.push_back(AstDeclaredExternTypeProperty{
-                                AstName(chars->data), Location(nameBegin, nameEnd), type, false, Location(begin.location, lexer.previousLocation())
-                            });
-                        }
-                        else
-                        {
-                            report(begin.location, "String literal contains malformed escape sequence or \\0");
-                        }
-                    }
-                    else if (indexer)
-                    {
-                        // maybe we don't need to parse the entire badIndexer...
-                        // however, we either have { or [ to lint, not the entire table type or the bad indexer.
-                        AstTableIndexer* badIndexer = parseTableIndexer(AstTableAccess::ReadWrite, std::nullopt, begin).node;
-
-                        // we lose all additional indexer expressions from the AST after error recovery here
-                        report(badIndexer->location, "Cannot have more than one indexer on an extern type");
-                    }
-                    else
-                    {
-                        indexer = parseTableIndexer(AstTableAccess::ReadWrite, std::nullopt, begin).node;
-                    }
-                }
-                else
-                {
-                    Location propStart = lexer.current().location;
-                    std::optional<Name> propName = parseNameOpt("property name");
-
-                    if (!propName)
-                        break;
-
-                    expectAndConsume(':', "property type annotation");
-                    AstType* propType = parseType();
-                    props.push_back(AstDeclaredExternTypeProperty{
-                        propName->name, propName->location, propType, false, Location(propStart, lexer.previousLocation())
-                    });
-                }
+                props.push_back(parseDeclaredExternTypeMethod(attributes));
             }
-            else
+            else if (lexer.current().type == '[')
             {
-                // There are two possibilities: Either it's a property or a function.
-                if (lexer.current().type == Lexeme::ReservedFunction)
-                {
-                    props.push_back(parseDeclaredExternTypeMethod(attributes));
-                }
-                else if (lexer.current().type == '[' &&
-                         (lexer.lookahead().type == Lexeme::RawString || lexer.lookahead().type == Lexeme::QuotedString))
-                {
-                    const Lexeme begin = lexer.current();
-                    nextLexeme(); // [
+                const Lexeme begin = lexer.current();
+                nextLexeme(); // [
 
+                if ((lexer.current().type == Lexeme::RawString || lexer.current().type == Lexeme::QuotedString) && lexer.lookahead().type == ']')
+                {
                     const Location nameBegin = lexer.current().location;
                     std::optional<AstArray<char>> chars = parseCharArray();
 
@@ -1401,45 +2175,67 @@ AstStat* Parser::parseDeclaration(const Location& start, const AstArray<AstAttr*
 
                     if (chars && !containsNull)
                     {
-                        props.push_back(AstDeclaredExternTypeProperty{
-                            AstName(chars->data), Location(nameBegin, nameEnd), type, false, Location(begin.location, lexer.previousLocation())
-                        });
+                        props.push_back(
+                            AstDeclaredExternTypeProperty{
+                                AstName(chars->data), Location(nameBegin, nameEnd), type, false, Location(begin.location, lexer.previousLocation())
+                            }
+                        );
                     }
                     else
                     {
                         report(begin.location, "String literal contains malformed escape sequence or \\0");
                     }
                 }
-                else if (lexer.current().type == '[')
+                else if (indexer)
                 {
-                    if (indexer)
-                    {
-                        // maybe we don't need to parse the entire badIndexer...
-                        // however, we either have { or [ to lint, not the entire table type or the bad indexer.
-                        AstTableIndexer* badIndexer = parseTableIndexer(AstTableAccess::ReadWrite, std::nullopt, lexer.current()).node;
+                    // maybe we don't need to parse the entire badIndexer...
+                    // however, we either have { or [ to lint, not the entire table type or the bad indexer.
+                    AstTableIndexer* badIndexer = parseTableIndexer(AstTableAccess::ReadWrite, std::nullopt, begin).node;
 
-                        // we lose all additional indexer expressions from the AST after error recovery here
-                        report(badIndexer->location, "Cannot have more than one indexer on an extern type");
-                    }
-                    else
-                    {
-                        indexer = parseTableIndexer(AstTableAccess::ReadWrite, std::nullopt, lexer.current()).node;
-                    }
+                    // we lose all additional indexer expressions from the AST after error recovery here
+                    report(badIndexer->location, "Cannot have more than one indexer on an extern type");
                 }
                 else
                 {
-                    Location propStart = lexer.current().location;
-                    std::optional<Name> propName = parseNameOpt("property name");
-
-                    if (!propName)
-                        break;
-
-                    expectAndConsume(':', "property type annotation");
-                    AstType* propType = parseType();
-                    props.push_back(AstDeclaredExternTypeProperty{
-                        propName->name, propName->location, propType, false, Location(propStart, lexer.previousLocation())
-                    });
+                    indexer = parseTableIndexer(AstTableAccess::ReadWrite, std::nullopt, begin).node;
                 }
+            }
+            else
+            {
+                AstTableAccess access = AstTableAccess::ReadWrite;
+
+                if (lexer.current().type == Lexeme::Name && lexer.lookahead().type != ':')
+                {
+                    if (AstName(lexer.current().name) == "read")
+                    {
+                        access = AstTableAccess::Read;
+                        lexer.next();
+                    }
+                    else if (AstName(lexer.current().name) == "write")
+                    {
+                        access = AstTableAccess::Write;
+                        lexer.next();
+                    }
+                    else
+                    {
+                        report(lexer.current().location, "Expected blank or 'read' or 'write' attribute, got '%s'", lexer.current().name);
+                        lexer.next();
+                    }
+                }
+
+                Location propStart = lexer.current().location;
+                std::optional<Name> propName = parseNameOpt("property name");
+
+                if (!propName)
+                    break;
+
+                expectAndConsume(':', "property type annotation");
+                AstType* propType = parseType();
+                props.push_back(
+                    AstDeclaredExternTypeProperty{
+                        propName->name, propName->location, propType, false, Location(propStart, lexer.previousLocation()), access
+                    }
+                );
             }
         }
 
@@ -1461,16 +2257,25 @@ AstStat* Parser::parseDeclaration(const Location& start, const AstArray<AstAttr*
     }
 }
 
-static bool isExprLValue(AstExpr* expr)
+AstExprError* Parser::reportLValueError(AstExpr* expr)
 {
-    return expr->is<AstExprLocal>() || expr->is<AstExprGlobal>() || expr->is<AstExprIndexExpr>() || expr->is<AstExprIndexName>();
+    if (expr->is<AstExprLocal>() && expr->as<AstExprLocal>()->local->isConst)
+    {
+        AstExprLocal* local = expr->as<AstExprLocal>();
+        return reportExprError(expr->location, copy({expr}), "Variable '%s' is constant and may not be reassigned", local->local->name.value);
+    }
+
+    return reportExprError(expr->location, copy({expr}), "Assigned expression must be a variable or a field");
 }
 
 // varlist `=' explist
 AstStat* Parser::parseAssignment(AstExpr* initial)
 {
     if (!isExprLValue(initial))
-        initial = reportExprError(initial->location, copy({initial}), "Assigned expression must be a variable or a field");
+
+        initial = FFlag::LuauExportValueSyntax
+                      ? reportLValueError(initial)
+                      : reportExprError(initial->location, copy({initial}), "Assigned expression must be a variable or a field");
 
     TempVector<AstExpr*> vars(scratchExpr);
     TempVector<Position> varsCommaPositions(scratchPosition);
@@ -1485,21 +2290,180 @@ AstStat* Parser::parseAssignment(AstExpr* initial)
         AstExpr* expr = parsePrimaryExpr(/* asStatement= */ true);
 
         if (!isExprLValue(expr))
-            expr = reportExprError(expr->location, copy({expr}), "Assigned expression must be a variable or a field");
+            expr = FFlag::LuauExportValueSyntax ? reportLValueError(expr)
+                                                : reportExprError(expr->location, copy({expr}), "Assigned expression must be a variable or a field");
 
         vars.push_back(expr);
     }
 
-    Position equalsPosition = lexer.current().location.begin;
-    expectAndConsume('=', "assignment");
+    bool equalsFound = expectAndConsume('=', "assignment");
+    Position equalsPosition = equalsFound ? lexer.previousLocation().begin : Position::missing();
 
     TempVector<AstExpr*> values(scratchExprAux);
     TempVector<Position> valuesCommaPositions(scratchPosition);
     parseExprList(values, options.storeCstData ? &valuesCommaPositions : nullptr);
 
     AstStatAssign* node = allocator.alloc<AstStatAssign>(Location(initial->location, values.back()->location), copy(vars), copy(values));
-    cstNodeMap[node] = allocator.alloc<CstStatAssign>(copy(varsCommaPositions), equalsPosition, copy(valuesCommaPositions));
+    if (options.storeCstData)
+        cstNodeMap[node] = allocator.alloc<CstStatAssign>(copy(varsCommaPositions), equalsPosition, copy(valuesCommaPositions));
     return node;
+}
+
+AstStat* Parser::parseExportValue(
+    const Location& start,
+    const Position keywordPosition,
+    const AstArray<AstAttr*>& attributes,
+    TempVector<CstAttrList*>* cstAttrLists
+)
+{
+    if (functionStack.size() != 1 || recursionCounter != 1)
+        report(start, "'export' may only be applied to top-level statements");
+
+    if (hasModuleReturn)
+        report(start, "Exporting values is not compatible with top-level return (export/return conflict)");
+
+    auto checkDuplicateExport = [&](AstName name, const Location& location) -> bool
+    {
+        if (declaredExportBindings.find(name))
+            return false;
+
+        declaredExportBindings[name] = location;
+        return true;
+    };
+
+    auto exportLocalStat = [&](AstStat* stat, const Location& keywordLocation) -> AstStat*
+    {
+        if (AstStatLocal* localStat = stat->as<AstStatLocal>())
+        {
+            localStat->isExported = true;
+
+            for (AstLocal* local : localStat->vars)
+            {
+                if (!checkDuplicateExport(local->name, local->location))
+                {
+                    report(local->location, "Duplicate exported identifier '%s'", local->name.value);
+                    continue;
+                }
+
+                local->isExported = true;
+            }
+
+            localStat->keywordLocation = keywordLocation;
+        }
+        else
+            LUAU_ASSERT(!"Expected export local/const to parse as AstStatLocal");
+
+        return stat;
+    };
+
+    if (attributes.size != 0 && lexer.current().type != Lexeme::ReservedFunction)
+    {
+        report(
+            lexer.current().location,
+            "Expected 'function' after export declaration with attribute, but got %s instead",
+            lexer.current().toString().c_str()
+        );
+    }
+
+    if (lexer.current().type == Lexeme::ReservedLocal)
+    {
+        Location localKeywordLocation = lexer.current().location;
+
+        if (lexer.lookahead().type == Lexeme::ReservedFunction)
+        {
+            report(
+                start,
+                FFlag::DebugLuauUserDefinedClasses
+                    ? "'export' must be followed by an identifier, 'function', or a class declaration; try removing 'local'"
+                    : "'export' must be followed by an identifier or 'function'; try removing 'local'"
+            );
+            // still parse the function for error recovery
+            return parseLocal(start, localKeywordLocation.begin, {nullptr, 0}, true);
+        }
+        else if (FFlag::DebugLuauUserDefinedClasses && lexer.lookahead().type == Lexeme::Name && AstName(lexer.lookahead().name) == "class")
+        {
+            report(start, "'export' must be followed by an identifier, 'function', or a class declaration; try removing 'local'");
+            // still parse the class for error recovery
+            return parseLocal(start, localKeywordLocation.begin, {nullptr, 0}, true);
+        }
+        // TODO CLI-235561: better error reporting on `export local open class Foo`
+
+        return exportLocalStat(parseLocal(start, keywordPosition, {nullptr, 0}, false), localKeywordLocation);
+    }
+    else if (lexer.current().type == Lexeme::ReservedFunction)
+    {
+        auto funcStat = parseLocal(start, keywordPosition, attributes, true, cstAttrLists);
+        if (!funcStat->is<AstStatLocalFunction>())
+            // parseLocal returned a parse error
+            return funcStat;
+
+        auto func = funcStat->as<AstStatLocalFunction>();
+
+        if (!checkDuplicateExport(func->name->name, func->name->location))
+            report(func->name->location, "Duplicate exported identifier '%s'", func->name->name.value);
+
+        func->name->isExported = true;
+        func->name->isConst = true;
+        return func;
+    }
+    else if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "const")
+    {
+        Location constKeywordLocation = lexer.current().location;
+        nextLexeme();
+
+        if (FFlag::DebugLuauUserDefinedClasses && atClassKeyword())
+        {
+            report(start, "'export' must be followed by an identifier, 'function', or a class declaration; try removing 'const'");
+            // still parse the class for error recovery
+            return parseLocal(start, constKeywordLocation.begin, {nullptr, 0}, true);
+        }
+        else if (lexer.current().type == Lexeme::ReservedFunction)
+        {
+            report(
+                start,
+                FFlag::DebugLuauUserDefinedClasses
+                    ? "'export' must be followed by an identifier, 'function', or a class declaration; try removing 'const'"
+                    : "'export' must be followed by an identifier or 'function'"
+            );
+            // still parse the function for error recovery
+            return parseLocal(start, constKeywordLocation.begin, {nullptr, 0}, true);
+        }
+
+        return exportLocalStat(parseLocal(start, constKeywordLocation.begin, {nullptr, 0}, true), constKeywordLocation);
+    }
+    else if (FFlag::DebugLuauUserDefinedClasses && atClassKeyword())
+    {
+        bool open = AstName(lexer.current().name) == "open";
+
+        nextLexeme();
+        if (open)
+        {
+            if (lexer.current().type != Lexeme::Name || AstName(lexer.current().name) != "class")
+                return reportStatError(start, {}, {}, "Incomplete statement: expected a class definition after 'open'");
+
+            nextLexeme(); // consume 'class' after 'open'
+        }
+
+        auto stat = parseClassStat(start, AstStatClass::DeclModifier::Export, open);
+        if (auto classStat = stat->as<AstStatClass>())
+        {
+            AstLocal* classLocal = classStat->localName;
+
+            if (!checkDuplicateExport(classLocal->name, classLocal->location))
+                report(classLocal->location, "Duplicate exported identifier '%s'", classLocal->name.value);
+
+            classLocal->isExported = true;
+        }
+        return stat;
+    }
+
+    return reportStatError(
+        start,
+        {},
+        {},
+        FFlag::DebugLuauUserDefinedClasses ? "'export' must be followed by an identifier, 'function', or a class declaration"
+                                           : "'export' must be followed by an identifier or 'function'"
+    );
 }
 
 // var [`+=' | `-=' | `*=' | `/=' | `%=' | `^=' | `..='] exp
@@ -1507,7 +2471,9 @@ AstStat* Parser::parseCompoundAssignment(AstExpr* initial, AstExprBinary::Op op)
 {
     if (!isExprLValue(initial))
     {
-        initial = reportExprError(initial->location, copy({initial}), "Assigned expression must be a variable or a field");
+        initial = FFlag::LuauExportValueSyntax
+                      ? reportLValueError(initial)
+                      : reportExprError(initial->location, copy({initial}), "Assigned expression must be a variable or a field");
     }
 
     Position opPosition = lexer.current().location.begin;
@@ -1543,7 +2509,9 @@ std::pair<AstExprFunction*, AstLocal*> Parser::parseFunctionBody(
     const Lexeme& matchFunction,
     const AstName& debugname,
     const Name* localName,
-    const AstArray<AstAttr*>& attributes
+    const AstArray<AstAttr*>& attributes,
+    const bool isConst,
+    TempVector<CstAttrList*>* cstAttrLists
 )
 {
     Location start = matchFunction.location;
@@ -1552,6 +2520,9 @@ std::pair<AstExprFunction*, AstLocal*> Parser::parseFunctionBody(
         start = attributes.data[0]->location;
 
     auto* cstNode = options.storeCstData ? allocator.alloc<CstExprFunction>() : nullptr;
+
+    if (cstNode && cstAttrLists)
+        cstNode->attrLists = copy(*cstAttrLists);
 
     auto [generics, genericPacks] =
         cstNode
@@ -1604,7 +2575,9 @@ std::pair<AstExprFunction*, AstLocal*> Parser::parseFunctionBody(
     AstLocal* funLocal = nullptr;
 
     if (localName)
-        funLocal = pushLocal(Binding(*localName, nullptr));
+    {
+        funLocal = pushLocal(Binding(*localName, nullptr, {0, 0}, isConst));
+    }
 
     unsigned int localsBegin = saveLocals();
 
@@ -1673,7 +2646,7 @@ void Parser::parseExprList(TempVector<AstExpr*>& result, TempVector<Position>* c
     }
 }
 
-Parser::Binding Parser::parseBinding()
+Parser::Binding Parser::parseBinding(bool isConst)
 {
     std::optional<Name> name = parseNameOpt("variable name");
 
@@ -1681,13 +2654,13 @@ Parser::Binding Parser::parseBinding()
     if (!name)
         name = Name(nameError, lexer.current().location);
 
-    Position colonPosition = lexer.current().location.begin;
+    Position colonPosition = lexer.current().type == ':' ? lexer.current().location.begin : Position::missing();
     AstType* annotation = parseOptionalType();
 
     if (options.storeCstData)
-        return Binding(*name, annotation, colonPosition);
+        return Binding(*name, annotation, colonPosition, isConst);
     else
-        return Binding(*name, annotation);
+        return Binding(*name, annotation, Position::missing(), isConst);
 }
 
 AstArray<Position> Parser::extractAnnotationColonPositions(const TempVector<Binding>& bindings)
@@ -1699,12 +2672,13 @@ AstArray<Position> Parser::extractAnnotationColonPositions(const TempVector<Bind
 }
 
 // bindinglist ::= (binding | `...') [`,' bindinglist]
-std::tuple<bool, Location, AstTypePack*> Parser::parseBindingList(
+LUAU_NOINLINE std::tuple<bool, Location, AstTypePack*> Parser::parseBindingList(
     TempVector<Binding>& result,
     bool allowDot3,
     AstArray<Position>* commaPositions,
     Position* initialCommaPosition,
-    Position* varargAnnotationColonPosition
+    Position* varargAnnotationColonPosition,
+    bool isConst
 )
 {
     TempVector<Position> localCommaPositions(scratchPosition);
@@ -1735,7 +2709,7 @@ std::tuple<bool, Location, AstTypePack*> Parser::parseBindingList(
             return {true, varargLocation, tailAnnotation};
         }
 
-        result.push_back(parseBinding());
+        result.push_back(parseBinding(isConst));
 
         if (lexer.current().type != ',')
             break;
@@ -1766,7 +2740,7 @@ AstTypePack* Parser::parseTypeList(
     TempVector<AstType*>& result,
     TempVector<std::optional<AstArgumentName>>& resultNames,
     TempVector<Position>* commaPositions,
-    TempVector<std::optional<Position>>* nameColonPositions
+    TempVector<Position>* nameColonPositions
 )
 {
     while (true)
@@ -1782,7 +2756,7 @@ AstTypePack* Parser::parseTypeList(
             if (nameColonPositions)
             {
                 while (nameColonPositions->size() < result.size())
-                    nameColonPositions->push_back({});
+                    nameColonPositions->push_back(Position::missing());
             }
 
             resultNames.push_back(AstArgumentName{AstName(lexer.current().name), lexer.current().location});
@@ -1797,7 +2771,7 @@ AstTypePack* Parser::parseTypeList(
             // If we have a type with named arguments, provide elements for all types
             resultNames.push_back({});
             if (nameColonPositions)
-                nameColonPositions->push_back({});
+                nameColonPositions->push_back(Position::missing());
         }
 
         result.push_back(parseType());
@@ -1851,6 +2825,11 @@ AstTypePack* Parser::parseOptionalReturnType(Position* returnSpecifierPosition)
     return nullptr;
 }
 
+static bool isTypeFollow(Lexeme::Type c)
+{
+    return c == '|' || c == '?' || c == '&';
+}
+
 // ReturnType ::= Type | `(' TypeList `)'
 AstTypePack* Parser::parseReturnType()
 {
@@ -1874,14 +2853,14 @@ AstTypePack* Parser::parseReturnType()
         }
     }
 
-    nextLexeme();
+    nextLexeme(); // Consume '('
 
     matchRecoveryStopOnToken[Lexeme::SkinnyArrow]++;
 
     TempVector<AstType*> result(scratchType);
     TempVector<std::optional<AstArgumentName>> resultNames(scratchOptArgName);
     TempVector<Position> commaPositions(scratchPosition);
-    TempVector<std::optional<Position>> nameColonPositions(scratchOptPosition);
+    TempVector<Position> nameColonPositions(scratchPosition2);
     AstTypePack* varargAnnotation = nullptr;
 
     // possibly () -> ReturnType
@@ -1894,8 +2873,8 @@ AstTypePack* Parser::parseReturnType()
     }
 
     const Location location{begin.location, lexer.current().location};
-    Position closeParenthesesPosition = lexer.current().location.begin;
-    expectMatchAndConsume(')', begin, true);
+    bool closeParenFound = expectMatchAndConsume(')', begin, true);
+    Position closeParenthesesPosition = closeParenFound ? lexer.previousLocation().begin : Position::missing();
 
     matchRecoveryStopOnToken[Lexeme::SkinnyArrow]--;
 
@@ -1905,7 +2884,19 @@ AstTypePack* Parser::parseReturnType()
         if (result.size() == 1)
         {
             // TODO(CLI-140667): stop parsing type suffix when varargAnnotation != nullptr - this should be a parse error
-            AstType* inner = varargAnnotation == nullptr ? allocator.alloc<AstTypeGroup>(location, result[0]) : result[0];
+            AstType* inner = nullptr;
+
+            bool parensBelongToInnerGroup = false;
+            if (varargAnnotation == nullptr && isTypeFollow(lexer.current().type))
+            {
+                inner = allocator.alloc<AstTypeGroup>(location, result[0]);
+                parensBelongToInnerGroup = true;
+                if (options.storeCstData)
+                    cstNodeMap[inner] = allocator.alloc<CstTypeGroup>(closeParenFound ? closeParenthesesPosition : Position::missing());
+            }
+            else
+                inner = result[0];
+
             AstType* returnType = parseTypeSuffix(inner, begin.location);
 
             if (DFFlag::DebugLuauReportReturnTypeVariadicWithTypeSuffix && varargAnnotation != nullptr &&
@@ -1919,7 +2910,11 @@ AstTypePack* Parser::parseReturnType()
             AstTypePackExplicit* node =
                 allocator.alloc<AstTypePackExplicit>(Location{location.begin, endPos}, AstTypeList{copy(&returnType, 1), varargAnnotation});
             if (options.storeCstData)
-                cstNodeMap[node] = allocator.alloc<CstTypePackExplicit>();
+            {
+                cstNodeMap[node] = parensBelongToInnerGroup
+                                       ? allocator.alloc<CstTypePackExplicit>()
+                                       : allocator.alloc<CstTypePackExplicit>(location.begin, closeParenthesesPosition, copy(commaPositions));
+            }
             return node;
         }
 
@@ -1935,9 +2930,9 @@ AstTypePack* Parser::parseReturnType()
     if (options.storeCstData && tail->is<AstTypeFunction>())
     {
         cstNodeMap[tail] = allocator.alloc<CstTypeFunction>(
-            Position{0, 0},
+            Position::missing(),
             AstArray<Position>{},
-            Position{0, 0},
+            Position::missing(),
             location.begin,
             copy(nameColonPositions),
             copy(commaPositions),
@@ -1960,15 +2955,15 @@ std::pair<CstExprConstantString::QuoteStyle, unsigned int> Parser::extractString
     switch (lexer.current().type)
     {
     case Lexeme::QuotedString:
-        style =
-            lexer.current().getQuoteStyle() == Lexeme::QuoteStyle::Double ? CstExprConstantString::QuotedDouble : CstExprConstantString::QuotedSingle;
+        style = lexer.current().getQuoteStyle() == Lexeme::QuoteStyle::Double ? CstExprConstantString::QuoteStyle::QuotedDouble
+                                                                              : CstExprConstantString::QuoteStyle::QuotedSingle;
         break;
     case Lexeme::InterpStringSimple:
-        style = CstExprConstantString::QuotedInterp;
+        style = CstExprConstantString::QuoteStyle::QuotedInterp;
         break;
     case Lexeme::RawString:
     {
-        style = CstExprConstantString::QuotedRaw;
+        style = CstExprConstantString::QuoteStyle::QuotedRaw;
         blockDepth = lexer.current().getBlockDepth();
         break;
     }
@@ -1982,19 +2977,13 @@ std::pair<CstExprConstantString::QuoteStyle, unsigned int> Parser::extractString
 // TableIndexer ::= `[' Type `]' `:' Type
 Parser::TableIndexerResult Parser::parseTableIndexer(AstTableAccess access, std::optional<Location> accessLocation, Lexeme begin)
 {
-    if (!FFlag::LuauParseStringIndexer)
-    {
-        begin = lexer.current();
-        nextLexeme(); // [
-    }
-
     AstType* index = parseType();
 
-    Position indexerClosePosition = lexer.current().location.begin;
-    expectMatchAndConsume(']', begin);
+    bool indexerCloseFound = expectMatchAndConsume(']', begin);
+    Position indexerClosePosition = indexerCloseFound ? lexer.previousLocation().begin : Position::missing();
 
-    Position colonPosition = lexer.current().location.begin;
-    expectAndConsume(':', "table field");
+    bool colonFound = expectAndConsume(':', "table field");
+    Position colonPosition = colonFound ? lexer.previousLocation().begin : Position::missing();
 
     AstType* result = parseType();
 
@@ -2046,121 +3035,13 @@ AstType* Parser::parseTableType(bool inDeclarationContext)
             }
         }
 
-        if (FFlag::LuauParseStringIndexer)
+        if (lexer.current().type == '[')
         {
-            if (lexer.current().type == '[')
+            const Lexeme begin = lexer.current();
+            nextLexeme(); // [
+
+            if ((lexer.current().type == Lexeme::RawString || lexer.current().type == Lexeme::QuotedString) && lexer.lookahead().type == ']')
             {
-                const Lexeme begin = lexer.current();
-                nextLexeme(); // [
-
-                if ((lexer.current().type == Lexeme::RawString || lexer.current().type == Lexeme::QuotedString) && lexer.lookahead().type == ']')
-                {
-                    CstExprConstantString::QuoteStyle style;
-                    unsigned int blockDepth = 0;
-                    if (options.storeCstData)
-                        std::tie(style, blockDepth) = extractStringDetails();
-
-                    Position stringPosition = lexer.current().location.begin;
-                    AstArray<char> sourceString;
-                    std::optional<AstArray<char>> chars = parseCharArray(options.storeCstData ? &sourceString : nullptr);
-
-                    Position indexerClosePosition = lexer.current().location.begin;
-                    expectMatchAndConsume(']', begin);
-                    Position colonPosition = lexer.current().location.begin;
-                    expectAndConsume(':', "table field");
-
-                    AstType* type = parseType();
-
-                    // since AstName contains a char*, it can't contain null
-                    bool containsNull = chars && (memchr(chars->data, 0, chars->size) != nullptr);
-
-                    if (chars && !containsNull)
-                    {
-                        props.push_back(AstTableProp{AstName(chars->data), begin.location, type, access, accessLocation});
-                        if (options.storeCstData)
-                            cstItems.push_back(CstTypeTable::Item{
-                                CstTypeTable::Item::Kind::StringProperty,
-                                begin.location.begin,
-                                indexerClosePosition,
-                                colonPosition,
-                                tableSeparator(),
-                                lexer.current().location.begin,
-                                allocator.alloc<CstExprConstantString>(sourceString, style, blockDepth),
-                                stringPosition
-                            });
-                    }
-                    else
-                        report(begin.location, "String literal contains malformed escape sequence or \\0");
-                }
-                else
-                {
-                    if (indexer)
-                    {
-                        // maybe we don't need to parse the entire badIndexer...
-                        // however, we either have { or [ to lint, not the entire table type or the bad indexer.
-                        AstTableIndexer* badIndexer = parseTableIndexer(access, accessLocation, begin).node;
-
-                        // we lose all additional indexer expressions from the AST after error recovery here
-                        report(badIndexer->location, "Cannot have more than one table indexer");
-                    }
-                    else
-                    {
-                        auto tableIndexerResult = parseTableIndexer(access, accessLocation, begin);
-                        indexer = tableIndexerResult.node;
-                        if (options.storeCstData)
-                            cstItems.push_back(CstTypeTable::Item{
-                                CstTypeTable::Item::Kind::Indexer,
-                                tableIndexerResult.indexerOpenPosition,
-                                tableIndexerResult.indexerClosePosition,
-                                tableIndexerResult.colonPosition,
-                                tableSeparator(),
-                                lexer.current().location.begin,
-                            });
-                    }
-                }
-            }
-            else if (props.empty() && !indexer && !(lexer.current().type == Lexeme::Name && lexer.lookahead().type == ':'))
-            {
-                AstType* type = parseType();
-
-                // array-like table type: {T} desugars into {[number]: T}
-                isArray = true;
-                AstType* index = allocator.alloc<AstTypeReference>(type->location, std::nullopt, nameNumber, std::nullopt, type->location);
-                indexer = allocator.alloc<AstTableIndexer>(AstTableIndexer{index, type, type->location, access, accessLocation});
-
-                break;
-            }
-            else
-            {
-                std::optional<Name> name = parseNameOpt("table field");
-
-                if (!name)
-                    break;
-
-                Position colonPosition = lexer.current().location.begin;
-                expectAndConsume(':', "table field");
-
-                AstType* type = parseType(inDeclarationContext);
-
-                props.push_back(AstTableProp{name->name, name->location, type, access, accessLocation});
-                if (options.storeCstData)
-                    cstItems.push_back(CstTypeTable::Item{
-                        CstTypeTable::Item::Kind::Property,
-                        Position{0, 0},
-                        Position{0, 0},
-                        colonPosition,
-                        tableSeparator(),
-                        lexer.current().location.begin
-                    });
-            }
-        }
-        else
-        {
-            if (lexer.current().type == '[' && (lexer.lookahead().type == Lexeme::RawString || lexer.lookahead().type == Lexeme::QuotedString))
-            {
-                const Lexeme begin = lexer.current();
-                nextLexeme(); // [
-
                 CstExprConstantString::QuoteStyle style;
                 unsigned int blockDepth = 0;
                 if (options.storeCstData)
@@ -2170,10 +3051,10 @@ AstType* Parser::parseTableType(bool inDeclarationContext)
                 AstArray<char> sourceString;
                 std::optional<AstArray<char>> chars = parseCharArray(options.storeCstData ? &sourceString : nullptr);
 
-                Position indexerClosePosition = lexer.current().location.begin;
-                expectMatchAndConsume(']', begin);
-                Position colonPosition = lexer.current().location.begin;
-                expectAndConsume(':', "table field");
+                bool closingBracketFound = expectMatchAndConsume(']', begin);
+                Position indexerClosePosition = closingBracketFound ? lexer.previousLocation().begin : Position::missing();
+                bool colonFound = expectAndConsume(':', "table field");
+                Position colonPosition = colonFound ? lexer.previousLocation().begin : Position::missing();
 
                 AstType* type = parseType();
 
@@ -2184,80 +3065,95 @@ AstType* Parser::parseTableType(bool inDeclarationContext)
                 {
                     props.push_back(AstTableProp{AstName(chars->data), begin.location, type, access, accessLocation});
                     if (options.storeCstData)
-                        cstItems.push_back(CstTypeTable::Item{
-                            CstTypeTable::Item::Kind::StringProperty,
-                            begin.location.begin,
-                            indexerClosePosition,
-                            colonPosition,
-                            tableSeparator(),
-                            lexer.current().location.begin,
-                            allocator.alloc<CstExprConstantString>(sourceString, style, blockDepth),
-                            stringPosition
-                        });
+                    {
+                        CstExprTable::Separator separator = tableSeparator();
+                        cstItems.push_back(
+                            CstTypeTable::Item{
+                                CstTypeTable::Item::Kind::StringProperty,
+                                begin.location.begin,
+                                indexerClosePosition,
+                                colonPosition,
+                                separator,
+                                separator != CstExprTable::Separator::Missing ? lexer.current().location.begin : Position::missing(),
+                                allocator.alloc<CstExprConstantString>(sourceString, style, blockDepth),
+                                stringPosition
+                            }
+                        );
+                    }
                 }
                 else
                     report(begin.location, "String literal contains malformed escape sequence or \\0");
             }
-            else if (lexer.current().type == '[')
+            else
             {
                 if (indexer)
                 {
                     // maybe we don't need to parse the entire badIndexer...
                     // however, we either have { or [ to lint, not the entire table type or the bad indexer.
-                    AstTableIndexer* badIndexer = parseTableIndexer(access, accessLocation, lexer.current()).node;
+                    AstTableIndexer* badIndexer = parseTableIndexer(access, accessLocation, begin).node;
 
                     // we lose all additional indexer expressions from the AST after error recovery here
                     report(badIndexer->location, "Cannot have more than one table indexer");
                 }
                 else
                 {
-                    // the last param in the parseTableIndexer is ignored
-                    auto tableIndexerResult = parseTableIndexer(access, accessLocation, lexer.current());
+                    auto tableIndexerResult = parseTableIndexer(access, accessLocation, begin);
                     indexer = tableIndexerResult.node;
                     if (options.storeCstData)
-                        cstItems.push_back(CstTypeTable::Item{
-                            CstTypeTable::Item::Kind::Indexer,
-                            tableIndexerResult.indexerOpenPosition,
-                            tableIndexerResult.indexerClosePosition,
-                            tableIndexerResult.colonPosition,
-                            tableSeparator(),
-                            lexer.current().location.begin,
-                        });
+                    {
+                        CstExprTable::Separator separator = tableSeparator();
+                        cstItems.push_back(
+                            CstTypeTable::Item{
+                                CstTypeTable::Item::Kind::Indexer,
+                                tableIndexerResult.indexerOpenPosition,
+                                tableIndexerResult.indexerClosePosition,
+                                tableIndexerResult.colonPosition,
+                                separator,
+                                separator != CstExprTable::Separator::Missing ? lexer.current().location.begin : Position::missing(),
+                            }
+                        );
+                    }
                 }
             }
-            else if (props.empty() && !indexer && !(lexer.current().type == Lexeme::Name && lexer.lookahead().type == ':'))
-            {
-                AstType* type = parseType();
+        }
+        else if (props.empty() && !indexer && !(lexer.current().type == Lexeme::Name && lexer.lookahead().type == ':'))
+        {
+            AstType* type = parseType();
 
-                // array-like table type: {T} desugars into {[number]: T}
-                isArray = true;
-                AstType* index = allocator.alloc<AstTypeReference>(type->location, std::nullopt, nameNumber, std::nullopt, type->location);
-                indexer = allocator.alloc<AstTableIndexer>(AstTableIndexer{index, type, type->location, access, accessLocation});
+            // array-like table type: {T} desugars into {[number]: T}
+            isArray = true;
+            Location nullTypeLocation = Location(start.begin, 0);
+            AstType* index = allocator.alloc<AstTypeReference>(nullTypeLocation, std::nullopt, nameNumber, std::nullopt, nullTypeLocation);
+            indexer = allocator.alloc<AstTableIndexer>(AstTableIndexer{index, type, type->location, access, accessLocation});
 
+            break;
+        }
+        else
+        {
+            std::optional<Name> name = parseNameOpt("table field");
+
+            if (!name)
                 break;
-            }
-            else
+
+            bool colonFound = expectAndConsume(':', "table field");
+            Position colonPosition = colonFound ? lexer.previousLocation().begin : Position::missing();
+
+            AstType* type = parseType(inDeclarationContext);
+
+            props.push_back(AstTableProp{name->name, name->location, type, access, accessLocation});
+            if (options.storeCstData)
             {
-                std::optional<Name> name = parseNameOpt("table field");
-
-                if (!name)
-                    break;
-
-                Position colonPosition = lexer.current().location.begin;
-                expectAndConsume(':', "table field");
-
-                AstType* type = parseType(inDeclarationContext);
-
-                props.push_back(AstTableProp{name->name, name->location, type, access, accessLocation});
-                if (options.storeCstData)
-                    cstItems.push_back(CstTypeTable::Item{
+                CstExprTable::Separator separator = tableSeparator();
+                cstItems.push_back(
+                    CstTypeTable::Item{
                         CstTypeTable::Item::Kind::Property,
-                        Position{0, 0},
-                        Position{0, 0},
+                        Position::missing(),
+                        Position::missing(),
                         colonPosition,
-                        tableSeparator(),
-                        lexer.current().location.begin
-                    });
+                        separator,
+                        separator != CstExprTable::Separator::Missing ? lexer.current().location.begin : Position::missing(),
+                    }
+                );
             }
         }
 
@@ -2293,9 +3189,9 @@ AstTypeOrPack Parser::parseFunctionType(bool allowPack, const AstArray<AstAttr*>
 
     Lexeme begin = lexer.current();
 
-    Position genericsOpenPosition{0, 0};
+    Position genericsOpenPosition = Position::missing();
     AstArray<Position> genericsCommaPositions;
-    Position genericsClosePosition{0, 0};
+    Position genericsClosePosition = Position::missing();
     auto [generics, genericPacks] = options.storeCstData
                                         ? parseGenericTypeList(
                                               /* withDefaultValues= */ false, &genericsOpenPosition, &genericsCommaPositions, &genericsClosePosition
@@ -2304,14 +3200,14 @@ AstTypeOrPack Parser::parseFunctionType(bool allowPack, const AstArray<AstAttr*>
 
     Lexeme parameterStart = lexer.current();
 
-    expectAndConsume('(', "function parameters");
+    bool openArgsFound = expectAndConsume('(', "function parameters");
 
     matchRecoveryStopOnToken[Lexeme::SkinnyArrow]++;
 
     TempVector<AstType*> params(scratchType);
     TempVector<std::optional<AstArgumentName>> names(scratchOptArgName);
-    TempVector<std::optional<Position>> nameColonPositions(scratchOptPosition);
-    TempVector<Position> argCommaPositions(scratchPosition);
+    TempVector<Position> nameColonPositions(scratchPosition);
+    TempVector<Position> argCommaPositions(scratchPosition2);
     AstTypePack* varargAnnotation = nullptr;
 
     if (lexer.current().type != ')')
@@ -2323,7 +3219,7 @@ AstTypeOrPack Parser::parseFunctionType(bool allowPack, const AstArray<AstAttr*>
     }
 
     Location closeArgsLocation = lexer.current().location;
-    expectMatchAndConsume(')', parameterStart, true);
+    bool closeArgsFound = expectMatchAndConsume(')', parameterStart, true);
 
     matchRecoveryStopOnToken[Lexeme::SkinnyArrow]--;
 
@@ -2341,13 +3237,21 @@ AstTypeOrPack Parser::parseFunctionType(bool allowPack, const AstArray<AstAttr*>
         {
             AstTypePackExplicit* node = allocator.alloc<AstTypePackExplicit>(begin.location, AstTypeList{paramTypes, nullptr});
             if (options.storeCstData)
-                cstNodeMap[node] =
-                    allocator.alloc<CstTypePackExplicit>(parameterStart.location.begin, closeArgsLocation.begin, copy(argCommaPositions));
+                cstNodeMap[node] = allocator.alloc<CstTypePackExplicit>(
+                    openArgsFound ? parameterStart.location.begin : Position::missing(),
+                    closeArgsFound ? closeArgsLocation.begin : Position::missing(),
+                    copy(argCommaPositions)
+                );
             return {{}, node};
         }
         else
         {
-            return {allocator.alloc<AstTypeGroup>(Location(parameterStart.location, closeArgsLocation), params[0]), {}};
+            AstTypeGroup* node = allocator.alloc<AstTypeGroup>(Location(parameterStart.location, closeArgsLocation), params[0]);
+
+            if (options.storeCstData)
+                cstNodeMap[node] = allocator.alloc<CstTypeGroup>(closeArgsFound ? closeArgsLocation.begin : Position::missing());
+
+            return {node, {}};
         }
     }
 
@@ -2355,7 +3259,11 @@ AstTypeOrPack Parser::parseFunctionType(bool allowPack, const AstArray<AstAttr*>
     {
         AstTypePackExplicit* node = allocator.alloc<AstTypePackExplicit>(begin.location, AstTypeList{paramTypes, varargAnnotation});
         if (options.storeCstData)
-            cstNodeMap[node] = allocator.alloc<CstTypePackExplicit>(parameterStart.location.begin, closeArgsLocation.begin, copy(argCommaPositions));
+            cstNodeMap[node] = allocator.alloc<CstTypePackExplicit>(
+                openArgsFound ? parameterStart.location.begin : Position::missing(),
+                closeArgsFound ? closeArgsLocation.begin : Position::missing(),
+                copy(argCommaPositions)
+            );
         return {{}, node};
     }
 
@@ -2369,10 +3277,10 @@ AstTypeOrPack Parser::parseFunctionType(bool allowPack, const AstArray<AstAttr*>
             genericsOpenPosition,
             genericsCommaPositions,
             genericsClosePosition,
-            parameterStart.location.begin,
+            openArgsFound ? parameterStart.location.begin : Position::missing(),
             copy(nameColonPositions),
             copy(argCommaPositions),
-            closeArgsLocation.begin,
+            closeArgsFound ? closeArgsLocation.begin : Position::missing(),
             returnArrowPosition
         );
     }
@@ -2417,11 +3325,6 @@ AstType* Parser::parseFunctionTypeTail(
     );
 }
 
-static bool isTypeFollow(Lexeme::Type c)
-{
-    return c == '|' || c == '?' || c == '&';
-}
-
 // Type ::=
 //      nil |
 //      Name[`.' Name] [`<' namelist `>'] |
@@ -2432,7 +3335,7 @@ AstType* Parser::parseTypeSuffix(AstType* type, const Location& begin)
 {
     TempVector<AstType*> parts(scratchType);
     TempVector<Position> separatorPositions(scratchPosition);
-    std::optional<Position> leadingPosition = std::nullopt;
+    Position leadingPosition = Position::missing();
 
     if (type != nullptr)
         parts.push_back(type);
@@ -2461,7 +3364,7 @@ AstType* Parser::parseTypeSuffix(AstType* type, const Location& begin)
 
             if (options.storeCstData)
             {
-                if (type == nullptr && !leadingPosition.has_value())
+                if (type == nullptr && !leadingPosition.hasValue())
                     leadingPosition = separatorPosition;
                 else
                     separatorPositions.push_back(separatorPosition);
@@ -2491,7 +3394,7 @@ AstType* Parser::parseTypeSuffix(AstType* type, const Location& begin)
 
             if (options.storeCstData)
             {
-                if (type == nullptr && !leadingPosition.has_value())
+                if (type == nullptr && !leadingPosition.hasValue())
                     leadingPosition = separatorPosition;
                 else
                     separatorPositions.push_back(separatorPosition);
@@ -2594,7 +3497,7 @@ AstTypeOrPack Parser::parseSimpleType(bool allowPack, bool inDeclarationContext)
 
     AstArray<AstAttr*> attributes{nullptr, 0};
 
-    if (lexer.current().type == Lexeme::Attribute)
+    if (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
     {
         if (!inDeclarationContext)
         {
@@ -2654,8 +3557,9 @@ AstTypeOrPack Parser::parseSimpleType(bool allowPack, bool inDeclarationContext)
     else if (lexer.current().type == Lexeme::Name)
     {
         std::optional<AstName> prefix;
-        std::optional<Position> prefixPointPosition;
+        Position prefixPointPosition = Position::missing();
         std::optional<Location> prefixLocation;
+        AstLocal* prefixLocal = nullptr;
         Name name = parseName("type name");
 
         if (lexer.current().type == '.')
@@ -2665,7 +3569,11 @@ AstTypeOrPack Parser::parseSimpleType(bool allowPack, bool inDeclarationContext)
 
             prefix = name.name;
             prefixLocation = name.location;
-            name = parseIndexName("field name", *prefixPointPosition);
+
+            AstLocal* const* prefixLocalValue = localMap.find(name.name);
+            prefixLocal = (prefixLocalValue && *prefixLocalValue) ? *prefixLocalValue : nullptr;
+
+            name = parseIndexName("field name", prefixPointPosition);
         }
         else if (lexer.current().type == Lexeme::Dot3)
         {
@@ -2675,25 +3583,29 @@ AstTypeOrPack Parser::parseSimpleType(bool allowPack, bool inDeclarationContext)
         else if (name.name == "typeof")
         {
             Lexeme typeofBegin = lexer.current();
-            expectAndConsume('(', "typeof type");
+            bool openParenFound = expectAndConsume('(', "typeof type");
 
             AstExpr* expr = parseExpr();
 
             Location end = lexer.current().location;
 
-            expectMatchAndConsume(')', typeofBegin);
+            bool closeParenFound = expectMatchAndConsume(')', typeofBegin);
 
             AstTypeTypeof* node = allocator.alloc<AstTypeTypeof>(Location(start, end), expr);
             if (options.storeCstData)
-                cstNodeMap[node] = allocator.alloc<CstTypeTypeof>(typeofBegin.location.begin, end.begin);
+            {
+                cstNodeMap[node] = allocator.alloc<CstTypeTypeof>(
+                    openParenFound ? typeofBegin.location.begin : Position::missing(), closeParenFound ? end.begin : Position::missing()
+                );
+            }
             return {node, {}};
         }
 
         bool hasParameters = false;
         AstArray<AstTypeOrPack> parameters{};
-        Position parametersOpeningPosition{0, 0};
+        Position parametersOpeningPosition = Position::missing();
         TempVector<Position> parametersCommaPositions(scratchPosition);
-        Position parametersClosingPosition{0, 0};
+        Position parametersClosingPosition = Position::missing();
 
         if (lexer.current().type == '<')
         {
@@ -2706,8 +3618,9 @@ AstTypeOrPack Parser::parseSimpleType(bool allowPack, bool inDeclarationContext)
 
         Location end = lexer.previousLocation();
 
-        AstTypeReference* node =
-            allocator.alloc<AstTypeReference>(Location(start, end), prefix, name.name, prefixLocation, name.location, hasParameters, parameters);
+        AstTypeReference* node = allocator.alloc<AstTypeReference>(
+            Location(start, end), prefix, name.name, prefixLocation, name.location, hasParameters, parameters, prefixLocal
+        );
         if (options.storeCstData)
             cstNodeMap[node] = allocator.alloc<CstTypeReference>(
                 prefixPointPosition, parametersOpeningPosition, copy(parametersCommaPositions), parametersClosingPosition
@@ -2802,11 +3715,11 @@ AstTypePack* Parser::parseTypePack()
 std::optional<AstExprUnary::Op> Parser::parseUnaryOp(const Lexeme& l)
 {
     if (l.type == Lexeme::ReservedNot)
-        return AstExprUnary::Not;
+        return AstExprUnary::Op::Not;
     else if (l.type == '-')
-        return AstExprUnary::Minus;
+        return AstExprUnary::Op::Minus;
     else if (l.type == '#')
-        return AstExprUnary::Len;
+        return AstExprUnary::Op::Len;
     else
         return std::nullopt;
 }
@@ -2885,7 +3798,7 @@ std::optional<AstExprUnary::Op> Parser::checkUnaryConfusables()
     if (curr.type == '!')
     {
         report(start, "Unexpected '!'; did you mean 'not'?");
-        return AstExprUnary::Not;
+        return AstExprUnary::Op::Not;
     }
 
     return {};
@@ -3051,6 +3964,8 @@ AstExpr* Parser::parsePrefixExpr()
 
         Position end = lexer.current().location.end;
 
+        bool closeParenFound = false;
+
         if (lexer.current().type != ')')
         {
             const char* suggestion = (lexer.current().type == '=') ? "; did you mean to use '{' when defining a table?" : nullptr;
@@ -3061,10 +3976,17 @@ AstExpr* Parser::parsePrefixExpr()
         }
         else
         {
+            closeParenFound = true;
+
             nextLexeme();
         }
 
-        return allocator.alloc<AstExprGroup>(Location(start, end), expr);
+        AstExpr* exprGroup = allocator.alloc<AstExprGroup>(Location(start, end), expr);
+
+        if (options.storeCstData)
+            cstNodeMap[exprGroup] = allocator.alloc<CstExprGroup>(closeParenFound ? lexer.previousLocation().begin : Position::missing());
+
+        return exprGroup;
     }
     else
     {
@@ -3090,33 +4012,26 @@ AstExpr* Parser::parsePrimaryExpr(bool asStatement)
 
             Name index = parseIndexName(nullptr, opPosition);
 
-            expr = allocator.alloc<AstExprIndexName>(Location(start, index.location.end), expr, index.name, index.location, opPosition, '.');
+            if (inClassMethodBody)
+                LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+            expr = allocator.alloc<AstExprIndexName>(
+                Location(start, index.location.end),
+                expr,
+                index.name,
+                index.location,
+                opPosition,
+                '.',
+                inClassMethodBody && isPrivateFieldName(index.name)
+            );
         }
         else if (lexer.current().type == '[')
         {
-            MatchLexeme matchBracket = lexer.current();
-            nextLexeme();
-
-            AstExpr* index = parseExpr();
-
-            Position closeBracketPosition = lexer.current().location.begin;
-            Position end = lexer.current().location.end;
-
-            expectMatchAndConsume(']', matchBracket);
-
-            expr = allocator.alloc<AstExprIndexExpr>(Location(start, end), expr, index);
-            if (options.storeCstData)
-                cstNodeMap[expr] = allocator.alloc<CstExprIndexExpr>(matchBracket.position, closeBracketPosition);
+            expr = parseIndexExpr(start, expr);
         }
         else if (lexer.current().type == ':')
         {
-            Position opPosition = lexer.current().location.begin;
-            nextLexeme();
-
-            Name index = parseIndexName("method name", opPosition);
-            AstExpr* func = allocator.alloc<AstExprIndexName>(Location(start, index.location.end), expr, index.name, index.location, opPosition, ':');
-
-            expr = parseFunctionArgs(func, true);
+            expr = parseMethodCall(start, expr);
         }
         else if (lexer.current().type == '(')
         {
@@ -3133,6 +4048,10 @@ AstExpr* Parser::parsePrimaryExpr(bool asStatement)
         {
             expr = parseFunctionArgs(expr, false);
         }
+        else if (lexer.current().type == '<' && lexer.lookahead().type == '<')
+        {
+            expr = parseExplicitTypeInstantiationExpr(start, *expr);
+        }
         else
         {
             break;
@@ -3147,6 +4066,68 @@ AstExpr* Parser::parsePrimaryExpr(bool asStatement)
     return expr;
 }
 
+LUAU_NOINLINE AstExpr* Parser::parseIndexExpr(Position start, AstExpr* expr)
+{
+    MatchLexeme matchBracket = lexer.current();
+    nextLexeme();
+
+    AstExpr* index = parseExpr();
+
+    Position closeBracketPosition = lexer.current().location.begin;
+    Position end = lexer.current().location.end;
+
+    bool closingBracketFound = expectMatchAndConsume(']', matchBracket);
+
+    expr = allocator.alloc<AstExprIndexExpr>(Location(start, end), expr, index);
+    if (options.storeCstData)
+        cstNodeMap[expr] = allocator.alloc<CstExprIndexExpr>(matchBracket.position, closingBracketFound ? closeBracketPosition : Position::missing());
+
+    return expr;
+}
+
+AstExpr* Parser::parseMethodCall(Position start, AstExpr* expr)
+{
+    Position opPosition = lexer.current().location.begin;
+    nextLexeme();
+
+    Name index = parseIndexName("method name", opPosition);
+
+    // See the equivalent '.' access in parsePrimaryExpr for why the bool is tested first.
+    if (inClassMethodBody)
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+    AstExpr* func = allocator.alloc<AstExprIndexName>(
+        Location(start, index.location.end), expr, index.name, index.location, opPosition, ':', inClassMethodBody && isPrivateFieldName(index.name)
+    );
+
+    AstArray<AstTypeOrPack> typeArguments;
+    CstTypeInstantiation* cstTypeArguments = options.storeCstData ? allocator.alloc<CstTypeInstantiation>() : nullptr;
+
+    if (lexer.current().type == '<' && lexer.lookahead().type == '<')
+    {
+        typeArguments = parseTypeInstantiationExpr(cstTypeArguments);
+    }
+
+    expr = parseFunctionArgs(func, true);
+
+    if (options.storeCstData)
+    {
+        CstNode** cstNode = cstNodeMap.find(expr);
+        if (cstNode)
+        {
+            CstExprCall* exprCall = (*cstNode)->as<CstExprCall>();
+            LUAU_ASSERT(exprCall);
+            exprCall->explicitTypes = cstTypeArguments;
+        }
+    }
+
+    // If we have an AstExprCall, fill in the type arguments
+    if (auto call = expr->as<AstExprCall>(); call && typeArguments.size > 0)
+        call->typeArguments = typeArguments;
+
+    return expr;
+}
+
 // asexp -> simpleexp [`::' Type]
 AstExpr* Parser::parseAssertionExpr()
 {
@@ -3155,17 +4136,12 @@ AstExpr* Parser::parseAssertionExpr()
 
     if (lexer.current().type == Lexeme::DoubleColon)
     {
-        CstExprTypeAssertion* cstNode = nullptr;
-        if (options.storeCstData)
-        {
-            Position opPosition = lexer.current().location.begin;
-            cstNode = allocator.alloc<CstExprTypeAssertion>(opPosition);
-        }
+        Position opPosition = lexer.current().location.begin;
         nextLexeme();
         AstType* annotation = parseType();
         AstExprTypeAssertion* node = allocator.alloc<AstExprTypeAssertion>(Location(start, annotation->location), expr, annotation);
         if (options.storeCstData)
-            cstNodeMap[node] = cstNode;
+            cstNodeMap[node] = allocator.alloc<CstExprTypeAssertion>(opPosition);
         return node;
     }
     else
@@ -3175,6 +4151,11 @@ AstExpr* Parser::parseAssertionExpr()
 static ConstantNumberParseResult parseInteger(double& result, const char* data, int base)
 {
     LUAU_ASSERT(base == 2 || base == 16 || base == 8);
+
+    // Some libc implementations accept an optional 0b prefix for base-2 parsing.
+    // Binary literals have already had their leading 0b stripped by us.
+    if (base == 2 && data[0] == '0' && (data[1] == 'b' || data[1] == 'B'))
+        return ConstantNumberParseResult::Malformed;
 
     char* end = nullptr;
     unsigned long long value = strtoull(data, &end, base);
@@ -3245,23 +4226,33 @@ static ConstantNumberParseResult parseDouble(double& result, const char* data)
     return ConstantNumberParseResult::Ok;
 }
 
+// LUAU_NOINLINE is used to limit the stack cost of parseSimpleExpr which is on the recursive expression-parsing path
+LUAU_NOINLINE AstExpr* Parser::parseAttributedFunction(const Location& start)
+{
+    AstArray<AstAttr*> attributes{nullptr, 0};
+    TempVector<CstAttrList*> cstAttrLists(scratchCstAttrList);
+
+    attributes = parseAttributes(&cstAttrLists);
+
+    if (lexer.current().type != Lexeme::ReservedFunction)
+    {
+        return reportExprError(start, {}, "Expected 'function' declaration after attribute, but got %s instead", lexer.current().toString().c_str());
+    }
+
+    Lexeme matchFunction = lexer.current();
+    nextLexeme();
+
+    return parseFunctionBody(false, matchFunction, AstName(), nullptr, attributes, false, &cstAttrLists).first;
+}
+
 // simpleexp -> NUMBER | STRING | NIL | true | false | ... | constructor | [attributes] FUNCTION body | primaryexp
 AstExpr* Parser::parseSimpleExpr()
 {
     Location start = lexer.current().location;
 
-    AstArray<AstAttr*> attributes{nullptr, 0};
-
-    if (lexer.current().type == Lexeme::Attribute)
+    if (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
     {
-        attributes = parseAttributes();
-
-        if (lexer.current().type != Lexeme::ReservedFunction)
-        {
-            return reportExprError(
-                start, {}, "Expected 'function' declaration after attribute, but got %s instead", lexer.current().toString().c_str()
-            );
-        }
+        return parseAttributedFunction(start);
     }
 
     if (lexer.current().type == Lexeme::ReservedNil)
@@ -3287,7 +4278,7 @@ AstExpr* Parser::parseSimpleExpr()
         Lexeme matchFunction = lexer.current();
         nextLexeme();
 
-        return parseFunctionBody(false, matchFunction, AstName(), nullptr, attributes).first;
+        return parseFunctionBody(false, matchFunction, AstName(), nullptr, AstArray<AstAttr*>{nullptr, 0}, false, nullptr).first;
     }
     else if (lexer.current().type == Lexeme::Number)
     {
@@ -3341,6 +4332,49 @@ AstExpr* Parser::parseSimpleExpr()
     }
 }
 
+std::tuple<AstArray<AstExpr*>, Location, Location> Parser::parseCallList(TempVector<Position>* commaPositions, Position* closeParenPosition)
+{
+    LUAU_ASSERT(
+        lexer.current().type == '(' || lexer.current().type == '{' || lexer.current().type == Lexeme::RawString ||
+        lexer.current().type == Lexeme::QuotedString
+    );
+    if (lexer.current().type == '(')
+    {
+        Position argStart = lexer.current().location.end;
+
+        MatchLexeme matchParen = lexer.current();
+        nextLexeme();
+
+        TempVector<AstExpr*> args(scratchExpr);
+
+        if (lexer.current().type != ')')
+            parseExprList(args, commaPositions);
+
+        Location end = lexer.current().location;
+        Position argEnd = end.end;
+
+        bool closeParenFound = expectMatchAndConsume(')', matchParen);
+        if (closeParenPosition && closeParenFound)
+            *closeParenPosition = end.begin;
+
+        return {copy(args), Location(argStart, argEnd), Location(matchParen.position, lexer.previousLocation().begin)};
+    }
+    else if (lexer.current().type == '{')
+    {
+        Position argStart = lexer.current().location.end;
+        AstExpr* expr = parseTableConstructor();
+        Position argEnd = lexer.previousLocation().end;
+
+        return {copy(&expr, 1), Location(argStart, argEnd), expr->location};
+    }
+    else
+    {
+        Location argLocation = lexer.current().location;
+        AstExpr* expr = parseString();
+        return {copy(&expr, 1), argLocation, expr->location};
+    }
+}
+
 // args ::=  `(' [explist] `)' | tableconstructor | String
 AstExpr* Parser::parseFunctionArgs(AstExpr* func, bool self)
 {
@@ -3362,11 +4396,15 @@ AstExpr* Parser::parseFunctionArgs(AstExpr* func, bool self)
         Location end = lexer.current().location;
         Position argEnd = end.end;
 
-        expectMatchAndConsume(')', matchParen);
+        bool closingParenFound = expectMatchAndConsume(')', matchParen);
 
-        AstExprCall* node = allocator.alloc<AstExprCall>(Location(func->location, end), func, copy(args), self, Location(argStart, argEnd));
+        AstExprCall* node = allocator.alloc<AstExprCall>(
+            Location(func->location, end), func, copy(args), self, /* tableCall */ false, AstArray<AstTypeOrPack>{}, Location(argStart, argEnd)
+        );
         if (options.storeCstData)
-            cstNodeMap[node] = allocator.alloc<CstExprCall>(matchParen.position, lexer.previousLocation().begin, copy(commaPositions));
+            cstNodeMap[node] = allocator.alloc<CstExprCall>(
+                matchParen.position, closingParenFound ? lexer.previousLocation().begin : Position::missing(), copy(commaPositions)
+            );
         return node;
     }
     else if (lexer.current().type == '{')
@@ -3375,10 +4413,17 @@ AstExpr* Parser::parseFunctionArgs(AstExpr* func, bool self)
         AstExpr* expr = parseTableConstructor();
         Position argEnd = lexer.previousLocation().end;
 
-        AstExprCall* node =
-            allocator.alloc<AstExprCall>(Location(func->location, expr->location), func, copy(&expr, 1), self, Location(argStart, argEnd));
+        AstExprCall* node = allocator.alloc<AstExprCall>(
+            Location(func->location, expr->location),
+            func,
+            copy(&expr, 1),
+            self,
+            /* tableCall */ true,
+            AstArray<AstTypeOrPack>{},
+            Location(argStart, argEnd)
+        );
         if (options.storeCstData)
-            cstNodeMap[node] = allocator.alloc<CstExprCall>(std::nullopt, std::nullopt, AstArray<Position>{nullptr, 0});
+            cstNodeMap[node] = allocator.alloc<CstExprCall>(Position::missing(), Position::missing(), AstArray<Position>{nullptr, 0});
         return node;
     }
     else if (lexer.current().type == Lexeme::RawString || lexer.current().type == Lexeme::QuotedString)
@@ -3386,9 +4431,11 @@ AstExpr* Parser::parseFunctionArgs(AstExpr* func, bool self)
         Location argLocation = lexer.current().location;
         AstExpr* expr = parseString();
 
-        AstExprCall* node = allocator.alloc<AstExprCall>(Location(func->location, expr->location), func, copy(&expr, 1), self, argLocation);
+        AstExprCall* node = allocator.alloc<AstExprCall>(
+            Location(func->location, expr->location), func, copy(&expr, 1), self, /* tableCall */ false, AstArray<AstTypeOrPack>{}, argLocation
+        );
         if (options.storeCstData)
-            cstNodeMap[node] = allocator.alloc<CstExprCall>(std::nullopt, std::nullopt, AstArray<Position>{nullptr, 0});
+            cstNodeMap[node] = allocator.alloc<CstExprCall>(Position::missing(), Position::missing(), AstArray<Position>{nullptr, 0});
         return node;
     }
     else
@@ -3423,14 +4470,14 @@ LUAU_NOINLINE void Parser::reportAmbiguousCallError()
     );
 }
 
-std::optional<CstExprTable::Separator> Parser::tableSeparator()
+CstExprTable::Separator Parser::tableSeparator()
 {
     if (lexer.current().type == ',')
-        return CstExprTable::Comma;
+        return CstExprTable::Separator::Comma;
     else if (lexer.current().type == ';')
-        return CstExprTable::Semicolon;
+        return CstExprTable::Separator::Semicolon;
     else
-        return std::nullopt;
+        return CstExprTable::Separator::Missing;
 }
 
 // tableconstructor ::= `{' [fieldlist] `}'
@@ -3446,12 +4493,9 @@ AstExpr* Parser::parseTableConstructor()
 
     MatchLexeme matchBrace = lexer.current();
     expectAndConsume('{', "table literal");
-    unsigned lastElementIndent = 0;
 
     while (lexer.current().type != '}')
     {
-        lastElementIndent = lexer.current().location.begin.column;
-
         if (lexer.current().type == '[')
         {
             Position indexerOpenPosition = lexer.current().location.begin;
@@ -3460,17 +4504,26 @@ AstExpr* Parser::parseTableConstructor()
 
             AstExpr* key = parseExpr();
 
-            Position indexerClosePosition = lexer.current().location.begin;
-            expectMatchAndConsume(']', matchLocationBracket);
+            bool closingBracketFound = expectMatchAndConsume(']', matchLocationBracket);
+            Position indexerClosePosition = closingBracketFound ? lexer.previousLocation().begin : Position::missing();
 
-            Position equalsPosition = lexer.current().location.begin;
-            expectAndConsume('=', "table field");
+            bool equalsFound = expectAndConsume('=', "table field");
+            Position equalsPosition = equalsFound ? lexer.previousLocation().begin : Position::missing();
 
             AstExpr* value = parseExpr();
 
-            items.push_back({AstExprTable::Item::General, key, value});
+            items.push_back({AstExprTable::Item::Kind::General, key, value});
             if (options.storeCstData)
-                cstItems.push_back({indexerOpenPosition, indexerClosePosition, equalsPosition, tableSeparator(), lexer.current().location.begin});
+            {
+                CstExprTable::Separator separator = tableSeparator();
+                cstItems.push_back(
+                    {indexerOpenPosition,
+                     indexerClosePosition,
+                     equalsPosition,
+                     separator,
+                     separator == CstExprTable::Separator::Missing ? Position::missing() : lexer.current().location.begin}
+                );
+            }
         }
         else if (lexer.current().type == Lexeme::Name && lexer.lookahead().type == '=')
         {
@@ -3483,30 +4536,48 @@ AstExpr* Parser::parseTableConstructor()
             nameString.data = const_cast<char*>(name.name.value);
             nameString.size = strlen(name.name.value);
 
-            AstExpr* key = allocator.alloc<AstExprConstantString>(name.location, nameString, AstExprConstantString::Unquoted);
+            AstExpr* key = allocator.alloc<AstExprConstantString>(name.location, nameString, AstExprConstantString::QuoteStyle::Unquoted);
             AstExpr* value = parseExpr();
 
             if (AstExprFunction* func = value->as<AstExprFunction>())
                 func->debugname = name.name;
 
-            items.push_back({AstExprTable::Item::Record, key, value});
+            items.push_back({AstExprTable::Item::Kind::Record, key, value});
             if (options.storeCstData)
-                cstItems.push_back({std::nullopt, std::nullopt, equalsPosition, tableSeparator(), lexer.current().location.begin});
+            {
+                CstExprTable::Separator separator = tableSeparator();
+                cstItems.push_back(
+                    {Position::missing(),
+                     Position::missing(),
+                     equalsPosition,
+                     separator,
+                     separator == CstExprTable::Separator::Missing ? Position::missing() : lexer.current().location.begin}
+                );
+            }
         }
         else
         {
             AstExpr* expr = parseExpr();
 
-            items.push_back({AstExprTable::Item::List, nullptr, expr});
+            items.push_back({AstExprTable::Item::Kind::List, nullptr, expr});
             if (options.storeCstData)
-                cstItems.push_back({std::nullopt, std::nullopt, std::nullopt, tableSeparator(), lexer.current().location.begin});
+            {
+                CstExprTable::Separator separator = tableSeparator();
+                cstItems.push_back(
+                    {Position::missing(),
+                     Position::missing(),
+                     Position::missing(),
+                     separator,
+                     separator == CstExprTable::Separator::Missing ? Position::missing() : lexer.current().location.begin}
+                );
+            }
         }
 
         if (lexer.current().type == ',' || lexer.current().type == ';')
         {
             nextLexeme();
         }
-        else if ((lexer.current().type == '[' || lexer.current().type == Lexeme::Name) && lexer.current().location.begin.column == lastElementIndent)
+        else if (lexer.current().type == '[' || lexer.current().type == Lexeme::Name)
         {
             report(lexer.current().location, "Expected ',' after table constructor element");
         }
@@ -3529,21 +4600,94 @@ AstExpr* Parser::parseTableConstructor()
 
 AstExpr* Parser::parseIfElseExpr()
 {
-    bool hasElse = false;
     Location start = lexer.current().location;
 
     nextLexeme(); // skip if / elseif
 
+    if (FFlag::LuauExperimentalIfLocalSyntax)
+    {
+        if (lexer.current().type == Lexeme::ReservedLocal)
+            return parseIfElseExprLocalCondition(start);
+
+        if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "const" && lexer.lookahead().type == Lexeme::Name)
+            return parseIfElseExprLocalCondition(start);
+    }
+
     AstExpr* condition = parseExpr();
 
-    Position thenPosition = lexer.current().location.begin;
     bool hasThen = expectAndConsume(Lexeme::ReservedThen, "if then else expression");
+    Position thenPosition = hasThen ? lexer.previousLocation().begin : Position::missing();
 
     AstExpr* trueExpr = parseExpr();
-    AstExpr* falseExpr = nullptr;
 
+    bool hasElse = false;
     Position elsePosition = lexer.current().location.begin;
     bool isElseIf = false;
+    AstExpr* falseExpr = parseIfElseExprTail(hasElse, isElseIf);
+
+    Location end = falseExpr->location;
+
+    AstExprIfElse* node = allocator.alloc<AstExprIfElse>(Location(start, end), condition, hasThen, trueExpr, hasElse, falseExpr);
+    if (options.storeCstData)
+        cstNodeMap[node] = allocator.alloc<CstExprIfElse>(thenPosition, elsePosition, isElseIf);
+    return node;
+}
+
+// (`if' | `elseif') (`local' | `const') binding `=' exp then exp {elseif exp then exp} else exp
+//
+// LUAU_NOINLINE keeps the `if local`/`if const` locals off parseIfElseExpr's frame: parseIfElseExpr recurses
+// through long elseif chains and this variant is rarely taken. `start` is the location of the already
+// consumed `if`/`elseif` keyword; the current lexeme is the `local`/`const` keyword.
+LUAU_NOINLINE AstExpr* Parser::parseIfElseExprLocalCondition(const Location& start)
+{
+    LUAU_ASSERT(FFlag::LuauExperimentalIfLocalSyntax);
+
+    bool condIsConst = (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "const");
+    std::optional<Location> condKeywordLocation = lexer.current().location;
+    nextLexeme(); // consume 'local' or 'const'
+
+    Binding binding = parseBinding(condIsConst);
+
+    if (lexer.current().type == ',')
+        report(lexer.current().location, "Expected '=' after variable name in 'if local', got ','; only a single binding is allowed");
+
+    std::optional<Location> equalsPosition;
+    if (expectAndConsume('=', "if local declaration"))
+        equalsPosition = lexer.previousLocation();
+
+    AstExpr* condition = parseExpr();
+
+    bool hasThen = expectAndConsume(Lexeme::ReservedThen, "if then else expression");
+    Position thenPosition = hasThen ? lexer.previousLocation().begin : Position::missing();
+
+    // Push the binding after the condition so the condition cannot reference it, and restore after the
+    // true expression so it is not visible in the else/elseif branch.
+    unsigned int localsBegin = saveLocals();
+    AstLocal* condLocal = pushLocal(binding);
+
+    AstExpr* trueExpr = parseExpr();
+
+    restoreLocals(localsBegin);
+
+    bool hasElse = false;
+    Position elsePosition = lexer.current().location.begin;
+    bool isElseIf = false;
+    AstExpr* falseExpr = parseIfElseExprTail(hasElse, isElseIf);
+
+    Location end = falseExpr->location;
+
+    AstExprIfElse* node = allocator.alloc<AstExprIfElse>(
+        Location(start, end), condition, hasThen, trueExpr, hasElse, falseExpr, condLocal, condIsConst, condKeywordLocation, equalsPosition
+    );
+    if (options.storeCstData)
+        cstNodeMap[node] =
+            allocator.alloc<CstExprIfElse>(thenPosition, elsePosition, isElseIf, binding.annotation ? binding.colonPosition : Position::missing());
+    return node;
+}
+
+AstExpr* Parser::parseIfElseExprTail(bool& hasElse, bool& isElseIf)
+{
+    AstExpr* falseExpr = nullptr;
     if (lexer.current().type == Lexeme::ReservedElseif)
     {
         unsigned int oldRecursionCount = recursionCounter;
@@ -3559,12 +4703,7 @@ AstExpr* Parser::parseIfElseExpr()
         falseExpr = parseExpr();
     }
 
-    Location end = falseExpr->location;
-
-    AstExprIfElse* node = allocator.alloc<AstExprIfElse>(Location(start, end), condition, hasThen, trueExpr, hasElse, falseExpr);
-    if (options.storeCstData)
-        cstNodeMap[node] = allocator.alloc<CstExprIfElse>(thenPosition, elsePosition, isElseIf);
-    return node;
+    return falseExpr;
 }
 
 // Name
@@ -3646,11 +4785,14 @@ std::pair<AstArray<AstGenericType*>, AstArray<AstGenericTypePack*>> Parser::pars
             {
                 seenPack = true;
 
-                Position ellipsisPosition = lexer.current().location.begin;
+                Position ellipsisPosition = Position::missing();
                 if (lexer.current().type != Lexeme::Dot3)
                     report(lexer.current().location, "Generic types come before generic type packs");
                 else
+                {
+                    ellipsisPosition = lexer.current().location.begin;
                     nextLexeme();
+                }
 
                 if (withDefaultValues && lexer.current().type == '=')
                 {
@@ -3687,7 +4829,7 @@ std::pair<AstArray<AstGenericType*>, AstArray<AstGenericTypePack*>> Parser::pars
 
                     AstGenericTypePack* node = allocator.alloc<AstGenericTypePack>(nameLocation, name, nullptr);
                     if (options.storeCstData)
-                        cstNodeMap[node] = allocator.alloc<CstGenericTypePack>(ellipsisPosition, std::nullopt);
+                        cstNodeMap[node] = allocator.alloc<CstGenericTypePack>(ellipsisPosition, Position::missing());
                     namePacks.push_back(node);
                 }
             }
@@ -3713,7 +4855,7 @@ std::pair<AstArray<AstGenericType*>, AstArray<AstGenericTypePack*>> Parser::pars
 
                     AstGenericType* node = allocator.alloc<AstGenericType>(nameLocation, name, nullptr);
                     if (options.storeCstData)
-                        cstNodeMap[node] = allocator.alloc<CstGenericType>(std::nullopt);
+                        cstNodeMap[node] = allocator.alloc<CstGenericType>(Position::missing());
                     names.push_back(node);
                 }
             }
@@ -3734,9 +4876,9 @@ std::pair<AstArray<AstGenericType*>, AstArray<AstGenericTypePack*>> Parser::pars
                 break;
         }
 
-        if (closePosition)
-            *closePosition = lexer.current().location.begin;
-        expectMatchAndConsume('>', begin);
+        bool closingBracketFound = expectMatchAndConsume('>', begin);
+        if (closePosition && closingBracketFound)
+            *closePosition = lexer.previousLocation().begin;
     }
 
     if (commaPositions)
@@ -3800,9 +4942,27 @@ AstArray<AstTypeOrPack> Parser::parseTypeParams(Position* openingPosition, TempV
                         // (&, |, ?), then assume that this was actually a
                         // parenthesized type.
                         auto parenthesizedType = explicitTypePack->typeList.types.data[0];
-                        parameters.push_back(
-                            {parseTypeSuffix(allocator.alloc<AstTypeGroup>(parenthesizedType->location, parenthesizedType), begin), {}}
-                        );
+
+                        Location groupLocation =
+                            FFlag::LuauTypeGroupInTypeArgumentsLocation ? Location(begin, lexer.previousLocation()) : parenthesizedType->location;
+                        AstTypeGroup* typeGroup = allocator.alloc<AstTypeGroup>(groupLocation, parenthesizedType);
+
+                        if (options.storeCstData)
+                        {
+                            CstNode** cstNode = cstNodeMap.find(explicitTypePack);
+
+                            LUAU_ASSERT(cstNode && *cstNode);
+                            if (cstNode && *cstNode)
+                            {
+                                CstTypePackExplicit* cstExplicitTypePack = (*cstNode)->as<CstTypePackExplicit>();
+                                LUAU_ASSERT(cstExplicitTypePack);
+
+                                if (cstExplicitTypePack)
+                                    cstNodeMap[typeGroup] = allocator.alloc<CstTypeGroup>(cstExplicitTypePack->closeParenthesesPosition);
+                            }
+                        }
+
+                        parameters.push_back({parseTypeSuffix(typeGroup, begin), {}});
                     }
                     else
                     {
@@ -3843,9 +5003,9 @@ AstArray<AstTypeOrPack> Parser::parseTypeParams(Position* openingPosition, TempV
                 break;
         }
 
-        if (closingPosition)
-            *closingPosition = lexer.current().location.begin;
-        expectMatchAndConsume('>', begin);
+        bool closingBracketFound = expectMatchAndConsume('>', begin);
+        if (closingPosition && closingBracketFound)
+            *closingPosition = lexer.previousLocation().begin;
     }
 
     return copy(parameters);
@@ -3889,10 +5049,10 @@ AstExpr* Parser::parseString()
     {
     case Lexeme::QuotedString:
     case Lexeme::InterpStringSimple:
-        style = AstExprConstantString::QuotedSimple;
+        style = AstExprConstantString::QuoteStyle::QuotedSimple;
         break;
     case Lexeme::RawString:
-        style = AstExprConstantString::QuotedRaw;
+        style = AstExprConstantString::QuoteStyle::QuotedRaw;
         break;
     default:
         LUAU_ASSERT(false && "Invalid string type");
@@ -3999,7 +5159,27 @@ AstExpr* Parser::parseInterpString()
             return reportExprError(endLocation, {}, "Double braces are not permitted within interpolated strings; did you mean '\\{'?");
         case Lexeme::BrokenString:
             nextLexeme();
-            return reportExprError(endLocation, {}, "Malformed interpolated string; did you forget to add a '}'?");
+            LUAU_FALLTHROUGH;
+        case Lexeme::Eof:
+        {
+            AstArray<AstArray<char>> stringsArray = copy(strings);
+            AstArray<AstExpr*> exprs = copy(expressions);
+            AstExprInterpString* node = allocator.alloc<AstExprInterpString>(Location{startLocation, lexer.previousLocation()}, stringsArray, exprs);
+            if (options.storeCstData)
+                cstNodeMap[node] = allocator.alloc<CstExprInterpString>(copy(sourceStrings), copy(stringPositions));
+            if (auto top = lexer.peekBraceStackTop())
+            {
+                // We are in a broken interpolated string, the top of the stack is non empty, we are missing '}'
+                if (*top == Lexer::BraceType::InterpolatedString)
+                    report(lexer.previousLocation(), "Malformed interpolated string; did you forget to add a '}'?");
+            }
+            else
+            {
+                // We are in a broken interpolated string, the top of the stack is empty, we are missing '`'.
+                report(lexer.previousLocation(), "Malformed interpolated string; did you forget to add a '`'?");
+            }
+            return node;
+        }
         default:
             return reportExprError(endLocation, {}, "Malformed interpolated string, got %s", lexer.current().toString().c_str());
         }
@@ -4012,6 +5192,102 @@ AstExpr* Parser::parseInterpString()
         cstNodeMap[node] = allocator.alloc<CstExprInterpString>(copy(sourceStrings), copy(stringPositions));
     return node;
 }
+
+LUAU_NOINLINE AstExpr* Parser::parseExplicitTypeInstantiationExpr(Position start, AstExpr& basedOnExpr)
+{
+    CstExprExplicitTypeInstantiation* cstNode = nullptr;
+    if (options.storeCstData)
+    {
+        cstNode = allocator.alloc<CstExprExplicitTypeInstantiation>(CstTypeInstantiation{});
+    }
+
+    Location endLocation;
+    AstArray<AstTypeOrPack> typesOrPacks = parseTypeInstantiationExpr(cstNode ? &cstNode->instantiation : nullptr, &endLocation);
+
+    AstExpr* expr = allocator.alloc<AstExprInstantiate>(Location(start, endLocation.end), &basedOnExpr, typesOrPacks);
+
+    if (options.storeCstData)
+    {
+        cstNodeMap[expr] = cstNode;
+    }
+
+    return expr;
+}
+
+// classrefexp -> NAME { `.' NAME | `[' exp `]' }
+AstExpr* Parser::parseClassRefExpr()
+{
+    Position start = lexer.current().location.begin;
+
+    AstExpr* name = parseNameExpr("class reference expression");
+
+    const Lexeme& dotOrBracket = lexer.current();
+    if (dotOrBracket.type == '.')
+    {
+        nextLexeme();
+        const Position& dotPosition = dotOrBracket.location.begin;
+        Parser::Name index = parseIndexName("class reference expression", dotPosition);
+
+        return allocator.alloc<AstExprIndexName>(
+            Location(start, index.location.end),
+            name,
+            index.name,
+            index.location,
+            dotPosition,
+            '.',
+            inClassMethodBody && isPrivateFieldName(index.name)
+        );
+    }
+    else if (dotOrBracket.type == '[')
+    {
+        nextLexeme();
+        AstExpr* key = parseExpr();
+        expectAndConsume(']', "class reference expression");
+        return allocator.alloc<AstExprIndexExpr>(Location(start, lexer.previousLocation().end), name, key);
+    }
+    else
+        return name;
+}
+
+AstArray<AstTypeOrPack> Parser::parseTypeInstantiationExpr(CstTypeInstantiation* cstNodeOut, Location* endLocationOut)
+{
+    LUAU_ASSERT(lexer.current().type == '<' && lexer.lookahead().type == '<');
+
+    if (cstNodeOut)
+    {
+        cstNodeOut->leftArrow1Position = lexer.current().location.begin;
+    }
+
+    Lexeme begin = lexer.current();
+    lexer.next();
+
+    TempVector<Position> commaPositions = TempVector{scratchPosition};
+
+    AstArray<AstTypeOrPack> typeOrPacks = parseTypeParams(
+        cstNodeOut ? &cstNodeOut->leftArrow2Position : nullptr,
+        cstNodeOut ? &commaPositions : nullptr,
+        cstNodeOut ? &cstNodeOut->rightArrow1Position : nullptr
+    );
+
+    if (cstNodeOut)
+    {
+        cstNodeOut->commaPositions = copy(commaPositions);
+
+        if (lexer.current().type == '>')
+        {
+            cstNodeOut->rightArrow2Position = lexer.current().location.begin;
+        }
+    }
+
+    if (endLocationOut)
+    {
+        *endLocationOut = lexer.current().location;
+    }
+
+    expectMatchAndConsume('>', begin);
+    return typeOrPacks;
+}
+
 
 AstExpr* Parser::parseNumber()
 {
@@ -4047,7 +5323,7 @@ AstLocal* Parser::pushLocal(const Binding& binding)
     AstLocal*& local = localMap[name.name];
 
     local = allocator.alloc<AstLocal>(
-        name.name, name.location, /* shadow= */ local, functionStack.size() - 1, functionStack.back().loopDepth, binding.annotation
+        name.name, name.location, /* shadow= */ local, functionStack.size() - 1, functionStack.back().loopDepth, binding.annotation, binding.isConst
     );
 
     localStack.push_back(local);
@@ -4080,28 +5356,29 @@ bool Parser::expectAndConsume(char value, const char* context)
 bool Parser::expectAndConsume(Lexeme::Type type, const char* context)
 {
     if (lexer.current().type != type)
-    {
-        expectAndConsumeFail(type, context);
+        return expectAndConsumeFailWithLookahead(type, context);
 
-        // check if this is an extra token and the expected token is next
-        if (lexer.lookahead().type == type)
-        {
-            // skip invalid and consume expected
-            nextLexeme();
-            nextLexeme();
-        }
-
-        return false;
-    }
-    else
-    {
-        nextLexeme();
-        return true;
-    }
+    nextLexeme();
+    return true;
 }
 
-// LUAU_NOINLINE is used to limit the stack cost of this function due to std::string objects, and to increase caller performance since this code is
-// cold
+// LUAU_NOINLINE is used to limit the stack cost due to std::string objects, and to increase caller performance since this code is cold
+LUAU_NOINLINE bool Parser::expectAndConsumeFailWithLookahead(Lexeme::Type type, const char* context)
+{
+    expectAndConsumeFail(type, context);
+
+    // check if this is an extra token and the expected token is next
+    if (lexer.lookahead().type == type)
+    {
+        // skip invalid and consume expected
+        nextLexeme();
+        nextLexeme();
+    }
+
+    return false;
+}
+
+// LUAU_NOINLINE is used to limit the stack cost due to std::string objects, and to increase caller performance since this code is cold
 LUAU_NOINLINE void Parser::expectAndConsumeFail(Lexeme::Type type, const char* context)
 {
     std::string typeString = Lexeme(Location(Position(0, 0), 0), type).toString();
@@ -4131,6 +5408,7 @@ bool Parser::expectMatchAndConsume(char value, const MatchLexeme& begin, bool se
     }
 }
 
+// LUAU_NOINLINE is used to limit the stack cost due to std::string objects, and to increase caller performance since this code is cold
 LUAU_NOINLINE bool Parser::expectMatchAndConsumeRecover(char value, const MatchLexeme& begin, bool searchForMissing)
 {
     Lexeme::Type type = static_cast<Lexeme::Type>(static_cast<unsigned char>(value));
@@ -4173,8 +5451,7 @@ LUAU_NOINLINE bool Parser::expectMatchAndConsumeRecover(char value, const MatchL
     return false;
 }
 
-// LUAU_NOINLINE is used to limit the stack cost of this function due to std::string objects, and to increase caller performance since this code is
-// cold
+// LUAU_NOINLINE is used to limit the stack cost due to std::string objects, and to increase caller performance since this code is cold
 LUAU_NOINLINE void Parser::expectMatchAndConsumeFail(Lexeme::Type type, const MatchLexeme& begin, const char* extra)
 {
     std::string typeString = Lexeme(Location(Position(0, 0), 0), type).toString();
@@ -4202,43 +5479,27 @@ LUAU_NOINLINE void Parser::expectMatchAndConsumeFail(Lexeme::Type type, const Ma
         );
 }
 
-bool Parser::expectMatchEndAndConsume(Lexeme::Type type, const MatchLexeme& begin)
+// LUAU_NOINLINE is used to limit the stack cost of callers inlining it
+LUAU_NOINLINE bool Parser::expectMatchEndAndConsume(Lexeme::Type type, const MatchLexeme& begin)
 {
     if (lexer.current().type != type)
+        return expectMatchEndAndConsumeFailWithLookahead(type, begin);
+
+    // If the token matches on a different line and a different column, it suggests misleading indentation
+    // This can be used to pinpoint the problem location for a possible future *actual* mismatch
+    if (lexer.current().location.begin.line != begin.position.line && lexer.current().location.begin.column != begin.position.column &&
+        endMismatchSuspect.position.line < begin.position.line) // Only replace the previous suspect with more recent suspects
     {
-        expectMatchEndAndConsumeFail(type, begin);
-
-        // check if this is an extra token and the expected token is next
-        if (lexer.lookahead().type == type)
-        {
-            // skip invalid and consume expected
-            nextLexeme();
-            nextLexeme();
-
-            return true;
-        }
-
-        return false;
+        endMismatchSuspect = begin;
     }
-    else
-    {
-        // If the token matches on a different line and a different column, it suggests misleading indentation
-        // This can be used to pinpoint the problem location for a possible future *actual* mismatch
-        if (lexer.current().location.begin.line != begin.position.line && lexer.current().location.begin.column != begin.position.column &&
-            endMismatchSuspect.position.line < begin.position.line) // Only replace the previous suspect with more recent suspects
-        {
-            endMismatchSuspect = begin;
-        }
 
-        nextLexeme();
+    nextLexeme();
 
-        return true;
-    }
+    return true;
 }
 
-// LUAU_NOINLINE is used to limit the stack cost of this function due to std::string objects, and to increase caller performance since this code is
-// cold
-LUAU_NOINLINE void Parser::expectMatchEndAndConsumeFail(Lexeme::Type type, const MatchLexeme& begin)
+// LUAU_NOINLINE is used to limit the stack cost due to std::string objects, and to increase caller performance since this code is cold
+LUAU_NOINLINE bool Parser::expectMatchEndAndConsumeFailWithLookahead(Lexeme::Type type, const MatchLexeme& begin)
 {
     if (endMismatchSuspect.type != Lexeme::Eof && endMismatchSuspect.position.line > begin.position.line)
     {
@@ -4251,6 +5512,18 @@ LUAU_NOINLINE void Parser::expectMatchEndAndConsumeFail(Lexeme::Type type, const
     {
         expectMatchAndConsumeFail(type, begin);
     }
+
+    // check if this is an extra token and the expected token is next
+    if (lexer.lookahead().type == type)
+    {
+        // skip invalid and consume expected
+        nextLexeme();
+        nextLexeme();
+
+        return true;
+    }
+
+    return false;
 }
 
 template<typename T>

@@ -6,7 +6,6 @@
 #include "Luau/DenseHash.h"
 #include "Luau/Location.h"
 #include "Luau/Scope.h"
-#include "Luau/Set.h"
 #include "Luau/TxnLog.h"
 #include "Luau/TypeInfer.h"
 #include "Luau/TypePack.h"
@@ -18,11 +17,6 @@
 #include <algorithm>
 #include <string>
 
-LUAU_FASTFLAGVARIABLE(LuauEnableDenseTableAlias)
-
-LUAU_FASTFLAG(LuauSolverV2)
-LUAU_FASTFLAG(LuauRemoveTypeCallsForReadWriteProps)
-LUAU_FASTFLAGVARIABLE(LuauSolverAgnosticStringification)
 
 /*
  * Enables increasing levels of verbosity for Luau type names when stringifying.
@@ -33,8 +27,10 @@ LUAU_FASTFLAGVARIABLE(LuauSolverAgnosticStringification)
  *
  * 0: Disabled, no changes.
  *
- * 1: Prefix free/generic types with free- and gen-, respectively. Also reveal
- * hidden variadic tails. Display block count for local types.
+ * 1: Prefix free/generic types with free- and gen-, respectively.
+ *    Reveal hidden variadic tails.
+ *    Display block count for local types.
+ *    Display contents of pending expansion types
  *
  * 2: Suffix free/generic types with their scope depth.
  *
@@ -42,7 +38,6 @@ LUAU_FASTFLAGVARIABLE(LuauSolverAgnosticStringification)
  */
 LUAU_FASTINTVARIABLE(DebugLuauVerboseTypeNames, 0)
 LUAU_FASTFLAGVARIABLE(DebugLuauToStringNoLexicalSort)
-LUAU_FASTFLAGVARIABLE(LuauFixEmptyTypePackStringification)
 
 namespace Luau
 {
@@ -53,7 +48,7 @@ namespace
 struct FindCyclicTypes final : TypeVisitor
 {
     FindCyclicTypes()
-        : TypeVisitor("FindCyclicTypes")
+        : TypeVisitor("FindCyclicTypes", /* skipBoundTypes */ true)
     {
     }
 
@@ -61,8 +56,8 @@ struct FindCyclicTypes final : TypeVisitor
     FindCyclicTypes& operator=(const FindCyclicTypes&) = delete;
 
     bool exhaustive = false;
-    Luau::Set<TypeId> visited{{}};
-    Luau::Set<TypePackId> visitedPacks{{}};
+    Luau::DenseHashSet<TypeId> visited;
+    Luau::DenseHashSet<TypePackId> visitedPacks;
     std::set<TypeId> cycles;
     std::set<TypePackId> cycleTPs;
 
@@ -78,45 +73,28 @@ struct FindCyclicTypes final : TypeVisitor
 
     bool visit(TypeId ty) override
     {
-        return visited.insert(ty);
+        return visited.try_insert(ty);
     }
 
     bool visit(TypePackId tp) override
     {
-        return visitedPacks.insert(tp);
+        return visitedPacks.try_insert(tp);
     }
 
     bool visit(TypeId ty, const FreeType& ft) override
     {
-        if (!visited.insert(ty))
+        if (!visited.try_insert(ty))
             return false;
-        if (FFlag::LuauSolverAgnosticStringification)
-        {
-            LUAU_ASSERT(ft.lowerBound);
-            LUAU_ASSERT(ft.upperBound);
-            traverse(ft.lowerBound);
-            traverse(ft.upperBound);
-        }
-        else if (FFlag::LuauSolverV2)
-        {
-            // TODO: Replace these if statements with assert()s when we
-            // delete FFlag::LuauSolverV2.
-            //
-            // When the old solver is used, these pointers are always
-            // unused. When the new solver is used, they are never null.
-
-            if (ft.lowerBound)
-                traverse(ft.lowerBound);
-            if (ft.upperBound)
-                traverse(ft.upperBound);
-        }
-
+        LUAU_ASSERT(ft.lowerBound);
+        LUAU_ASSERT(ft.upperBound);
+        traverse(ft.lowerBound);
+        traverse(ft.upperBound);
         return false;
     }
 
     bool visit(TypeId ty, const TableType& ttv) override
     {
-        if (!visited.insert(ty))
+        if (!visited.try_insert(ty))
             return false;
 
         if (ttv.name || ttv.syntheticName)
@@ -174,26 +152,35 @@ static std::pair<bool, std::optional<Luau::Name>> canUseTypeNameInScope(ScopePtr
     return {false, std::nullopt};
 }
 
+struct ElementResult
+{
+    std::string str;
+    std::vector<ToStringSpan> spans;
+};
+
 struct StringifierState
 {
     ToStringOptions& opts;
     ToStringResult& result;
 
-    DenseHashMap<TypeId, std::string> cycleNames{{}};
-    DenseHashMap<TypePackId, std::string> cycleTpNames{{}};
-    Set<void*> seen{{}};
+    DenseHashMap<TypeId, std::string> cycleNames;
+    DenseHashMap<TypePackId, std::string> cycleTpNames;
+    DenseHashSet<void*> seen;
     // `$$$` was chosen as the tombstone for `usedNames` since it is not a valid name syntactically and is relatively short for string comparison
     // reasons.
-    DenseHashSet<std::string> usedNames{"$$$"};
+    DenseHashSet<std::string> usedNames;
     size_t indentation = 0;
 
     bool exhaustive;
+    bool ignoreSyntheticName = false;
 
     StringifierState(ToStringOptions& opts, ToStringResult& result)
         : opts(opts)
         , result(result)
         , exhaustive(opts.exhaustive)
     {
+        ignoreSyntheticName = opts.ignoreSyntheticName;
+
         for (const auto& [_, v] : opts.nameMap.types)
             usedNames.insert(v);
         for (const auto& [_, v] : opts.nameMap.typePacks)
@@ -225,9 +212,11 @@ struct StringifierState
         if (!n.empty())
             return n;
 
+        const bool isForGeneric = nullptr != get<GenericType>(follow(ty));
+
         for (int count = 0; count < 256; ++count)
         {
-            std::string candidate = generateName(usedNames.size() + count);
+            std::string candidate = generateName(usedNames.size() + count, isForGeneric);
             if (!usedNames.contains(candidate))
             {
                 usedNames.insert(candidate);
@@ -236,7 +225,7 @@ struct StringifierState
             }
         }
 
-        return generateName(s);
+        return generateName(s, isForGeneric);
     }
 
     int previousNameIndex = 0;
@@ -248,9 +237,11 @@ struct StringifierState
         if (!n.empty())
             return n;
 
+        const bool isForGeneric = nullptr != get<GenericTypePack>(follow(ty));
+
         for (int count = 0; count < 256; ++count)
         {
-            std::string candidate = generateName(previousNameIndex + count);
+            std::string candidate = generateName(previousNameIndex + count, isForGeneric);
             if (!usedNames.contains(candidate))
             {
                 previousNameIndex += count;
@@ -260,7 +251,7 @@ struct StringifierState
             }
         }
 
-        return generateName(s);
+        return generateName(s, isForGeneric);
     }
 
     void emit(const std::string& s)
@@ -312,6 +303,16 @@ struct StringifierState
     void emit(size_t i)
     {
         emit(std::to_string(i).c_str());
+    }
+
+    void emitAndRecordSpan(const std::string& s, TypeId ty)
+    {
+        size_t startPos = result.name.length();
+        emit(s);
+        size_t endPos = result.name.length();
+
+        if (endPos > startPos)
+            result.typeSpans.emplace_back(ToStringSpan{startPos, endPos, ty});
     }
 
     void emit(Polarity p)
@@ -420,10 +421,7 @@ struct TypeStringifier
         if (prop.isShared())
         {
             emitKey(name);
-            if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
-                stringify(*prop.readTy);
-            else
-                stringify(prop.type_DEPRECATED());
+            stringify(*prop.readTy);
             return;
         }
 
@@ -450,11 +448,7 @@ struct TypeStringifier
 
     void stringify(const std::string& name, const Property& prop)
     {
-        if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification)
-            return _newStringify(name, prop);
-
-        emitKey(name);
-        stringify(prop.type_DEPRECATED());
+        return _newStringify(name, prop);
     }
 
     void stringify(TypePackId tp);
@@ -493,8 +487,7 @@ struct TypeStringifier
 
             bool wrap = !singleTp && get<TypePack>(follow(tp));
 
-            if (FFlag::LuauFixEmptyTypePackStringification)
-                wrap &= !isEmpty(tp);
+            wrap &= !isEmpty(tp);
 
             if (wrap)
                 state.emit("(");
@@ -514,96 +507,39 @@ struct TypeStringifier
         state.result.invalid = true;
 
         // Free types are guaranteed to have upper and lower bounds now.
-        if (FFlag::LuauSolverAgnosticStringification)
+        LUAU_ASSERT(ftv.lowerBound);
+        LUAU_ASSERT(ftv.upperBound);
+        const TypeId lowerBound = follow(ftv.lowerBound);
+        const TypeId upperBound = follow(ftv.upperBound);
+        if (get<NeverType>(lowerBound) && get<UnknownType>(upperBound))
         {
-            LUAU_ASSERT(ftv.lowerBound);
-            LUAU_ASSERT(ftv.upperBound);
-            const TypeId lowerBound = follow(ftv.lowerBound);
-            const TypeId upperBound = follow(ftv.upperBound);
-            if (get<NeverType>(lowerBound) && get<UnknownType>(upperBound))
-            {
-                state.emit("'");
-                state.emit(state.getName(ty));
-                if (FInt::DebugLuauVerboseTypeNames >= 1)
-                    state.emit(ftv.polarity);
-            }
-            else
-            {
-                state.emit("(");
-                if (!get<NeverType>(lowerBound))
-                {
-                    stringify(lowerBound);
-                    state.emit(" <: ");
-                }
-                state.emit("'");
-                state.emit(state.getName(ty));
-
-                if (FInt::DebugLuauVerboseTypeNames >= 1)
-                    state.emit(ftv.polarity);
-
-                if (!get<UnknownType>(upperBound))
-                {
-                    state.emit(" <: ");
-                    stringify(upperBound);
-                }
-                state.emit(")");
-            }
-            return;
+            state.emit("'");
+            state.emit(state.getName(ty));
+            if (FInt::DebugLuauVerboseTypeNames >= 1)
+                state.emit(ftv.polarity);
         }
-        else if (FFlag::LuauSolverV2 && ftv.lowerBound && ftv.upperBound)
+        else
         {
-            const TypeId lowerBound = follow(ftv.lowerBound);
-            const TypeId upperBound = follow(ftv.upperBound);
-            if (get<NeverType>(lowerBound) && get<UnknownType>(upperBound))
+            state.emit("(");
+            if (!get<NeverType>(lowerBound))
             {
-                state.emit("'");
-                state.emit(state.getName(ty));
-                if (FInt::DebugLuauVerboseTypeNames >= 1)
-                    state.emit(ftv.polarity);
+                stringify(lowerBound);
+                state.emit(" <: ");
             }
-            else
+            state.emit("'");
+            state.emit(state.getName(ty));
+
+            if (FInt::DebugLuauVerboseTypeNames >= 1)
+                state.emit(ftv.polarity);
+
+            if (!get<UnknownType>(upperBound))
             {
-                state.emit("(");
-                if (!get<NeverType>(lowerBound))
-                {
-                    stringify(lowerBound);
-                    state.emit(" <: ");
-                }
-                state.emit("'");
-                state.emit(state.getName(ty));
-
-                if (FInt::DebugLuauVerboseTypeNames >= 1)
-                    state.emit(ftv.polarity);
-
-                if (!get<UnknownType>(upperBound))
-                {
-                    state.emit(" <: ");
-                    stringify(upperBound);
-                }
-                state.emit(")");
+                state.emit(" <: ");
+                stringify(upperBound);
             }
-            return;
+            state.emit(")");
         }
-
-        if (FInt::DebugLuauVerboseTypeNames >= 1)
-            state.emit("free-");
-
-        state.emit(state.getName(ty));
-
-        if (FFlag::LuauSolverAgnosticStringification && FInt::DebugLuauVerboseTypeNames >= 1)
-            state.emit(ftv.polarity);
-        else if (FFlag::LuauSolverV2 && FInt::DebugLuauVerboseTypeNames >= 1)
-            state.emit(ftv.polarity);
-
-
-        if (FInt::DebugLuauVerboseTypeNames >= 2)
-        {
-            state.emit("-");
-            if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification)
-                state.emitLevel(ftv.scope);
-            else
-                state.emit(ftv.level);
-        }
+        return;
     }
 
     void operator()(TypeId, const BoundType& btv)
@@ -631,10 +567,7 @@ struct TypeStringifier
         if (FInt::DebugLuauVerboseTypeNames >= 2)
         {
             state.emit("-");
-            if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification)
-                state.emitLevel(gtv.scope);
-            else
-                state.emit(gtv.level);
+            state.emitLevel(gtv.scope);
         }
     }
 
@@ -650,6 +583,44 @@ struct TypeStringifier
         state.emit("*pending-expansion-");
         state.emit(petv.index);
         state.emit("*");
+
+        if (FInt::DebugLuauVerboseTypeNames >= 1)
+        {
+            state.emit(" of ");
+
+            if (petv.prefix)
+            {
+                state.emit(petv.prefix->value);
+                state.emit(".");
+            }
+
+            state.emit(petv.name.value);
+
+            if (petv.typeArguments.size() > 0 || petv.packArguments.size() > 0)
+            {
+                state.emit("<");
+
+                bool comma = false;
+
+                for (auto ty : petv.typeArguments)
+                {
+                    if (comma)
+                        state.emit(", ");
+                    comma = true;
+                    stringify(ty);
+                }
+
+                for (auto tp : petv.packArguments)
+                {
+                    if (comma)
+                        state.emit(", ");
+                    comma = true;
+                    stringify(tp);
+                }
+
+                state.emit(">");
+            }
+        }
     }
 
     void operator()(TypeId, const PrimitiveType& ptv)
@@ -734,15 +705,12 @@ struct TypeStringifier
             state.emit(">");
         }
 
-        if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification)
-        {
-            if (ftv.isCheckedFunction)
-                state.emit("@checked ");
-        }
+        if (ftv.isCheckedFunction)
+            state.emit("@checked ");
 
         state.emit("(");
 
-        if (FFlag::LuauFixEmptyTypePackStringification && isEmpty(ftv.argTypes))
+        if (isEmpty(ftv.argTypes))
         {
             // if we've got an empty argument pack, we're done.
         }
@@ -753,7 +721,7 @@ struct TypeStringifier
 
         state.emit(") -> ");
 
-        bool plural = FFlag::LuauFixEmptyTypePackStringification ? !isEmpty(ftv.retTypes) : true;
+        bool plural = !isEmpty(ftv.retTypes);
 
         auto retBegin = begin(ftv.retTypes);
         auto retEnd = end(ftv.retTypes);
@@ -775,17 +743,14 @@ struct TypeStringifier
         state.unsee(&ftv);
     }
 
-    void operator()(TypeId, const TableType& ttv)
+    void operator()(TypeId ty, const TableType& ttv)
     {
         if (ttv.boundTo)
             return stringify(*ttv.boundTo);
 
-        bool showName = !state.exhaustive;
-        if (FFlag::LuauEnableDenseTableAlias)
-        {
-            // if hide table alias expansions are enabled and there is a name found for the table, use it
-            showName = !state.exhaustive || state.opts.hideTableAliasExpansions;
-        }
+        // if hide table alias expansions are enabled and there is a name found for the table, use it
+        bool showName = !state.exhaustive || state.opts.hideTableAliasExpansions;
+
         if (showName)
         {
             if (ttv.name)
@@ -805,18 +770,18 @@ struct TypeStringifier
                     }
                 }
 
-                state.emit(*ttv.name);
+                state.emitAndRecordSpan(*ttv.name, ty);
                 stringify(ttv.instantiatedTypeParams, ttv.instantiatedTypePackParams);
                 return;
             }
         }
 
-        if (!state.exhaustive)
+        if (!state.exhaustive && !state.ignoreSyntheticName)
         {
             if (ttv.syntheticName)
             {
                 state.result.invalid = true;
-                state.emit(*ttv.syntheticName);
+                state.emitAndRecordSpan(*ttv.syntheticName, ty);
                 stringify(ttv.instantiatedTypeParams, ttv.instantiatedTypePackParams);
                 return;
             }
@@ -831,35 +796,16 @@ struct TypeStringifier
 
         std::string openbrace = "@@@";
         std::string closedbrace = "@@@?!";
-        switch (state.opts.hideTableKind
-                    ? ((FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification) ? TableState::Sealed : TableState::Unsealed)
-                    : ttv.state)
+        switch (state.opts.hideTableKind ? TableState::Sealed : ttv.state)
         {
         case TableState::Sealed:
-            if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification)
-            {
-                openbrace = "{";
-                closedbrace = "}";
-            }
-            else
-            {
-                state.result.invalid = true;
-                openbrace = "{|";
-                closedbrace = "|}";
-            }
+            openbrace = "{";
+            closedbrace = "}";
             break;
         case TableState::Unsealed:
-            if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification)
-            {
-                state.result.invalid = true;
-                openbrace = "{|";
-                closedbrace = "|}";
-            }
-            else
-            {
-                openbrace = "{";
-                closedbrace = "}";
-            }
+            state.result.invalid = true;
+            openbrace = "{|";
+            closedbrace = "|}";
             break;
         case TableState::Free:
             state.result.invalid = true;
@@ -877,7 +823,10 @@ struct TypeStringifier
         if (ttv.indexer && ttv.props.empty() && isNumber(ttv.indexer->indexType))
         {
             state.emit("{");
+            if (ttv.indexer->isReadOnly)
+                state.emit("read ");
             stringify(ttv.indexer->indexResultType);
+
             state.emit("}");
 
             state.unsee(&ttv);
@@ -891,6 +840,8 @@ struct TypeStringifier
         if (ttv.indexer)
         {
             state.newline();
+            if (ttv.indexer->isReadOnly)
+                state.emit("read ");
             state.emit("[");
             stringify(ttv.indexer->indexType);
             state.emit("]: ");
@@ -936,26 +887,25 @@ struct TypeStringifier
         state.unsee(&ttv);
     }
 
-    void operator()(TypeId, const MetatableType& mtv)
+    void operator()(TypeId ty, const MetatableType& mtv)
     {
-        state.result.invalid = true;
         if (!state.exhaustive && mtv.syntheticName)
         {
-            state.emit(*mtv.syntheticName);
+            state.emitAndRecordSpan(*mtv.syntheticName, ty);
             return;
         }
 
-        state.emit("{ @metatable ");
-        stringify(mtv.metatable);
+        state.emit("setmetatable<");
+        stringify(mtv.table);
         state.emit(",");
         state.newline();
-        stringify(mtv.table);
-        state.emit(" }");
+        stringify(mtv.metatable);
+        state.emit(">");
     }
 
-    void operator()(TypeId, const ExternType& etv)
+    void operator()(TypeId ty, const ExternType& etv)
     {
-        state.emit(etv.name);
+        state.emitAndRecordSpan(etv.name, ty);
     }
 
     void operator()(TypeId, const AnyType&)
@@ -982,7 +932,7 @@ struct TypeStringifier
         bool optional = false;
         bool hasNonNilDisjunct = false;
 
-        std::vector<std::string> results = {};
+        std::vector<ElementResult> results = {};
         size_t resultsLength = 0;
         bool lengthLimitHit = false;
 
@@ -1001,8 +951,9 @@ struct TypeStringifier
             }
 
             std::string saved = std::move(state.result.name);
+            size_t savedSpansSize = state.result.typeSpans.size();
 
-            bool needParens = !state.cycleNames.contains(el) && (get<IntersectionType>(el) || get<FunctionType>(el));
+            bool needParens = !state.cycleNames.contains(el) && (get<IntersectionType>(el) != nullptr || get<FunctionType>(el) != nullptr);
 
             if (needParens)
                 state.emit("(");
@@ -1012,8 +963,15 @@ struct TypeStringifier
             if (needParens)
                 state.emit(")");
 
-            resultsLength += state.result.name.length();
-            results.push_back(std::move(state.result.name));
+            ElementResult elem;
+            elem.str = std::move(state.result.name);
+
+            for (size_t i = savedSpansSize; i < state.result.typeSpans.size(); ++i)
+                elem.spans.push_back(state.result.typeSpans[i]);
+            state.result.typeSpans.resize(savedSpansSize);
+
+            resultsLength += elem.str.length();
+            results.push_back(std::move(elem));
 
             state.result.name = std::move(saved);
 
@@ -1026,14 +984,21 @@ struct TypeStringifier
         state.unsee(&uv);
 
         if (!lengthLimitHit && !FFlag::DebugLuauToStringNoLexicalSort)
-            std::sort(results.begin(), results.end());
+            std::sort(
+                results.begin(),
+                results.end(),
+                [](const ElementResult& a, const ElementResult& b)
+                {
+                    return a.str < b.str;
+                }
+            );
 
         if (optional && results.size() > 1)
             state.emit("(");
 
         bool first = true;
         bool shouldPlaceOnNewlines = results.size() > state.opts.compositeTypesSingleLineLimit;
-        for (std::string& ss : results)
+        for (ElementResult& elem : results)
         {
             if (!first)
             {
@@ -1043,7 +1008,12 @@ struct TypeStringifier
                     state.emit(" ");
                 state.emit("| ");
             }
-            state.emit(ss);
+
+            size_t basePos = state.result.name.length();
+            state.emit(elem.str);
+            for (const auto& [start, end, ty] : elem.spans)
+                state.result.typeSpans.emplace_back(ToStringSpan{basePos + start, basePos + end, ty});
+
             first = false;
         }
 
@@ -1069,7 +1039,7 @@ struct TypeStringifier
             return;
         }
 
-        std::vector<std::string> results = {};
+        std::vector<ElementResult> results = {};
         size_t resultsLength = 0;
         bool lengthLimitHit = false;
 
@@ -1078,8 +1048,9 @@ struct TypeStringifier
             el = follow(el);
 
             std::string saved = std::move(state.result.name);
+            size_t savedSpansSize = state.result.typeSpans.size();
 
-            bool needParens = !state.cycleNames.contains(el) && (get<UnionType>(el) || get<FunctionType>(el));
+            bool needParens = !state.cycleNames.contains(el) && (get<UnionType>(el) != nullptr || get<FunctionType>(el) != nullptr);
 
             if (needParens)
                 state.emit("(");
@@ -1089,8 +1060,15 @@ struct TypeStringifier
             if (needParens)
                 state.emit(")");
 
-            resultsLength += state.result.name.length();
-            results.push_back(std::move(state.result.name));
+            ElementResult elem;
+            elem.str = std::move(state.result.name);
+
+            for (size_t i = savedSpansSize; i < state.result.typeSpans.size(); ++i)
+                elem.spans.push_back(state.result.typeSpans[i]);
+            state.result.typeSpans.resize(savedSpansSize);
+
+            resultsLength += elem.str.length();
+            results.push_back(std::move(elem));
 
             state.result.name = std::move(saved);
 
@@ -1103,11 +1081,18 @@ struct TypeStringifier
         state.unsee(&uv);
 
         if (!lengthLimitHit && !FFlag::DebugLuauToStringNoLexicalSort)
-            std::sort(results.begin(), results.end());
+            std::sort(
+                results.begin(),
+                results.end(),
+                [](const ElementResult& a, const ElementResult& b)
+                {
+                    return a.str < b.str;
+                }
+            );
 
         bool first = true;
         bool shouldPlaceOnNewlines = results.size() > state.opts.compositeTypesSingleLineLimit || isOverloadedFunction(ty);
-        for (std::string& ss : results)
+        for (ElementResult& elem : results)
         {
             if (!first)
             {
@@ -1117,7 +1102,12 @@ struct TypeStringifier
                     state.emit(" ");
                 state.emit("& ");
             }
-            state.emit(ss);
+
+            size_t basePos = state.result.name.length();
+            state.emit(elem.str);
+            for (const auto& [start, end, spanTy] : elem.spans)
+                state.result.typeSpans.emplace_back(ToStringSpan{basePos + start, basePos + end, spanTy});
+
             first = false;
         }
     }
@@ -1270,14 +1260,11 @@ struct TypePackStringifier
             return;
         }
 
-        if (FFlag::LuauFixEmptyTypePackStringification)
+        if (tp.head.empty() && (!tp.tail || isEmpty(*tp.tail)))
         {
-            if (tp.head.empty() && (!tp.tail || isEmpty(*tp.tail)))
-            {
-                state.emit("()");
-                state.unsee(&tp);
-                return;
-            }
+            state.emit("()");
+            state.unsee(&tp);
+            return;
         }
 
         bool first = true;
@@ -1364,10 +1351,7 @@ struct TypePackStringifier
         if (FInt::DebugLuauVerboseTypeNames >= 2)
         {
             state.emit("-");
-            if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification)
-                state.emitLevel(pack.scope);
-            else
-                state.emit(pack.level);
+            state.emitLevel(pack.scope);
         }
 
         state.emit("...");
@@ -1386,10 +1370,7 @@ struct TypePackStringifier
         if (FInt::DebugLuauVerboseTypeNames >= 2)
         {
             state.emit("-");
-            if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticStringification)
-                state.emitLevel(pack.scope);
-            else
-                state.emit(pack.level);
+            state.emitLevel(pack.scope);
         }
 
         state.emit("...");
@@ -1492,6 +1473,47 @@ static void assignCycleNames(
     }
 }
 
+enum class IgnoreSyntheticName
+{
+    Yes,
+    No
+};
+
+static void tableTypeToStringDetailed(
+    TypeId ty,
+    const TableType* ttv,
+    const IgnoreSyntheticName ignoreSyntheticName,
+    ToStringResult& result,
+    const std::shared_ptr<Scope>& scope,
+    const std::string_view nameToUse,
+    TypeStringifier& tvs
+)
+{
+    if (ignoreSyntheticName == IgnoreSyntheticName::No && ttv->syntheticName)
+        result.invalid = true;
+
+    // If scope is provided, add module name and check visibility
+    if (ttv->name && scope)
+    {
+        auto [success, moduleName] = canUseTypeNameInScope(scope, *ttv->name);
+
+        if (!success)
+            result.invalid = true;
+
+        if (moduleName)
+            result.name = format("%s.", moduleName->c_str());
+    }
+
+    size_t startPos = result.name.length();
+    result.name += nameToUse;
+    size_t endPos = result.name.length();
+
+    if (endPos > startPos)
+        result.typeSpans.emplace_back(ToStringSpan{startPos, endPos, ty});
+
+    tvs.stringify(ttv->instantiatedTypeParams, ttv->instantiatedTypePackParams);
+}
+
 ToStringResult toStringDetailed(TypeId ty, ToStringOptions& opts)
 {
     /*
@@ -1516,26 +1538,18 @@ ToStringResult toStringDetailed(TypeId ty, ToStringOptions& opts)
 
     if (!opts.exhaustive)
     {
-        if (auto ttv = get<TableType>(ty); ttv && (ttv->name || ttv->syntheticName))
+        if (state.ignoreSyntheticName)
         {
-            if (ttv->syntheticName)
-                result.invalid = true;
-
-            // If scope if provided, add module name and check visibility
-            if (ttv->name && opts.scope)
+            if (auto ttv = get<TableType>(ty); ttv && ttv->name)
             {
-                auto [success, moduleName] = canUseTypeNameInScope(opts.scope, *ttv->name);
+                tableTypeToStringDetailed(ty, ttv, IgnoreSyntheticName::Yes, result, opts.scope, *ttv->name, tvs);
 
-                if (!success)
-                    result.invalid = true;
-
-                if (moduleName)
-                    result.name = format("%s.", moduleName->c_str());
+                return result;
             }
-
-            result.name += ttv->name ? *ttv->name : *ttv->syntheticName;
-
-            tvs.stringify(ttv->instantiatedTypeParams, ttv->instantiatedTypePackParams);
+        }
+        else if (auto ttv = get<TableType>(ty); ttv && (ttv->name || ttv->syntheticName))
+        {
+            tableTypeToStringDetailed(ty, ttv, IgnoreSyntheticName::No, result, opts.scope, ttv->name ? *ttv->name : *ttv->syntheticName, tvs);
 
             return result;
         }
@@ -1827,34 +1841,18 @@ std::string toStringNamedFunction(const std::string& funcName, const FunctionTyp
 
     state.emit("): ");
 
-    if (FFlag::LuauFixEmptyTypePackStringification)
-    {
-        size_t retSize = size(ftv.retTypes);
-        bool hasTail = !finite(ftv.retTypes);
-        bool wrap = get<TypePack>(follow(ftv.retTypes)) && (hasTail ? retSize != 0 : retSize > 1);
+    size_t retSize = size(ftv.retTypes);
+    bool hasTail = !finite(ftv.retTypes);
+    bool wrap = get<TypePack>(follow(ftv.retTypes)) && (hasTail ? retSize != 0 : retSize > 1);
 
-        if (wrap)
-            state.emit("(");
+    if (wrap)
+        state.emit("(");
 
-        tvs.stringify(ftv.retTypes);
+    tvs.stringify(ftv.retTypes);
 
-        if (wrap)
-            state.emit(")");
-    }
-    else
-    {
-        size_t retSize = size(ftv.retTypes);
-        bool hasTail = !finite(ftv.retTypes);
-        bool wrap = get<TypePack>(follow(ftv.retTypes)) && (hasTail ? retSize != 0 : retSize != 1);
+    if (wrap)
+        state.emit(")");
 
-        if (wrap)
-            state.emit("(");
-
-        tvs.stringify(ftv.retTypes);
-
-        if (wrap)
-            state.emit(")");
-    }
 
     return result.name;
 }
@@ -1910,6 +1908,11 @@ std::string dump(const std::vector<TypeId>& types)
     return toStringVector(types, dumpOptions());
 }
 
+std::string dump(const std::vector<TypePackId>& typePacks)
+{
+    return toStringVector(typePacks, dumpOptions());
+}
+
 std::string dump(DenseHashMap<TypeId, TypeId>& types)
 {
     std::string s = "{";
@@ -1953,10 +1956,15 @@ std::string dump(const ScopePtr& scope, const char* name)
     return s;
 }
 
-std::string generateName(size_t i)
+constexpr const char kGenericTypeLetters[] = "TUVWXYZABCDEFGHIJKLMNOPQRS";
+
+std::string generateName(size_t i, bool isForGeneric)
 {
     std::string n;
-    n = char('a' + i % 26);
+    if (isForGeneric)
+        n = kGenericTypeLetters[i % 26];
+    else
+        n = char('a' + i % 26);
     if (i >= 26)
         n += std::to_string(i / 26);
     return n;
@@ -1970,6 +1978,18 @@ std::string toStringVector(const std::vector<TypeId>& types, ToStringOptions& op
         if (!s.empty())
             s += ", ";
         s += toString(ty, opts);
+    }
+    return s;
+}
+
+std::string toStringVector(const std::vector<TypePackId>& typePacks, ToStringOptions& opts)
+{
+    std::string s;
+    for (TypePackId typePack : typePacks)
+    {
+        if (!s.empty())
+            s += ", ";
+        s += toString(typePack, opts);
     }
     return s;
 }
@@ -2028,23 +2048,26 @@ std::string toString(const Constraint& constraint, ToStringOptions& opts)
         {
             return "function_check " + tos(c.fn) + " " + tos(c.argsPack);
         }
-        else if constexpr (std::is_same_v<T, PrimitiveTypeConstraint>)
-        {
-            if (c.expectedType)
-                return "prim " + tos(c.freeType) + "[expected: " + tos(*c.expectedType) + "] as " + tos(c.primitiveType);
-            else
-                return "prim " + tos(c.freeType) + " as " + tos(c.primitiveType);
-        }
         else if constexpr (std::is_same_v<T, HasPropConstraint>)
         {
-            return tos(c.resultType) + " ~ hasProp " + tos(c.subjectType) + ", \"" + c.prop + "\" ctx=" + std::to_string(int(c.context));
+            std::string s = tos(c.resultType) + " ~ hasProp " + tos(c.subjectType) + ", \"" + c.prop + "\" ";
+            if (c.inConditional)
+                s += " (inConditional)";
+            if (FFlag::DebugLuauUserDefinedClasses && c.privateField)
+                s += " (privateField)";
+            return s;
         }
         else if constexpr (std::is_same_v<T, HasIndexerConstraint>)
         {
             return tos(c.resultType) + " ~ hasIndexer " + tos(c.subjectType) + " " + tos(c.indexType);
         }
         else if constexpr (std::is_same_v<T, AssignPropConstraint>)
-            return tos(c.propType) + " ~ assignProp " + tos(c.lhsType) + " " + c.propName + " " + tos(c.rhsType);
+        {
+            std::string s = tos(c.propType) + " ~ assignProp " + tos(c.lhsType) + " " + c.propName + " " + tos(c.rhsType);
+            if (FFlag::DebugLuauUserDefinedClasses && c.privateField)
+                s += " (privateField)";
+            return s;
+        }
         else if constexpr (std::is_same_v<T, AssignIndexConstraint>)
             return "assignIndex " + tos(c.lhsType) + " " + tos(c.indexType) + " " + tos(c.rhsType);
         else if constexpr (std::is_same_v<T, UnpackConstraint>)
@@ -2057,12 +2080,15 @@ std::string toString(const Constraint& constraint, ToStringOptions& opts)
         }
         else if constexpr (std::is_same_v<T, EqualityConstraint>)
             return "equality: " + tos(c.resultType) + " ~ " + tos(c.assignmentType);
-        else if constexpr (std::is_same_v<T, TableCheckConstraint>)
-            return "table_check " + tos(c.expectedType) + " :> " + tos(c.exprType);
         else if constexpr (std::is_same_v<T, SimplifyConstraint>)
             return "simplify " + tos(c.ty);
         else if constexpr (std::is_same_v<T, PushFunctionTypeConstraint>)
             return "push_function_type " + tos(c.expectedFunctionType) + " => " + tos(c.functionType);
+        else if constexpr (std::is_same_v<T, TypeInstantiationConstraint>)
+            return "explicitly_specified_constraints " + tos(c.functionType) + " (typeArguments = " + dump(c.typeArguments) +
+                   "), (typePackArguments = " + dump(c.typePackArguments) + ")";
+        else if constexpr (std::is_same_v<T, PushTypeConstraint>)
+            return "push_type " + tos(c.expectedType) + " => " + tos(c.targetType);
         else
             static_assert(always_false_v<T>, "Non-exhaustive constraint switch");
     };
@@ -2083,6 +2109,29 @@ std::string dump(const Constraint& c)
     std::string s = toString(c, opts);
     printf("%s\n", s.c_str());
     return s;
+}
+
+// Converts the given number index into a human-readable string for that index to be used in errors.
+// e.g. the index `0` becomes `1st`, `1` becomes `2nd`, `11` becomes `12th`, etc.
+std::string toHumanReadableIndex(size_t number)
+{
+    size_t humanIndex = number + 1;
+    size_t finalDigit = humanIndex % 10;
+
+    if (humanIndex > 10 && humanIndex < 20)
+        return std::to_string(humanIndex) + "th";
+
+    switch (finalDigit)
+    {
+    case 1:
+        return std::to_string(humanIndex) + "st";
+    case 2:
+        return std::to_string(humanIndex) + "nd";
+    case 3:
+        return std::to_string(humanIndex) + "rd";
+    default:
+        return std::to_string(humanIndex) + "th";
+    }
 }
 
 std::optional<std::string> getFunctionNameAsString(const AstExpr& expr)

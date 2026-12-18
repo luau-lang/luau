@@ -2,13 +2,12 @@
 #include "Luau/Autocomplete.h"
 #include "Luau/AutocompleteTypes.h"
 #include "Luau/BuiltinDefinitions.h"
-#include "Luau/TypeInfer.h"
+#include "Luau/Common.h"
 #include "Luau/Type.h"
-#include "Luau/VisitType.h"
 #include "Luau/StringUtils.h"
 
 
-#include "ClassFixture.h"
+#include "ExternTypeFixture.h"
 #include "Fixture.h"
 #include "ScopedFlags.h"
 
@@ -16,13 +15,17 @@
 
 #include <map>
 
-LUAU_FASTFLAG(LuauTraceTypesInNonstrictMode2)
-LUAU_FASTFLAG(LuauSetMetatableDoesNotTimeTravel)
+LUAU_DYNAMIC_FASTINT(LuauSubtypingRecursionLimit)
+
 LUAU_FASTINT(LuauTypeInferRecursionLimit)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
-LUAU_FASTFLAG(LuauExpectedTypeVisitor)
-LUAU_FASTFLAG(LuauImplicitTableIndexerKeys3)
-LUAU_FASTFLAG(LuauPushFunctionTypesInFunctionStatement)
+
+LUAU_FASTFLAG(LuauUseExplicitTypeArgsInGenerics)
+LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
 
 using namespace Luau;
 
@@ -80,6 +83,7 @@ struct ACFixtureImpl : BaseType
 
     CheckResult check(const std::string& source)
     {
+        this->getFrontend();
         markerPosition.clear();
         std::string filteredSource;
         filteredSource.reserve(source.size());
@@ -97,6 +101,13 @@ struct ACFixtureImpl : BaseType
             else if (c == '@')
             {
                 // skip the '@' character
+                if (prevChar == '\\')
+                {
+                    // escaped @, prevent prevChar to be equal to '@' on next loop
+                    c = '\0';
+                    // replace escaping '\' with '@'
+                    filteredSource.back() = '@';
+                }
             }
             else
             {
@@ -129,7 +140,7 @@ struct ACFixtureImpl : BaseType
         );
         freeze(globals.globalTypes);
 
-        if (FFlag::LuauSolverV2)
+        if (!FFlag::DebugLuauForceOldSolver)
         {
             GlobalTypes& globals = this->getFrontend().globals;
             unfreeze(globals.globalTypes);
@@ -137,6 +148,12 @@ struct ACFixtureImpl : BaseType
                 globals, globals.globalScope, source, "@test", /* captureComments */ false, /* typeCheckForAutocomplete */ true
             );
             freeze(globals.globalTypes);
+        }
+
+        if (!result.parseResult.errors.empty())
+        {
+            for (const auto& e : result.parseResult.errors)
+                printf("Parse error at (%s): %s\n", toString(e.getLocation()).c_str(), e.getMessage().c_str());
         }
 
         REQUIRE_MESSAGE(result.success, "loadDefinition: unable to load definition file");
@@ -158,11 +175,20 @@ struct ACFixture : ACFixtureImpl<Fixture>
     ACFixture()
         : ACFixtureImpl<Fixture>()
     {
-        // TODO - move this into its own consructor
-        addGlobalBinding(getFrontend().globals, "table", Binding{getBuiltins()->anyType});
-        addGlobalBinding(getFrontend().globals, "math", Binding{getBuiltins()->anyType});
-        addGlobalBinding(getFrontend().globalsForAutocomplete, "table", Binding{getBuiltins()->anyType});
-        addGlobalBinding(getFrontend().globalsForAutocomplete, "math", Binding{getBuiltins()->anyType});
+    }
+
+    Frontend& getFrontend() override
+    {
+        if (frontend)
+            return *frontend;
+
+        Frontend& f = Fixture::getFrontend();
+        // TODO - move this into its own constructor
+        addGlobalBinding(f.globals, "table", Binding{getBuiltins()->anyType});
+        addGlobalBinding(f.globals, "math", Binding{getBuiltins()->anyType});
+        addGlobalBinding(f.globalsForAutocomplete, "table", Binding{getBuiltins()->anyType});
+        addGlobalBinding(f.globalsForAutocomplete, "math", Binding{getBuiltins()->anyType});
+        return *frontend;
     }
 };
 
@@ -599,18 +625,6 @@ TEST_CASE_FIXTURE(ACFixture, "dont_offer_any_suggestions_from_within_a_comment")
         --[[
             foo:@1
         ]]
-    )");
-
-    auto ac = autocomplete('1');
-
-    CHECK_EQ(0, ac.entryMap.size());
-    CHECK_EQ(ac.context, AutocompleteContext::Unknown);
-}
-
-TEST_CASE_FIXTURE(ACFixture, "dont_offer_any_suggestions_from_the_end_of_a_comment")
-{
-    check(R"(
-        --!strict@1
     )");
 
     auto ac = autocomplete('1');
@@ -1136,14 +1150,42 @@ TEST_CASE_FIXTURE(ACFixture, "local_function")
 
     ac = autocomplete('1');
     CHECK(ac.entryMap.empty());
+}
+
+TEST_CASE_FIXTURE(ACFixture, "table_statement_full_stem_included")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
 
     check(R"(
         local tbl = {}
         function tbl.something@1() end
     )");
 
-    ac = autocomplete('1');
-    CHECK(ac.entryMap.empty());
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("something"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "table_assignment_full_stem_included")
+{
+    check(R"(
+        local tbl = {}
+        tbl.something@1 = 42
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("something"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "global_autocomplete_full_stem")
+{
+    check(R"(
+foobar = 42
+
+print(math.abs(foobar@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foobar"));
 }
 
 TEST_CASE_FIXTURE(ACFixture, "local_function_params")
@@ -1186,28 +1228,46 @@ TEST_CASE_FIXTURE(ACFixture, "local_function_params")
     CHECK_EQ(ac3.context, AutocompleteContext::Unknown);
 }
 
-TEST_CASE_FIXTURE(ACFixture, "global_function_params")
+TEST_CASE_FIXTURE(ACFixture, "global_function_params_1")
 {
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
+
     check(R"(
-        function abc(def)
+        funct@1ion abc@2(def@3)
     )");
 
-    for (unsigned int i = 17; i < 25; ++i)
-    {
-        CHECK(autocomplete(1, i).entryMap.empty());
-    }
-    CHECK(!autocomplete(1, 26).entryMap.empty());
+    auto ac1 = autocomplete('1');
+    CHECK(ac1.entryMap.empty());
+
+    auto ac2 = autocomplete('2');
+    CHECK(!ac2.entryMap.empty());
+
+    auto ac3 = autocomplete('3');
+    CHECK(ac3.entryMap.empty());
+}
+
+TEST_CASE_FIXTURE(ACFixture, "global_function_params_2")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
 
     check(R"(
-        function abc(def)
+        funct@1ion abc@2(def@3)
         end
     )");
 
-    for (unsigned int i = 17; i < 25; ++i)
-    {
-        CHECK(autocomplete(1, i).entryMap.empty());
-    }
-    CHECK(!autocomplete(1, 26).entryMap.empty());
+    auto ac1 = autocomplete('1');
+    CHECK(ac1.entryMap.empty());
+
+    auto ac2 = autocomplete('2');
+    CHECK(!ac2.entryMap.empty());
+
+    auto ac3 = autocomplete('3');
+    CHECK(ac3.entryMap.empty());
+}
+
+TEST_CASE_FIXTURE(ACFixture, "global_function_params_3")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
 
     check(R"(
         function abc(def)
@@ -1215,19 +1275,24 @@ TEST_CASE_FIXTURE(ACFixture, "global_function_params")
         end
     )");
 
-    auto ac2 = autocomplete('1');
-    CHECK_EQ(ac2.entryMap.count("abc"), 1);
-    CHECK_EQ(ac2.entryMap.count("def"), 1);
-    CHECK_EQ(ac2.context, AutocompleteContext::Statement);
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("abc"), 1);
+    CHECK_EQ(ac.entryMap.count("def"), 1);
+    CHECK_EQ(ac.context, AutocompleteContext::Statement);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "global_function_params_4")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
 
     check(R"(
         function abc(def, ghi@1)
         end
     )");
 
-    auto ac3 = autocomplete('1');
-    CHECK(ac3.entryMap.empty());
-    CHECK_EQ(ac3.context, AutocompleteContext::Unknown);
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.empty());
+    CHECK_EQ(ac.context, AutocompleteContext::Unknown);
 }
 
 TEST_CASE_FIXTURE(ACFixture, "arguments_to_global_lambda")
@@ -1597,9 +1662,6 @@ return target(a.@1
 
 TEST_CASE_FIXTURE(ACFixture, "type_correct_suggestion_in_table")
 {
-    if (FFlag::LuauSolverV2) // CLI-116815 Autocomplete cannot suggest keys while autocompleting inside of a table
-        return;
-
     check(R"(
 type Foo = { a: number, b: string }
 local a = { one = 4, two = "hello" }
@@ -1743,7 +1805,19 @@ local a: boolean, b: n@1 = false, f()
     CHECK(ac.entryMap["number"].typeCorrect == TypeCorrectKind::Correct);
 }
 
-TEST_CASE_FIXTURE(ACFixture, "type_correct_function_type_suggestion")
+TEST_CASE_FIXTURE(ACFixture, "type_correct_function_type_suggestion_1")
+{
+    check(R"(
+local b: (number, string) -> b@1 = function(a: number, b: string): boolean return a + #b == 0 end
+    )");
+
+    auto ac = autocomplete('1');
+
+    CHECK(ac.entryMap.count("boolean"));
+    CHECK(ac.entryMap["boolean"].typeCorrect == TypeCorrectKind::Correct);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "type_correct_function_type_suggestion_2")
 {
     check(R"(
 local b: (n@1) -> number = function(a: number, b: string) return a + #b end
@@ -1753,39 +1827,39 @@ local b: (n@1) -> number = function(a: number, b: string) return a + #b end
 
     CHECK(ac.entryMap.count("number"));
     CHECK(ac.entryMap["number"].typeCorrect == TypeCorrectKind::Correct);
+}
 
+TEST_CASE_FIXTURE(ACFixture, "type_correct_function_type_suggestion_3")
+{
     check(R"(
 local b: (number, s@1 = function(a: number, b: string) return a + #b end
     )");
 
-    ac = autocomplete('1');
+    auto ac = autocomplete('1');
 
     CHECK(ac.entryMap.count("string"));
     CHECK(ac.entryMap["string"].typeCorrect == TypeCorrectKind::Correct);
+}
 
-    check(R"(
-local b: (number, string) -> b@1 = function(a: number, b: string): boolean return a + #b == 0 end
-    )");
-
-    ac = autocomplete('1');
-
-    CHECK(ac.entryMap.count("boolean"));
-    CHECK(ac.entryMap["boolean"].typeCorrect == TypeCorrectKind::Correct);
-
+TEST_CASE_FIXTURE(ACFixture, "type_correct_function_type_suggestion_4")
+{
     check(R"(
 local b: (number, ...s@1) = function(a: number, ...: string) return a end
     )");
 
-    ac = autocomplete('1');
+    auto ac = autocomplete('1');
 
     CHECK(ac.entryMap.count("string"));
     CHECK(ac.entryMap["string"].typeCorrect == TypeCorrectKind::Correct);
+}
 
+TEST_CASE_FIXTURE(ACFixture, "type_correct_function_type_suggestion_5")
+{
     check(R"(
 local b: (number) -> ...s@1 = function(a: number): ...string return "a", "b", "c" end
     )");
 
-    ac = autocomplete('1');
+    auto ac = autocomplete('1');
 
     CHECK(ac.entryMap.count("string"));
     CHECK(ac.entryMap["string"].typeCorrect == TypeCorrectKind::Correct);
@@ -2074,7 +2148,8 @@ local function b(a: ((done) -> number) -> number) return a(function(done) return
 return {a = a, b = b}
     )";
 
-    LUAU_REQUIRE_NO_ERRORS(getFrontend().check("Module/A"));
+    CheckResult result = getFrontend().check("Module/A");
+    LUAU_REQUIRE_NO_ERRORS(result);
 
     fileResolver.source["Module/B"] = R"(
 local ex = require(script.Parent.A)
@@ -2108,7 +2183,8 @@ local function b(a: ((done) -> number) -> number) return a(function(done) return
 return {a = a, b = b}
     )";
 
-    LUAU_REQUIRE_NO_ERRORS(getFrontend().check("Module/A"));
+    CheckResult result = getFrontend().check("Module/A");
+    LUAU_REQUIRE_NO_ERRORS(result);
 
     fileResolver.source["Module/B"] = R"(
 local ex = require(script.Parent.A)
@@ -2196,6 +2272,7 @@ local abc = bar(@1)
 
 TEST_CASE_FIXTURE(ACFixture, "type_correct_sealed_table")
 {
+
     check(R"(
 local function f(a: { x: number, y: number }) return a.x + a.y end
 local fp: @1= f
@@ -2203,12 +2280,12 @@ local fp: @1= f
 
     auto ac = autocomplete('1');
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         REQUIRE_EQ("({ x: number, y: number }) -> number", toString(requireType("f")));
     else
     {
         // NOTE: All autocomplete tests occur under no-check mode.
-        REQUIRE_EQ("({| x: number, y: number |}) -> (...any)", toString(requireType("f")));
+        REQUIRE_EQ("({ x: number, y: number }) -> (...any)", toString(requireType("f")));
     }
     CHECK(ac.entryMap.count("({ x: number, y: number }) -> number"));
 }
@@ -2257,9 +2334,8 @@ local ec = e(f@5)
 
 TEST_CASE_FIXTURE(ACFixture, "type_correct_suggestion_for_overloads")
 {
-    if (FFlag::LuauSolverV2) // CLI-116814 Autocomplete needs to populate expected types for function arguments correctly
-                             // (overloads and singletons)
-        return;
+    if (!FFlag::DebugLuauForceOldSolver) // CLI-116814 Autocomplete needs to populate expected types for function arguments correctly
+        return;                          // (overloads and singletons)
     check(R"(
 local target: ((number) -> string) & ((string) -> number))
 
@@ -2341,21 +2417,46 @@ return b.@1
     CHECK_EQ(0, ac.entryMap.size());
 }
 
-TEST_CASE_FIXTURE(ACFixture, "no_function_name_suggestions")
+
+TEST_CASE_FIXTURE(ACFixture, "function_name_suggestions_1")
 {
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
+
     check(R"(
+local name
+
 function na@1
     )");
 
     auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("name"));
+}
 
-    CHECK(ac.entryMap.empty());
+TEST_CASE_FIXTURE(ACFixture, "function_name_suggestions_2")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
 
+    check(R"(
+local name1
+local name2
+
+function na@1()
+end
+    )");
+
+    auto ac = autocomplete('1');
+
+    CHECK(ac.entryMap.count("name1"));
+    CHECK(ac.entryMap.count("name2"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "no_function_name_suggestions")
+{
     check(R"(
 local function @1
     )");
 
-    ac = autocomplete('1');
+    auto ac = autocomplete('1');
 
     CHECK(ac.entryMap.empty());
 
@@ -2463,9 +2564,9 @@ local a: aaa.do
 
 TEST_CASE_FIXTURE(ACFixture, "comments")
 {
-    fileResolver.source["Comments"] = "--!str";
+    fileResolver.source["Comments"] = "--foo";
 
-    auto ac = autocomplete("Comments", Position{0, 6});
+    auto ac = autocomplete("Comments", Position{0, 5});
     CHECK_EQ(0, ac.entryMap.size());
 }
 
@@ -2607,8 +2708,8 @@ end
 
 TEST_CASE_FIXTURE(ACFixture, "suggest_table_keys")
 {
-    if (FFlag::LuauSolverV2) // CLI-116812 AutocompleteTest.suggest_table_keys needs to populate expected types for nested
-                             // tables without an annotation
+    if (!FFlag::DebugLuauForceOldSolver) // CLI-116812 AutocompleteTest.suggest_table_keys needs to populate expected types for nested
+                                         // tables without an annotation
         return;
 
     check(R"(
@@ -3094,7 +3195,7 @@ TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_on_string_singletons")
 
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_string_singletons_in_literal")
 {
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         return;
 
     // CLI-116814: Under the new solver, we fail to properly apply the expected
@@ -3222,7 +3323,7 @@ TEST_CASE_FIXTURE(ACFixture, "string_singleton_as_table_key")
 TEST_CASE_FIXTURE(ACFixture, "string_singleton_in_if_statement")
 {
     ScopedFastFlag sff[]{
-        {FFlag::LuauSolverV2, true},
+        {FFlag::DebugLuauForceOldSolver, false},
     };
 
     check(R"(
@@ -3306,7 +3407,7 @@ TEST_CASE_FIXTURE(ACFixture, "string_singleton_in_if_statement")
 TEST_CASE_FIXTURE(ACFixture, "string_singleton_in_if_statement2")
 {
     // don't run this when the DCR flag isn't set
-    if (!FFlag::LuauSolverV2)
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     check(R"(
@@ -3458,50 +3559,6 @@ local abc = b@1
     CHECK(ac.entryMap["bar"].parens == ParenthesesRecommendation::CursorInside);
 }
 
-TEST_CASE_FIXTURE(ACFixture, "no_incompatible_self_calls_on_class")
-{
-    loadDefinition(R"(
-declare class Foo
-    function one(self): number
-    two: () -> number
-end
-    )");
-
-    {
-        check(R"(
-local function f(t: Foo)
-    t:@1
-end
-        )");
-
-        auto ac = autocomplete('1');
-
-        REQUIRE(ac.entryMap.count("one"));
-        REQUIRE(ac.entryMap.count("two"));
-        CHECK(!ac.entryMap["one"].wrongIndexType);
-        CHECK(ac.entryMap["two"].wrongIndexType);
-        CHECK(ac.entryMap["one"].indexedWithSelf);
-        CHECK(ac.entryMap["two"].indexedWithSelf);
-    }
-
-    {
-        check(R"(
-local function f(t: Foo)
-    t.@1
-end
-        )");
-
-        auto ac = autocomplete('1');
-
-        REQUIRE(ac.entryMap.count("one"));
-        REQUIRE(ac.entryMap.count("two"));
-        CHECK(ac.entryMap["one"].wrongIndexType);
-        CHECK(!ac.entryMap["two"].wrongIndexType);
-        CHECK(!ac.entryMap["one"].indexedWithSelf);
-        CHECK(!ac.entryMap["two"].indexedWithSelf);
-    }
-}
-
 TEST_CASE_FIXTURE(ACFixture, "simple")
 {
     check(R"(
@@ -3578,25 +3635,6 @@ t:@1
     CHECK(ac.entryMap["m"].indexedWithSelf);
 }
 
-TEST_CASE_FIXTURE(ACFixture, "do_wrong_compatible_nonself_calls")
-{
-    check(R"(
-local t = {}
-function t:m(x: string) end
-t.@1
-    )");
-
-    auto ac = autocomplete('1');
-
-    REQUIRE(ac.entryMap.count("m"));
-
-    if (FFlag::LuauSolverV2)
-        CHECK(ac.entryMap["m"].wrongIndexType);
-    else
-        CHECK(!ac.entryMap["m"].wrongIndexType);
-    CHECK(!ac.entryMap["m"].indexedWithSelf);
-}
-
 TEST_CASE_FIXTURE(ACFixture, "no_wrong_compatible_self_calls_with_generics")
 {
     check(R"(
@@ -3611,6 +3649,147 @@ t:@1
     // While this call is compatible with the type, this requires instantiation of a generic type which we don't perform
     CHECK(ac.entryMap["m"].wrongIndexType);
     CHECK(ac.entryMap["m"].indexedWithSelf);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "dot_method_marks_for_conversion")
+{
+    // The conversion signal relies on `checkTypeMatch` precisely identifying that the receiver
+    // matches the function's first arg — which the new solver does and the old solver does not
+    // (see do_wrong_compatible_nonself_calls). Force the new solver so this test is deterministic.
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    check(R"(
+local t = {}
+function t:m() end
+t.@1
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count("m"));
+    CHECK(ac.entryMap["m"].replaceDotWithColon);
+    CHECK(!ac.entryMap["m"].wrongIndexType);
+    CHECK(ac.entryMap["m"].indexedWithSelf);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "dot_function_no_conversion")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    check(R"(
+local t = {}
+function t.m() end
+t.@1
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count("m"));
+    CHECK(!ac.entryMap["m"].replaceDotWithColon);
+    CHECK(!ac.entryMap["m"].wrongIndexType);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "colon_no_conversion_marker")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    check(R"(
+local t = {}
+function t:m() end
+t:@1
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count("m"));
+    CHECK(!ac.entryMap["m"].replaceDotWithColon);
+    CHECK(!ac.entryMap["m"].wrongIndexType);
+    CHECK(ac.entryMap["m"].indexedWithSelf);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "extern_type_method_via_dot")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    loadDefinition(R"(
+        declare extern type Foo with
+            function one(self): number
+            two: () -> number
+        end
+    )");
+
+    check(R"(
+        local function f(t: Foo)
+            t.@1
+        end
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count("one"));
+    REQUIRE(ac.entryMap.count("two"));
+    CHECK(ac.entryMap["one"].replaceDotWithColon);
+    CHECK(!ac.entryMap["one"].wrongIndexType);
+    CHECK(ac.entryMap["one"].indexedWithSelf);
+    // Plain function field on the extern type stays as-is.
+    CHECK(!ac.entryMap["two"].replaceDotWithColon);
+    CHECK(!ac.entryMap["two"].wrongIndexType);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "extern_type_first_arg_match_does_not_make_colon_compatible")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    // For ExternTypes, the `hasSelf` property of the method is the only thing we look at.
+    // If the function does not set this, then `:` is always wrong.
+
+    loadDefinition(R"(
+        declare extern type Foo with
+            bar: (Foo) -> number
+        end
+    )");
+
+    check(R"(
+        local function f(t: Foo)
+            t:@1
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE(ac.entryMap.count("bar"));
+    CHECK(ac.entryMap["bar"].wrongIndexType);
+    CHECK(!ac.entryMap["bar"].replaceDotWithColon);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "intersection_with_some_self_overloads")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+
+    // An intersection where at least one overload is dot-callable: keep the dot,
+    // don't propose conversion (the user might intend the non-self overload).
+    check(R"(
+local f: (() -> number) & ((number) -> number) = function(x: number?) return 2 end
+local t = {}
+t.f = f
+t.@1
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count("f"));
+    CHECK(!ac.entryMap["f"].replaceDotWithColon);
 }
 
 TEST_CASE_FIXTURE(ACFixture, "string_prim_self_calls_are_fine")
@@ -3631,23 +3810,6 @@ s:@1
     REQUIRE(ac.entryMap.count("sub"));
     CHECK(ac.entryMap["sub"].wrongIndexType == false);
     CHECK(ac.entryMap["sub"].indexedWithSelf);
-}
-
-TEST_CASE_FIXTURE(ACFixture, "string_prim_non_self_calls_are_avoided")
-{
-    check(R"(
-local s = "hello"
-s.@1
-    )");
-
-    auto ac = autocomplete('1');
-
-    REQUIRE(ac.entryMap.count("char"));
-    CHECK(ac.entryMap["char"].wrongIndexType == false);
-    CHECK(!ac.entryMap["char"].indexedWithSelf);
-    REQUIRE(ac.entryMap.count("sub"));
-    CHECK(ac.entryMap["sub"].wrongIndexType == true);
-    CHECK(!ac.entryMap["sub"].indexedWithSelf);
 }
 
 TEST_CASE_FIXTURE(ACBuiltinsFixture, "library_non_self_calls_are_fine")
@@ -3772,7 +3934,7 @@ TEST_CASE_FIXTURE(ACFixture, "string_contents_is_available_to_callback")
         declare function require(path: string): any
     )");
 
-    GlobalTypes& globals = FFlag::LuauSolverV2 ? getFrontend().globals : getFrontend().globalsForAutocomplete;
+    GlobalTypes& globals = !FFlag::DebugLuauForceOldSolver ? getFrontend().globals : getFrontend().globalsForAutocomplete;
 
     std::optional<Binding> require = globals.globalScope->linearSearchForBinding("require");
     REQUIRE(require);
@@ -3862,10 +4024,9 @@ TEST_CASE_FIXTURE(ACBuiltinsFixture, "require_by_string")
     checkEntries(acResult.entryMap, {{"..", "../.."}, {"Folder", "../Folder"}, {"ParentDependency", "../ParentDependency"}});
 }
 
-TEST_CASE_FIXTURE(ACFixture, "autocomplete_response_perf1" * doctest::timeout(0.5))
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_response_perf1" * doctest::timeout(LUAU_TIMEOUT))
 {
-    if (FFlag::LuauSolverV2)
-        return; // FIXME: This test is just barely at the threshhold which makes it very flaky under the new solver
+    DOES_NOT_PASS_NEW_SOLVER_GUARD();
 
     // Build a function type with a large overload set
     const int parts = 100;
@@ -3895,10 +4056,11 @@ TEST_CASE_FIXTURE(ACFixture, "autocomplete_response_perf1" * doctest::timeout(0.
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_subtyping_recursion_limit")
 {
     // TODO: in old solver, type resolve can't handle the type in this test without a stack overflow
-    if (!FFlag::LuauSolverV2)
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     ScopedFastInt luauTypeInferRecursionLimit{FInt::LuauTypeInferRecursionLimit, 10};
+    ScopedFastInt luauSubtypingRecursionLimit{DFInt::LuauSubtypingRecursionLimit, 10};
 
     const int parts = 100;
     std::string source;
@@ -3956,7 +4118,7 @@ local a: T@1
 TEST_CASE_FIXTURE(ACFixture, "getFrontend().use_correct_global_scope")
 {
     loadDefinition(R"(
-        declare class Instance
+        declare extern type Instance with
             Name: string
         end
     )");
@@ -3979,7 +4141,7 @@ TEST_CASE_FIXTURE(ACFixture, "string_completion_outside_quotes")
         declare function require(path: string): any
     )");
 
-    GlobalTypes& globals = FFlag::LuauSolverV2 ? getFrontend().globals : getFrontend().globalsForAutocomplete;
+    GlobalTypes& globals = !FFlag::DebugLuauForceOldSolver ? getFrontend().globals : getFrontend().globalsForAutocomplete;
 
     std::optional<Binding> require = globals.globalScope->linearSearchForBinding("require");
     REQUIRE(require);
@@ -3991,8 +4153,8 @@ TEST_CASE_FIXTURE(ACFixture, "string_completion_outside_quotes")
         local x = require(@1"@2"@3)
     )");
 
-    StringCompletionCallback callback = [](std::string, std::optional<const ExternType*>, std::optional<std::string> contents
-                                        ) -> std::optional<AutocompleteEntryMap>
+    StringCompletionCallback callback =
+        [](std::string, std::optional<const ExternType*>, std::optional<std::string> contents) -> std::optional<AutocompleteEntryMap>
     {
         Luau::AutocompleteEntryMap results = {{"test", Luau::AutocompleteEntry{Luau::AutocompleteEntryKind::String, std::nullopt, false, false}}};
         return results;
@@ -4371,9 +4533,6 @@ foo(@1)
 
 TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_generic_type_pack_vararg")
 {
-    // CLI-116932 - Autocomplete on a anonymous function in a function argument should not recommend a function with a generic parameter.
-    if (FFlag::LuauSolverV2)
-        return;
     check(R"(
 local function foo<A>(a: (...A) -> number, ...: A)
 	return a(...)
@@ -4383,6 +4542,48 @@ foo(@1)
     )");
 
     const std::optional<std::string> EXPECTED_INSERT = "function(...): number  end";
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count(kGeneratedAnonymousFunctionEntryName) == 1);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].kind == Luau::AutocompleteEntryKind::GeneratedFunction);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
+    REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+    CHECK_EQ(EXPECTED_INSERT, *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_generic_named_arg")
+{
+    check(R"(
+local function foo<A>(f: (a: A) -> number, a: A)
+	return f(a)
+end
+
+foo(@1)
+    )");
+
+    const std::optional<std::string> EXPECTED_INSERT = "function(a): number  end";
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count(kGeneratedAnonymousFunctionEntryName) == 1);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].kind == Luau::AutocompleteEntryKind::GeneratedFunction);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
+    REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+    CHECK_EQ(EXPECTED_INSERT, *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_generic_return_type")
+{
+    check(R"(
+local function foo<A>(f: () -> A)
+	return f()
+end
+
+foo(@1)
+    )");
+
+    const std::optional<std::string> EXPECTED_INSERT = "function()  end";
 
     auto ac = autocomplete('1');
 
@@ -4410,7 +4611,8 @@ TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_generic_on_argument_type_pack
         foo(@1)
     )");
 
-    const std::optional<std::string> EXPECTED_INSERT = FFlag::LuauSolverV2 ? "function(...: number): number  end" : "function(...): number  end";
+    const std::optional<std::string> EXPECTED_INSERT =
+        !FFlag::DebugLuauForceOldSolver ? "function(...: number): number  end" : "function(...): number  end";
 
     auto ac = autocomplete('1');
 
@@ -4419,6 +4621,127 @@ TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_generic_on_argument_type_pack
     CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
     REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
     CHECK_EQ(EXPECTED_INSERT, *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+}
+
+// When the user has already typed "function(" (cursor is inside the arg list), the suggestion
+// should only insert the argument parameter list, not the full "function(...) end" expression.
+
+TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_cursor_after_function_keyword")
+{
+    // Cursor is right after the "function" keyword but before any "(" — the arg list has not been
+    // opened yet. The suggestion must expand the full "function(...) end" expression, not just the
+    // parameter list (which would replace the word "function" with bare argument names).
+
+    check(R"(
+local function foo(a: (number, string) -> ())
+    a()
+end
+
+foo(function@1)
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count(kGeneratedAnonymousFunctionEntryName) == 1);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].kind == Luau::AutocompleteEntryKind::GeneratedFunction);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
+    REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+    CHECK_EQ("function(a0: number, a1: string)  end", *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_cursor_in_arglist_empty")
+{
+    check(R"(
+local function foo(a: () -> ())
+    a()
+end
+
+foo(function(@1))
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count(kGeneratedAnonymousFunctionEntryName) == 1);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].kind == Luau::AutocompleteEntryKind::GeneratedFunction);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
+    REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+    CHECK_EQ("", *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_cursor_in_arglist_args")
+{
+    check(R"(
+local function foo(a: (number, string) -> ())
+    a()
+end
+
+foo(function(@1))
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count(kGeneratedAnonymousFunctionEntryName) == 1);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].kind == Luau::AutocompleteEntryKind::GeneratedFunction);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
+    REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+    CHECK_EQ("a0: number, a1: string", *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_cursor_in_arglist_with_return")
+{
+    check(R"(
+local function foo(a: (number, string) -> string)
+    return a(1, "x")
+end
+
+foo(function(@1))
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count(kGeneratedAnonymousFunctionEntryName) == 1);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].kind == Luau::AutocompleteEntryKind::GeneratedFunction);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
+    REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+    CHECK_EQ("a0: number, a1: string", *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_cursor_in_arglist_named_args")
+{
+    check(R"(
+local function foo(a: (foo: number, bar: string) -> ())
+    a()
+end
+
+foo(function(@1))
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count(kGeneratedAnonymousFunctionEntryName) == 1);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].kind == Luau::AutocompleteEntryKind::GeneratedFunction);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
+    REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+    CHECK_EQ("foo: number, bar: string", *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "anonymous_autofilled_cursor_in_arglist_varargs")
+{
+    check(R"(
+local function foo(a: (...number) -> ())
+    a()
+end
+
+foo(function(@1))
+    )");
+
+    auto ac = autocomplete('1');
+
+    REQUIRE(ac.entryMap.count(kGeneratedAnonymousFunctionEntryName) == 1);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].kind == Luau::AutocompleteEntryKind::GeneratedFunction);
+    CHECK(ac.entryMap[kGeneratedAnonymousFunctionEntryName].typeCorrect == Luau::TypeCorrectKind::Correct);
+    REQUIRE(ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
+    CHECK_EQ("...: number", *ac.entryMap[kGeneratedAnonymousFunctionEntryName].insertText);
 }
 
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_at_end_of_stmt_should_continue_as_part_of_stmt")
@@ -4477,10 +4800,8 @@ TEST_CASE_FIXTURE(ACExternTypeFixture, "ac_dont_overflow_on_recursive_union")
 
     auto ac = autocomplete('1');
 
-    if (FFlag::LuauSolverV2 && FFlag::LuauEagerGeneralization4)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
-        // This `if` statement is because `LuauEagerGeneralization4`
-        // sets some flags
         CHECK(ac.entryMap.count("BaseMethod") > 0);
         CHECK(ac.entryMap.count("Method") > 0);
     }
@@ -4493,7 +4814,7 @@ TEST_CASE_FIXTURE(ACExternTypeFixture, "ac_dont_overflow_on_recursive_union")
 
 TEST_CASE_FIXTURE(ACBuiltinsFixture, "type_function_has_types_definitions")
 {
-    ScopedFastFlag newSolver{FFlag::LuauSolverV2, true};
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
 
     check(R"(
 type function foo()
@@ -4505,11 +4826,39 @@ end
     CHECK_EQ(ac.entryMap.count("singleton"), 1);
 }
 
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "type_function_with_type_param_has_types_definitions")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+type function Hm(t: type)
+    return types.@1
+end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("singleton"), 1);
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "type_function_with_type_param_suggests_types_global")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+type function Hm(t: type)
+    return typ@1
+end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("types"), 1);
+}
+
 TEST_CASE_FIXTURE(ACBuiltinsFixture, "type_function_private_scope")
 {
-    ScopedFastFlag newSolver{FFlag::LuauSolverV2, true};
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
 
-    // Global scope polution by the embedder has no effect
+    // Global scope pollution by the embedder has no effect
     addGlobalBinding(getFrontend().globals, "thisAlsoShouldNotBeThere", Binding{getBuiltins()->anyType});
     addGlobalBinding(getFrontend().globalsForAutocomplete, "thisAlsoShouldNotBeThere", Binding{getBuiltins()->anyType});
 
@@ -4538,7 +4887,7 @@ this@2
 
 TEST_CASE_FIXTURE(ACBuiltinsFixture, "type_function_eval_in_autocomplete")
 {
-    ScopedFastFlag newSolver{FFlag::LuauSolverV2, true};
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
 
     check(R"(
 type function foo(x)
@@ -4558,10 +4907,27 @@ end
     CHECK_EQ(ac.entryMap.count("number"), 1);
 }
 
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "type_function_string_singleton_union")
+{
+    // Type functions are only handled in the new solver
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+type function test(ty: type)
+    return types.unionof(types.singleton("test"), types.singleton("test2"))
+end
+
+local a: test<number> = "@1"
+)");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::String);
+    CHECK_EQ(ac.entryMap.count("test"), 1);
+    CHECK_EQ(ac.entryMap.count("test2"), 1);
+}
+
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_for_assignment")
 {
-    ScopedFastFlag _{FFlag::LuauExpectedTypeVisitor, true};
-
     check(R"(
         local function foobar(tbl: { tag: "left" | "right" })
             tbl.tag = "@1"
@@ -4575,8 +4941,6 @@ TEST_CASE_FIXTURE(ACFixture, "autocomplete_for_assignment")
 
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_in_local_table")
 {
-    ScopedFastFlag _{FFlag::LuauExpectedTypeVisitor, true};
-
     check(R"(
         type Entry = { field: number, prop: string }
         local x : {Entry} = {}
@@ -4603,8 +4967,6 @@ TEST_CASE_FIXTURE(ACFixture, "autocomplete_in_local_table")
 
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_in_type_assertion")
 {
-    ScopedFastFlag _{FFlag::LuauExpectedTypeVisitor, true};
-
     check(R"(
         type Entry = { field: number, prop: string }
         return ( { f@1, p@2 } :: Entry )
@@ -4618,12 +4980,8 @@ TEST_CASE_FIXTURE(ACFixture, "autocomplete_in_type_assertion")
 
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_implicit_named_index_index_expr")
 {
-    ScopedFastFlag sffs[] = {
-        // Somewhat surprisingly, the old solver didn't cover this case.
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauExpectedTypeVisitor, true},
-        {FFlag::LuauImplicitTableIndexerKeys3, true},
-    };
+    // Somewhat surprisingly, the old solver didn't cover this case.
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     check(R"(
         type Constraint = "A" | "B" | "C"
@@ -4646,11 +5004,7 @@ TEST_CASE_FIXTURE(ACFixture, "autocomplete_implicit_named_index_index_expr")
 
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_implicit_named_index_index_expr_without_annotation")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauExpectedTypeVisitor, true},
-        {FFlag::LuauImplicitTableIndexerKeys3, true},
-    };
+    ScopedFastFlag sffs{FFlag::DebugLuauForceOldSolver, false};
 
     check(R"(
         local foo = {
@@ -4679,10 +5033,7 @@ TEST_CASE_FIXTURE(ACFixture, "autocomplete_implicit_named_index_index_expr_witho
 
 TEST_CASE_FIXTURE(ACFixture, "bidirectional_autocomplete_in_function_call")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauExpectedTypeVisitor, true},
-    };
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     check(R"(
         local function take(_: { choice: "left" | "right" }) end
@@ -4697,10 +5048,7 @@ TEST_CASE_FIXTURE(ACFixture, "bidirectional_autocomplete_in_function_call")
 
 TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_via_bidirectional_self")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauPushFunctionTypesInFunctionStatement, true},
-    };
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     check(R"(
         type IAccount = {
@@ -4732,6 +5080,1364 @@ TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_via_bidirectional_self")
     auto ac = autocomplete('1');
     CHECK_EQ(ac.entryMap.count("name"), 1);
     CHECK_EQ(ac.entryMap.count("balance"), 1);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_include_break_continue_in_loop")
+{
+    check(R"(for x in y do
+        @1
+        if true then
+            @2
+        end
+    end)");
+
+    auto ac = autocomplete('1');
+
+    CHECK(ac.entryMap.count("break") > 0);
+    CHECK(ac.entryMap.count("continue") > 0);
+
+    ac = autocomplete('2');
+
+    CHECK(ac.entryMap.count("break") > 0);
+    CHECK(ac.entryMap.count("continue") > 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_exclude_break_continue_outside_loop")
+{
+    check(R"(@1if true then
+        @2
+    end)");
+
+    auto ac = autocomplete('1');
+
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+
+    ac = autocomplete('2');
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_exclude_break_continue_function_boundary")
+{
+    check(R"(for i = 1, 10 do
+    local function helper()
+        @1
+    end
+    end)");
+
+    auto ac = autocomplete('1');
+
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_exclude_break_continue_in_param")
+{
+    check(R"(while @1 do
+        end)");
+
+    auto ac = autocomplete('1');
+
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_exclude_break_continue_incomplete_while")
+{
+    check("while @1");
+
+    auto ac = autocomplete('1');
+
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_exclude_break_continue_incomplete_for")
+{
+    check("for @1 in @2 do");
+
+    auto ac = autocomplete('1');
+
+    ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+
+    ac = autocomplete('2');
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_exclude_break_continue_expr_func")
+{
+    check(R"(while true do
+        local _ = function ()
+        @1
+        end
+    end)");
+
+    auto ac = autocomplete('1');
+
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_include_break_continue_in_repeat")
+{
+    check(R"(repeat
+        @1
+    until foo())");
+
+    auto ac = autocomplete('1');
+
+    CHECK(ac.entryMap.count("break") > 0);
+    CHECK(ac.entryMap.count("continue") > 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_include_break_continue_in_nests")
+{
+    check(R"(while ((function ()
+        while true do
+            @1
+        end
+        end)()) do
+    end)");
+
+    auto ac = autocomplete('1');
+
+    CHECK(ac.entryMap.count("break") > 0);
+    CHECK(ac.entryMap.count("continue") > 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_exclude_break_continue_in_incomplete_loop")
+{
+    check(R"(while foo() do
+        @1)");
+
+    auto ac = autocomplete('1');
+
+    // We'd like to include break/continue here but the incomplete loop ends immediately.
+    CHECK_EQ(ac.entryMap.count("break"), 0);
+    CHECK_EQ(ac.entryMap.count("continue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_suggest_hot_comments")
+{
+    check("--!@1");
+
+    auto ac = autocomplete('1');
+
+    CHECK(!ac.entryMap.empty());
+    CHECK(ac.entryMap.count("strict"));
+    CHECK(ac.entryMap.count("nonstrict"));
+    CHECK(ac.entryMap.count("nocheck"));
+    CHECK(ac.entryMap.count("native"));
+    CHECK(ac.entryMap.count("nolint"));
+    CHECK(ac.entryMap.count("optimize"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_method_in_unfinished_repeat_body_eof")
+{
+    check(R"(local t = {}
+        function t:Foo() end
+        repeat
+        t:@1)");
+
+    auto ac = autocomplete('1');
+
+    CHECK(!ac.entryMap.empty());
+    CHECK(ac.entryMap.count("Foo"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_method_in_unfinished_repeat_body_not_eof")
+{
+    check(R"(local t = {}
+        function t:Foo() end
+        repeat
+        t:@1
+        )");
+
+    auto ac = autocomplete('1');
+
+    CHECK(!ac.entryMap.empty());
+    CHECK(ac.entryMap.count("Foo"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_method_in_unfinished_while_body")
+{
+    check(R"(local t = {}
+        function t:Foo() end
+        while true do
+        t:@1)");
+
+    auto ac = autocomplete('1');
+
+    CHECK(!ac.entryMap.empty());
+    CHECK(ac.entryMap.count("Foo"));
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_empty_attribute")
+{
+    check(R"(
+        \@@1
+        function foo() return 42 end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("deprecated"), 1);
+    CHECK_EQ(ac.entryMap.count("checked"), 1);
+    CHECK_EQ(ac.entryMap.count("native"), 1);
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_deprecated_attribute")
+{
+    check(R"(
+        \@dep@1
+        function foo() return 42 end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("deprecated"), 1);
+    CHECK_EQ(ac.entryMap.count("checked"), 1);
+    CHECK_EQ(ac.entryMap.count("native"), 1);
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_empty_braced_attribute")
+{
+    check(R"(
+        \@[@1]
+        function foo() return 42 end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("deprecated"), 1);
+    CHECK_EQ(ac.entryMap.count("checked"), 1);
+    CHECK_EQ(ac.entryMap.count("native"), 1);
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_deprecated_braced_attribute")
+{
+    check(R"(
+        \@[dep@1]
+        function foo() return 42 end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("deprecated"), 1);
+    CHECK_EQ(ac.entryMap.count("checked"), 1);
+    CHECK_EQ(ac.entryMap.count("native"), 1);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_using_indexer_with_singleton_keys")
+{
+    check(R"(
+        type List = "Val1" | "Val2" | "Val3"
+        local Table: { [List]: boolean }
+        local _ = Table.@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("Val1"), 1);
+    CHECK_EQ(ac.entryMap.count("Val2"), 1);
+    CHECK_EQ(ac.entryMap.count("Val3"), 1);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_deprecated_on_function")
+{
+    check(R"(
+        \@deprecated
+        function foo()
+        end
+
+        @1
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE_EQ(ac.entryMap.count("foo"), 1);
+
+    auto entry = ac.entryMap["foo"];
+    CHECK(entry.deprecated);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_deprecated_on_local_function")
+{
+    check(R"(
+        \@deprecated
+        local function foo()
+        end
+
+        @1
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE_EQ(ac.entryMap.count("foo"), 1);
+
+    auto entry = ac.entryMap["foo"];
+    CHECK(entry.deprecated);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_deprecated_on_anonymous_function")
+{
+    check(R"(
+        local foo = \@deprecated function()
+        end
+
+        @1
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE_EQ(ac.entryMap.count("foo"), 1);
+
+    auto entry = ac.entryMap["foo"];
+    CHECK(entry.deprecated);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_deprecated_on_function_in_table")
+{
+    check(R"(
+        local t = {}
+
+        \@deprecated
+        function t.foo()
+        end
+
+        t.@1
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE_EQ(ac.entryMap.count("foo"), 1);
+
+    auto entry = ac.entryMap["foo"];
+    CHECK(entry.deprecated);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_deprecated_on_global_function")
+{
+    loadDefinition(R"(
+        @deprecated
+        declare function foo(): ()
+    )");
+
+    check(R"(
+        @1
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE_EQ(ac.entryMap.count("foo"), 1);
+
+    auto entry = ac.entryMap["foo"];
+    CHECK(entry.deprecated);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_deprecated_on_extern_member_function")
+{
+    loadDefinition(R"(
+        declare extern type MyClass with
+            @deprecated
+            function foo(self): ()
+        end
+    )");
+
+    check(R"(
+        local x: MyClass
+        x.@1
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE_EQ(ac.entryMap.count("foo"), 1);
+
+    auto entry = ac.entryMap["foo"];
+    CHECK(entry.deprecated);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_deprecated_on_overloaded_extern_member_function")
+{
+    loadDefinition(R"(
+        declare extern type MyClass with
+            @deprecated
+            function foo(self, val: string): ()
+            @deprecated
+            function foo(self, val: number): ()
+        end
+    )");
+
+    check(R"(
+        local x: MyClass
+        x.@1
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE_EQ(ac.entryMap.count("foo"), 1);
+
+    auto entry = ac.entryMap["foo"];
+    CHECK(entry.deprecated);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_not_deprecated_on_overloaded_extern_member_function")
+{
+    loadDefinition(R"(
+        declare extern type MyClass with
+            function foo(self, val: string): ()
+            @deprecated
+            function foo(self, val: number): ()
+        end
+    )");
+
+    check(R"(
+        local x: MyClass
+        x.@1
+    )");
+
+    auto ac = autocomplete('1');
+    REQUIRE_EQ(ac.entryMap.count("foo"), 1);
+
+    auto entry = ac.entryMap["foo"];
+    CHECK_FALSE(entry.deprecated);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "we_know_the_fields_of_a_class_instance")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        class Point2d
+            public x: number
+            public y: number
+        end
+
+        local p = Point2d { x=3, y=4 }
+
+        local q = p.@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(1 == ac.entryMap.count("x"));
+    CHECK(1 == ac.entryMap.count("y"));
+    CHECK(0 == ac.entryMap.count("z"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_using_function_with_singleton_arg")
+{
+    check(R"(
+        local function foo(...: "Val1") end
+        foo(@1)
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("\"Val1\""), 1);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_using_function_with_singleton_union_arg")
+{
+    check(R"(
+        local function foo(...: "Val1" | "Val2") end
+        foo(@1)
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("\"Val1\""), 1);
+    CHECK_EQ(ac.entryMap.count("\"Val2\""), 1);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_using_function_with_singleton_intersection_arg")
+{
+    check(R"(
+        local function foo(_: "Val1"&"Val1") end
+        foo(@1)
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK_EQ(ac.entryMap.count("\"Val1\""), 1);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_string_singleton_intersection_variable")
+{
+    check(R"(
+        local _: "cat"&"cat" = "@1"
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("cat"));
+    CHECK_EQ(ac.context, AutocompleteContext::String);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_string_singleton_intersection_multiple")
+{
+    check(R"(
+        local function C(_: "Example"&"Example") end
+        C("@1")
+        C(@2)
+        local x: "Example"&"Example" = "@3"
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("Example"));
+    CHECK_EQ(ac.context, AutocompleteContext::String);
+
+    ac = autocomplete('2');
+    CHECK(ac.entryMap.count("\"Example\""));
+    CHECK_EQ(ac.context, AutocompleteContext::Expression);
+
+    ac = autocomplete('3');
+    CHECK(ac.entryMap.count("Example"));
+    CHECK_EQ(ac.context, AutocompleteContext::String);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_string_singletons_in_intersection")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+        local _: "foo"&"baz" = "@1"
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("baz"));
+    CHECK_EQ(ac.context, AutocompleteContext::String);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_string_singleton_disjoint_intersection_arg")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+        local function f(_: "foo"&"baz") end
+        f("@1")
+        f(@2)
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("baz"));
+    CHECK_EQ(ac.context, AutocompleteContext::String);
+
+    ac = autocomplete('2');
+    CHECK(ac.entryMap.count("\"foo\""));
+    CHECK(ac.entryMap.count("\"baz\""));
+    CHECK_EQ(ac.context, AutocompleteContext::Expression);
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_string_singleton_keyof_intersection")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+        local foo = {
+            Element1 = "Value1",
+            Element2 = "Value2",
+        }
+        local function bar<T>(key: keyof<typeof(foo)>&T) end
+        bar("@1")
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("Element1") > 0);
+    CHECK(ac.entryMap.count("Element2") > 0);
+    CHECK_EQ(ac.context, AutocompleteContext::String);
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_metatable_fill_writeonly_prop_no_crash")
+{
+    // Due to how memory is allocated and cleaned up on the stack in noopt builds, this will not crash on certain platforms.
+    // This can crash in optimized builds, but the test is mostly here to exercise that the branch in question gets hit
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+    };
+    check(R"(
+
+local t0 = { thing = 5 }
+
+type function evil(x)
+    local tbl = types.newtable(nil, nil, nil)
+    tbl:setwriteproperty(types.singleton("__index"), types.any)
+    return tbl
+end
+
+type BadMTType = evil<{ thing : number}>
+local function foo(t : BadMTType)
+        local t2 = setmetatable({}, t)
+        return t2
+end
+
+local x = foo(nil :: any)
+x.@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.empty());
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_props_through_metatable_typed_metatable")
+{
+    check(R"(
+        local Base = { baseProp = 5 }
+        local Meta = setmetatable({ __index = Base }, {})
+        local obj = setmetatable({}, Meta)
+        obj.@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("baseProp"));
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "autocomplete_table_insert")
+{
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+        local function addToTable(t: {{ foobar: number }})
+            table.insert(t, { f@1 })
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foobar") > 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_react")
+{
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+        type React_Node = any
+        type ReactElement<P, T> = any
+
+        type React_StatelessFunctionalComponent<Props> = (props: Props, context: any) -> React_Node
+        type React_Component<Props, State = nil> = {}
+        type createElementFn = <P, T>(
+            type_:
+              | React_StatelessFunctionalComponent<P>
+              | React_Component<P>
+              | string,
+            props: P?,
+            ...(React_Node | (...any) -> React_Node)
+        ) -> ReactElement<P, T>
+
+        local createElement: createElementFn = nil :: any
+
+        local function MyComponent(props: { foobar: string, barbaz: { bazquxx: string } })
+        	return nil
+        end
+
+        createElement(MyComponent, { f@1 })
+        createElement(MyComponent, { barbaz = { b@2 } })
+        createElement(MyComponent, { foobar = {}, b@3 })
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foobar") > 0);
+
+    ac = autocomplete('2');
+    CHECK(ac.entryMap.count("bazquxx") > 0);
+
+    ac = autocomplete('3');
+    CHECK(ac.entryMap.count("barbaz") > 0);
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "cli_197197_autocomplete_generic_keyof")
+{
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
+
+    check(R"(
+        local function ToggleButton<T>(Table: T, Key: keyof<T>)
+            -- don't need to do anything here.
+        end
+
+        local tbl: { Changed: bool, RemoveTag: bool } = nil :: any
+
+        ToggleButton(tbl, "@1")
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("Changed") > 0);
+    CHECK(ac.entryMap.count("RemoveTag") > 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "ac_static_method_autocomplete")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        class Bar
+            public value: number
+            function new()
+                return Bar { value = 0 }
+            end
+        end
+
+        Bar.@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("new") > 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_classname_inside_method")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        class Bar
+            function new()
+                return Bar {}
+            end
+            function hmm(self)
+                self:h@2
+            end
+        end
+
+        class Bar
+            function make()
+                return Bar {}
+            end
+            function huh(self)
+                self:h@3
+            end
+        end
+
+        Bar.@1
+    )");
+
+    // Both definitions of the duplicated class are bound to any, so neither one's members are offered.
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("make") == 0);
+    CHECK(ac.entryMap.count("new") == 0);
+
+    ac = autocomplete('2');
+    CHECK(ac.entryMap.count("hmm") > 0);
+    CHECK(ac.entryMap.count("huh") == 0);
+
+    ac = autocomplete('3');
+
+    CHECK(ac.entryMap.count("huh") > 0);
+    CHECK(ac.entryMap.count("hmm") == 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_classname_inside_method")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        class Bar
+            public value: number
+            function new()
+                return B@1
+            end
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("Bar"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_on_nonexistent_table")
+{
+    check(R"(
+        local mygame = {}
+
+        local char = (nil :: any) :: {
+            Humanoid: {
+                Animator: number
+            }
+        } & typeof(mygame.interesting)
+
+        char.Humanoid.@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("Animator"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "type_correct_suggestion_with_explicit_type_args_on_method_call")
+{
+    ScopedFastFlag sff{FFlag::LuauUseExplicitTypeArgsInGenerics, true};
+
+    check(R"(
+local ModuleTable = {}
+function ModuleTable:GenericFunctionInsideATable<T>(value: T): T
+    return value
+end
+
+local myString = "hello"
+local myNumber = 42
+ModuleTable:GenericFunctionInsideATable<<string>>(@1)
+    )");
+
+    auto ac = autocomplete('1');
+
+    CHECK(ac.entryMap.count("myString"));
+    CHECK(ac.entryMap["myString"].typeCorrect == TypeCorrectKind::Correct);
+    CHECK(ac.entryMap["myNumber"].typeCorrect == TypeCorrectKind::None);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_deprecated_on_recursive_intersection")
+{
+    std::ignore = check(R"(
+        export type T = {
+            prop: number
+        }
+        local function make(): MakeT
+            return nil :: any
+        end
+
+        type MakeT = typeof(make()) & T
+
+        local var: MakeT = nil :: any
+
+        @1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("var"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_binding_is_in_scope_in_then_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local t = {}
+        if local x = t then
+            @1
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("x"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_binding_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local t = {foo = 1, bar = 2}
+        if local x = t then
+            x.@1
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("bar"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_optional_binding_is_in_scope_in_then_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        type Test = {name: string, age: number}
+        local function getTester(): Test? return nil end
+        local function sample()
+            if local myTest = getTester() then
+                @1
+            end
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("myTest"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_optional_binding_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        type Test = {name: string, age: number}
+        local function getTester(): Test? return nil end
+        local function sample()
+            if local myTest = getTester() then
+                myTest.@1
+            end
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("name"));
+    CHECK(ac.entryMap.count("age"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_optional_binding_member_completion_in_call_arg")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        type Test = {name: string, age: number}
+        local function getTester(): Test? return nil end
+        local function sample()
+            if local myTest = getTester() then
+                print(myTest.@1)
+            end
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("name"));
+    CHECK(ac.entryMap.count("age"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_value_offers_expression_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local thing = {}
+        if local x = @1 then
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("thing"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_value_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local t = {foo = 1, bar = 2}
+        if local x = t.@1 then
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("bar"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "elseif_local_value_offers_expression_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local thing = {}
+        if false then
+        elseif local x = @1 then
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("thing"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "elseif_local_value_completes")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local t = {foo = 1, bar = 2}
+        if false then
+        elseif local x = t.@1 then
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("bar"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_annotation_correctly_suggests_types")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local one = 4
+        local two = "hello"
+        if local x: number = o@1 then
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("one"));
+    CHECK(ac.entryMap["one"].typeCorrect == TypeCorrectKind::Correct);
+    CHECK(ac.entryMap["two"].typeCorrect == TypeCorrectKind::None);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "elseif_local_annotation_correctly_suggests_types")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local one = 4
+        local two = "hello"
+        if false then
+        elseif local x: number = o@1 then
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("one"));
+    CHECK(ac.entryMap["one"].typeCorrect == TypeCorrectKind::Correct);
+    CHECK(ac.entryMap["two"].typeCorrect == TypeCorrectKind::None);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_const_value_completes")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local t = {foo = 1, bar = 2}
+        if const x = t.@1 then
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("bar"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_expression_binding_is_in_scope_in_true_expr")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local t = {}
+        local r = if local x = t then tostring(@1) else nil
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("x"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_expression_binding_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local t = {foo = 1, bar = 2}
+        local r = if local x = t then x.@1 else nil
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("bar"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_expression_value_offers_expression_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local thing = {}
+        local r = if local x = @1 then x else nil
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("thing"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_const_expression_binding_is_in_scope_in_true_expr")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    check(R"(
+        local t = {}
+        local r = if const x = t then tostring(@1) else nil
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("x"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_function_statement_with_index_1")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
+
+    check(R"(
+        local tbl: { onHeartbeat: (number) -> (), onSimulate: (number) -> (), everyFrame: () -> () } = {}
+
+        function tbl.on@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("onHeartbeat"));
+    CHECK(ac.entryMap.count("onSimulate"));
+    CHECK(ac.entryMap.count("everyFrame"));
+    CHECK(ac.entryMap["everyFrame"].typeCorrect == TypeCorrectKind::None);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_function_statement_with_index_2")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
+
+    check(R"(
+        local tbl = { abs = math.abs }
+
+        function tbl.a@1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("abs"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_binding_is_in_scope_in_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        local t = {}
+        while local x = t do
+            @1
+        end
+        @2
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("x"));
+
+    ac = autocomplete('2');
+    CHECK(!ac.entryMap.count("x"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_const_binding_is_in_scope_in_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        local t = {}
+        while const x = t do
+            @1
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("x"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_binding_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        local t = {foo = 1, bar = 2}
+        while local x = t do
+            x.@1
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("bar"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_optional_binding_is_in_scope_in_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        type Test = {name: string, age: number}
+        local function getTester(): Test? return nil end
+        local function sample()
+            while local myTest = getTester() do
+                @1
+            end
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("myTest"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_optional_binding_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        type Test = {name: string, age: number}
+        local function getTester(): Test? return nil end
+        local function sample()
+            while local myTest = getTester() do
+                myTest.@1
+            end
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("name"));
+    CHECK(ac.entryMap.count("age"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_optional_binding_member_completion_in_call_arg")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        type Test = {name: string, age: number}
+        local function getTester(): Test? return nil end
+        local function sample()
+            while local myTest = getTester() do
+                print(myTest.@1)
+            end
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("name"));
+    CHECK(ac.entryMap.count("age"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_value_offers_expression_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        local thing = {}
+        while local x = @1 do
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("thing"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_value_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        local t = {foo = 1, bar = 2}
+        while local x = t.@1 do
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("foo"));
+    CHECK(ac.entryMap.count("bar"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_annotation_correctly_suggests_types")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    check(R"(
+        local one = 4
+        local two = "hello"
+        while local x: number = o@1 do
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("one"));
+    CHECK(ac.entryMap["one"].typeCorrect == TypeCorrectKind::Correct);
+    CHECK(ac.entryMap["two"].typeCorrect == TypeCorrectKind::None);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_condition_start_offers_local_and_const")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    check(R"(
+        while @1
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("local"));
+    CHECK(ac.entryMap.count("const"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_condition_partial_name_offers_local_and_const")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    check(R"(
+        while l@1 do
+        end
+        while c@2
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(ac.entryMap.count("local"));
+    CHECK(ac.entryMap.count("const"));
+
+    ac = autocomplete('2');
+    CHECK(ac.entryMap.count("local"));
+    CHECK(ac.entryMap.count("const"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_condition_subexpression_does_not_offer_local_or_const")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    check(R"(
+        local x = true
+        while x and @1 do
+        end
+        while not @2 do
+        end
+    )");
+
+    for (char marker : {'1', '2'})
+    {
+        auto ac = autocomplete(marker);
+        CHECK(!ac.entryMap.count("local"));
+        CHECK(!ac.entryMap.count("const"));
+    }
+}
+
+TEST_CASE_FIXTURE(ACFixture, "while_local_value_does_not_offer_local_or_const")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}, {FFlag::LuauExperimentalIfLocalSyntax, true}
+    };
+
+    check(R"(
+        while local x = @1 do
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(!ac.entryMap.count("local"));
+    CHECK(!ac.entryMap.count("const"));
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_and_elseif_condition_start_offers_local_and_const")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    check(R"(
+        if l@1 then
+        elseif l@2 then
+        end
+        if @3
+    )");
+
+    for (char marker : {'1', '2', '3'})
+    {
+        auto ac = autocomplete(marker);
+        CHECK(ac.entryMap.count("local"));
+        CHECK(ac.entryMap.count("const"));
+    }
+}
+
+TEST_CASE_FIXTURE(ACFixture, "if_local_value_does_not_offer_local_or_const")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}, {FFlag::LuauExperimentalWhileLocalSyntax, true}
+    };
+
+    check(R"(
+        if local x = @1 then
+        end
+    )");
+
+    auto ac = autocomplete('1');
+    CHECK(!ac.entryMap.count("local"));
+    CHECK(!ac.entryMap.count("const"));
 }
 
 TEST_SUITE_END();

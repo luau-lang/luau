@@ -14,6 +14,7 @@ function ecall(fn, ...)
 end
 
 local function simple_byte_reads()
+  local native_check = is_native_if_supported()
   local b = buffer.create(1024)
 
   assert(buffer.len(b) == 1024)
@@ -36,11 +37,14 @@ local function simple_byte_reads()
   assert(x == 7)
 
   buffer.writei8(b, 16, x)
+
+  assert(not native_check or is_native_if_supported())
 end
 
 simple_byte_reads()
 
 local function offset_byte_reads(start: number)
+  local native_check = is_native_if_supported()
   local b = buffer.create(1024)
 
   buffer.writei8(b, start, 32)
@@ -58,12 +62,15 @@ local function offset_byte_reads(start: number)
 
   local x = buffer.readi8(b, start + 4) + buffer.readi8(b, start + 3)
   assert(x == 7)
+
+  assert(not native_check or is_native_if_supported())
 end
 
 offset_byte_reads(5)
 offset_byte_reads(30)
 
 local function simple_float_reinterpret()
+  local native_check = is_native_if_supported()
   local b = buffer.create(1024)
 
   buffer.writei32(b, 10, 0x3f800000)
@@ -78,11 +85,14 @@ local function simple_float_reinterpret()
   local magic2 = buffer.readi32(b, 10)
 
   assert(magic2 == 0x3f800000)
+
+  assert(not native_check or is_native_if_supported())
 end
 
 simple_float_reinterpret()
 
 local function simple_double_reinterpret()
+  local native_check = is_native_if_supported()
   local b = buffer.create(1024)
 
   buffer.writei32(b, 10, 0x00000000)
@@ -103,11 +113,82 @@ local function simple_double_reinterpret()
 
   assert(magic3 == 0x00000000)
   assert(magic4 == 0x3ff00000)
+
+  assert(not native_check or is_native_if_supported())
 end
 
 simple_double_reinterpret()
 
+local vector_size = if pcall(function() return vector.create(0, 0, 0).w end) then 4 else 3
+
+local function vector_roundtrip()
+  local native_check = is_native_if_supported()
+  local b = buffer.create(64)
+
+  buffer.writevectorf32x2(b, 0, vector.create(1.5, -2.25, 99))
+  local v2 = buffer.readvectorf32x2(b, 0)
+  assert(v2.x == 1.5)
+  assert(v2.y == -2.25)
+  assert(v2.z == 0) -- unspecified components are zeroed
+
+  buffer.writevectorf32x3(b, 8, vector.create(3, 4, 5))
+  local v3 = buffer.readvectorf32x3(b, 8)
+  assert(v3.x == 3 and v3.y == 4 and v3.z == 5)
+
+  -- vector writes are just contiguous little-endian f32s
+  assert(buffer.readf32(b, 8) == 3)
+  assert(buffer.readf32(b, 12) == 4)
+  assert(buffer.readf32(b, 16) == 5)
+
+  buffer.writef32(b, 32, 7)
+  buffer.writef32(b, 36, 8)
+  assert(buffer.readvectorf32x2(b, 32) == vector.create(7, 8, 0))
+
+  assert(not native_check or is_native_if_supported())
+end
+
+local function vector_bounds()
+  local b = buffer.create(16)
+
+  -- readvectorf32x3 needs 12 bytes; offset 5 overflows a 16-byte buffer
+  assert(ecall(function() buffer.readvectorf32x3(b, 5) end) == "buffer access out of bounds")
+  assert(ecall(function() buffer.writevectorf32x3(b, 5, vector.create(1, 2, 3)) end) == "buffer access out of bounds")
+  assert(ecall(function() buffer.readvectorf32x2(b, 9) end) == "buffer access out of bounds")
+  assert(ecall(function() buffer.readvectorf32x2(b, -1) end) == "buffer access out of bounds")
+end
+
+local function vector_boundaries()
+  local native_check = is_native_if_supported()
+
+  local b3 = buffer.create(12)
+  buffer.writevectorf32x3(b3, 0, vector.create(-1, -2, -3))
+  assert(buffer.readvectorf32x3(b3, 0) == vector.create(-1, -2, -3))
+
+  local b2 = buffer.create(8)
+  buffer.writevectorf32x2(b2, 0, vector.create(10, 20, 0))
+  assert(buffer.readvectorf32x2(b2, 0) == vector.create(10, 20, 0))
+
+  assert(not native_check or is_native_if_supported())
+end
+
+local function vector4()
+  if vector_size ~= 4 then
+    return
+  end
+
+  local b = buffer.create(32)
+  buffer.writevectorf32x4(b, 0, vector.create(1, 2, 3, 4))
+  local v4 = buffer.readvectorf32x4(b, 0)
+  assert(v4.x == 1 and v4.y == 2 and v4.z == 3 and v4.w == 4)
+end
+
+vector_roundtrip()
+vector_bounds()
+vector_boundaries()
+vector4()
+
 local function simple_string_ops()
+  local native_check = is_native_if_supported()
   local b = buffer.create(1024)
 
   buffer.writestring(b, 15, " world")
@@ -120,11 +201,14 @@ local function simple_string_ops()
 
   buffer.writestring(b, 10, string.rep("hellommm", 1000), 5)
   assert(buffer.readstring(b, 10, 12) == "hello world!")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 simple_string_ops()
 
 local function simple_copy_ops()
+  local native_check = is_native_if_supported()
   local b1 = buffer.create(1024)
   local b2 = buffer.create(1024)
 
@@ -156,6 +240,8 @@ local function simple_copy_ops()
   assert(buffer.readstring(b1, 200, 8) == "cdefghgh")
   buffer.copy(b1, 202, b1, 200, 6)
   assert(buffer.readstring(b1, 200, 8) == "cdcdefgh")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 simple_copy_ops()
@@ -170,6 +256,7 @@ end
 createchecks()
 
 local function boundchecks()
+  local native_check = is_native_if_supported()
   local b = buffer.create(1024)
 
   assert(call(function() return buffer.readi8(b, 1023) end) == 0)
@@ -256,11 +343,14 @@ local function boundchecks()
   local b2 = buffer.create(1024)
   assert(ecall(function() buffer.copy(b, -200, b, 200, 200) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.copy(b, 825, b, 200, 200) end) == "buffer access out of bounds")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 boundchecks()
 
 local function boundchecksnonconst(size, minus1, minusbig, intmax)
+  local native_check = is_native_if_supported()
   local b = buffer.create(size)
 
   assert(call(function() return buffer.readi8(b, size-1) end) == 0)
@@ -331,11 +421,14 @@ local function boundchecksnonconst(size, minus1, minusbig, intmax)
   assert(ecall(function() buffer.writestring(b, size-7, "abcdefgh") end) == "buffer access out of bounds")
   assert(ecall(function() buffer.writestring(b, minus1, "abcdefgh") end) == "buffer access out of bounds")
   assert(ecall(function() buffer.writestring(b, minusbig, "abcdefgh") end) == "buffer access out of bounds")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 boundchecksnonconst(1024, -1, -100000, 0x7fffffff)
 
 local function boundcheckssmall()
+  local native_check = is_native_if_supported()
   local b = buffer.create(1)
 
   assert(call(function() return buffer.readi8(b, 0) end) == 0)
@@ -385,11 +478,14 @@ local function boundcheckssmall()
   assert(ecall(function() buffer.writestring(b, 0, "abcdefgh") end) == "buffer access out of bounds")
   assert(ecall(function() buffer.writestring(b, -1, "abcdefgh") end) == "buffer access out of bounds")
   assert(ecall(function() buffer.writestring(b, -7, "abcdefgh") end) == "buffer access out of bounds")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 boundcheckssmall()
 
 local function boundcheckssmallnonconst(zero, one, minus1, minus2, minus4, minus7, minus8)
+  local native_check = is_native_if_supported()
   local b = buffer.create(1)
 
   assert(call(function() return buffer.readi8(b, 0) end) == 0)
@@ -439,11 +535,14 @@ local function boundcheckssmallnonconst(zero, one, minus1, minus2, minus4, minus
   assert(ecall(function() buffer.writestring(b, zero, "abcdefgh") end) == "buffer access out of bounds")
   assert(ecall(function() buffer.writestring(b, minus1, "abcdefgh") end) == "buffer access out of bounds")
   assert(ecall(function() buffer.writestring(b, minus7, "abcdefgh") end) == "buffer access out of bounds")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 boundcheckssmallnonconst(0, 1, -1, -2, -4, -7, -8)
 
 local function boundchecksempty()
+  local native_check = is_native_if_supported()
   local b = buffer.create(0) -- useless, but probably more generic
 
   assert(ecall(function() buffer.readi8(b, 1) end) == "buffer access out of bounds")
@@ -459,11 +558,30 @@ local function boundchecksempty()
   assert(ecall(function() buffer.readf64(b, 0) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.readstring(b, 0, 1) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.readstring(b, 0, 8) end) == "buffer access out of bounds")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 boundchecksempty()
 
+local function boundchecksrangemerge1(buf: buffer, a: number)
+  assert(ecall(function(buf: buffer, a: number)
+    return buffer.readi32(buf, a + 8) + buffer.readi32(buf, a + 4) + buffer.readi32(buf, a + 0)
+  end, buf, a) == "buffer access out of bounds")
+end
+
+boundchecksrangemerge1(buffer.create(4), 0)
+
+local function boundchecksrangemerge2(buf: buffer, a: number)
+  assert(ecall(function(buf: buffer, a: number)
+    return buffer.readi32(buf, a) + buffer.readi32(buf, a - 8)
+  end, buf, a) == "buffer access out of bounds")
+end
+
+boundchecksrangemerge2(buffer.create(16), 4)
+
 local function intuint()
+  local native_check = is_native_if_supported()
   local b = buffer.create(32)
 
   buffer.writeu32(b, 0, 0xffffffff)
@@ -499,11 +617,14 @@ local function intuint()
   assert(buffer.readu16(b, 0) == 65535)
   assert(buffer.readi32(b, 0) == -1)
   assert(buffer.readu32(b, 0) == 4294967295)
+
+  assert(not native_check or is_native_if_supported())
 end
 
 intuint()
 
 local function intuinttricky()
+  local native_check = is_native_if_supported()
   local b = buffer.create(32)
 
   buffer.writeu8(b, 0, 0xffffffff)
@@ -529,6 +650,8 @@ local function intuinttricky()
   buffer.writei32(b, 8, -2147483648)
   buffer.writeu32(b, 12, 0x80000000)
   assert(buffer.readstring(b, 8, 4) == buffer.readstring(b, 12, 4))
+
+  assert(not native_check or is_native_if_supported())
 end
 
 intuinttricky()
@@ -547,6 +670,7 @@ end
 fromtostring()
 
 local function fill()
+  local native_check = is_native_if_supported()
   local b = buffer.create(10)
 
   buffer.fill(b, 0, 0x61)
@@ -570,11 +694,14 @@ local function fill()
   assert(ecall(function() buffer.fill(b, 0, 1, 11) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.fill(b, 5, 1, 6) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.fill(b, 5, 1, -1) end) == "buffer access out of bounds")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 fill()
 
 local function misc(t16)
+  local native_check = is_native_if_supported()
   local b = buffer.create(1000)
 
   assert(select('#', buffer.writei32(b, 10, 40)) == 0)
@@ -595,11 +722,89 @@ local function misc(t16)
   buffer.writeu16(b, 210, 0x8000)
   assert(buffer.readu32(b, 200) == 65535)
   assert(buffer.readu32(b, 210) == 32768)
+
+  assert(not native_check or is_native_if_supported())
 end
 
 misc(table.create(16, 0))
 
+local function storeloadpreserve(n, m, f, ...)
+  local native_check = is_native_if_supported()
+  local b = buffer.create(1000)
+
+  buffer.writei8(b, 0, n)
+  buffer.writei8(b, 1, m)
+  buffer.writef64(b, 100, buffer.readi8(b, 0))
+  buffer.writef64(b, 108, buffer.readi8(b, 1))
+
+  buffer.writeu8(b, 2, n)
+  buffer.writeu8(b, 3, m)
+  buffer.writef64(b, 116, buffer.readu8(b, 2))
+  buffer.writef64(b, 124, buffer.readu8(b, 3))
+
+  buffer.writei16(b, 4, n)
+  buffer.writei16(b, 6, m)
+  buffer.writef64(b, 132, buffer.readi16(b, 4))
+  buffer.writef64(b, 140, buffer.readi16(b, 6))
+
+  buffer.writeu16(b, 8, n)
+  buffer.writeu16(b, 10, m)
+  buffer.writef64(b, 148, buffer.readu16(b, 8))
+  buffer.writef64(b, 156, buffer.readu16(b, 10))
+
+  buffer.writei32(b, 12, n)
+  buffer.writei32(b, 16, m)
+  buffer.writef64(b, 164, buffer.readi32(b, 12))
+  buffer.writef64(b, 172, buffer.readi32(b, 16))
+
+  buffer.writeu32(b, 20, n)
+  buffer.writeu32(b, 24, m)
+  buffer.writef64(b, 180, buffer.readu32(b, 20))
+  buffer.writef64(b, 188, buffer.readu32(b, 24))
+
+  buffer.writef32(b, 28, f)
+  buffer.writef64(b, 196, buffer.readf32(b, 28))
+
+  buffer.writef64(b, 32, f)
+  buffer.writef64(b, 204, buffer.readf64(b, 32))
+
+  assert(buffer.readi8(b, 0) == 0x12)
+  assert(buffer.readi8(b, 1) == -0x68)
+  assert(buffer.readu8(b, 2) == 0x12)
+  assert(buffer.readu8(b, 3) == 0x98)
+  assert(buffer.readi16(b, 4) == 0x7812)
+  assert(buffer.readi16(b, 6) == -0x4568)
+  assert(buffer.readu16(b, 8) == 0x7812)
+  assert(buffer.readu16(b, 10) == 0xba98)
+  assert(buffer.readi32(b, 12) == 0x34567812)
+  assert(buffer.readi32(b, 16) == -0x01234568)
+  assert(buffer.readu32(b, 20) == 0x34567812)
+  assert(buffer.readu32(b, 24) == 0xfedcba98)
+  assert(buffer.readf32(b, 28) == math.huge)
+  assert(buffer.readf64(b, 32) == 1e100)
+
+  assert(buffer.readf64(b, 100) == 0x12)
+  assert(buffer.readf64(b, 108) == -0x68)
+  assert(buffer.readf64(b, 116) == 0x12)
+  assert(buffer.readf64(b, 124) == 0x98)
+  assert(buffer.readf64(b, 132) == 0x7812)
+  assert(buffer.readf64(b, 140) == -0x4568)
+  assert(buffer.readf64(b, 148) == 0x7812)
+  assert(buffer.readf64(b, 156) == 0xba98)
+  assert(buffer.readf64(b, 164) == 0x34567812)
+  assert(buffer.readf64(b, 172) == -0x01234568)
+  assert(buffer.readf64(b, 180) == 0x34567812)
+  assert(buffer.readf64(b, 188) == 0xfedcba98)
+  assert(buffer.readf64(b, 196) == math.huge)
+  assert(buffer.readf64(b, 204) == 1e100)
+
+  assert(not native_check or is_native_if_supported())
+end
+
+storeloadpreserve(0x1234567812, 0x12fedcba98, 1e100)
+
 local function bitops(size, base)
+  local native_check = is_native_if_supported()
   local b = buffer.create(size)
 
   buffer.writeu32(b, base / 8, 0x12345678)
@@ -671,6 +876,8 @@ local function bitops(size, base)
   assert(ecall(function() buffer.writebits(b, size * 8 - 1, 2, 1) end) == "buffer access out of bounds")
   assert(ecall(function() buffer.writebits(b, 0, 64, 1) end) == "bit count is out of range of [0; 32]")
 
+
+  assert(not native_check or is_native_if_supported())
 
   return b
 end

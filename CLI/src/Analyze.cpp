@@ -1,22 +1,33 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
-#include "Luau/Config.h"
-#include "Luau/ModuleResolver.h"
-#include "Luau/TypeInfer.h"
 #include "Luau/BuiltinDefinitions.h"
+#include "Luau/Config.h"
+#include "Luau/ControlFlowGraph.h"
+#include "Luau/DumpCFG.h"
 #include "Luau/Frontend.h"
+#include "Luau/LuauConfig.h"
+#include "Luau/ModuleResolver.h"
+#include "Luau/Parser.h"
+#include "Luau/PrettyPrinter.h"
+#include "Luau/StringUtils.h"
+#include "Luau/TimeTrace.h"
 #include "Luau/TypeAttach.h"
-#include "Luau/Transpiler.h"
+#include "Luau/TypeCheckLimits.h"
+#include "Luau/TypeInfer.h"
 
 #include "Luau/AnalyzeRequirer.h"
 #include "Luau/FileUtils.h"
 #include "Luau/Flags.h"
 #include "Luau/RequireNavigator.h"
 
+#include "lua.h"
+#include "lualib.h"
+
 #include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <fstream>
 
@@ -26,6 +37,7 @@
 
 LUAU_FASTFLAG(DebugLuauTimeTracing)
 LUAU_FASTFLAG(DebugLuauLogSolverToJsonFile)
+LUAU_FASTFLAG(DebugLuauAnalyzeDumpsCFG)
 
 enum class ReportFormat
 {
@@ -113,12 +125,48 @@ static bool reportModuleResult(Luau::Frontend& frontend, const Luau::ModuleName&
 
         Luau::attachTypeData(*sm, *m);
 
-        std::string annotated = Luau::transpileWithTypes(*sm->root);
+        std::string annotated = Luau::prettyPrintWithTypes(*sm->root);
 
         printf("%s", annotated.c_str());
     }
 
     return cr->errors.empty() && cr->lintResult.errors.empty();
+}
+
+static int dumpControlFlowGraphs(const std::vector<std::string>& paths)
+{
+    int failed = 0;
+
+    for (const std::string& path : paths)
+    {
+        std::optional<std::string> source = readFile(path);
+        if (!source)
+        {
+            fprintf(stderr, "Error opening %s\n", path.c_str());
+            ++failed;
+            continue;
+        }
+
+        Luau::Allocator allocator;
+        Luau::AstNameTable names{allocator};
+        Luau::ParseOptions options;
+        options.allowDeclarationSyntax = true;
+        Luau::ParseResult parseResult = Luau::Parser::parse(source->data(), source->size(), names, allocator, options);
+
+        if (!parseResult.errors.empty())
+        {
+            for (const Luau::ParseError& error : parseResult.errors)
+                report(ReportFormat::Default, path.c_str(), error.getLocation(), "SyntaxError", error.getMessage().c_str());
+            ++failed;
+            continue;
+        }
+
+        Luau::CFGAllocator cfgAllocator;
+        auto cfg = Luau::CFGBuilder::makeCFG(Luau::NotNull{&cfgAllocator}, parseResult.root);
+        printf("%s", Luau::dumpCFG(*cfg).c_str());
+    }
+
+    return failed > 0 ? 1 : 0;
 }
 
 static void displayHelp(const char* argv0)
@@ -132,7 +180,8 @@ static void displayHelp(const char* argv0)
     printf("Available options:\n");
     printf("  --formatter=plain: report analysis errors in Luacheck-compatible format\n");
     printf("  --formatter=gnu: report analysis errors in GNU-compatible format\n");
-    printf("  --mode=strict: default to strict mode when typechecking\n");
+    printf("  --mode={strict|nonstrict}: set the analyzer to use the given mode as the default for typechecking (default: `nonstrict`)\n");
+    printf("  --solver={new|old}: selects which typechecker to use (default: `new`)\n");
     printf("  --timetrace: record compiler time tracing information into trace.json\n");
 }
 
@@ -142,6 +191,12 @@ static int assertionHandler(const char* expr, const char* file, int line, const 
     fflush(stdout);
     return 1;
 }
+
+struct LuauConfigInterruptInfo
+{
+    Luau::TypeCheckLimits limits;
+    std::string module;
+};
 
 struct CliFileResolver : Luau::FileResolver
 {
@@ -168,13 +223,28 @@ struct CliFileResolver : Luau::FileResolver
         return Luau::SourceCode{*source, sourceType};
     }
 
-    std::optional<Luau::ModuleInfo> resolveModule(const Luau::ModuleInfo* context, Luau::AstExpr* node) override
+    std::optional<Luau::ModuleInfo> resolveModule(const Luau::ModuleInfo* context, Luau::AstExpr* node, const Luau::TypeCheckLimits& limits) override
     {
         if (Luau::AstExprConstantString* expr = node->as<Luau::AstExprConstantString>())
         {
             std::string path{expr->value.data, expr->value.size};
 
             FileNavigationContext navigationContext{context->name};
+
+            LuauConfigInterruptInfo info = {limits, path};
+            navigationContext.luauConfigInit = [&info](lua_State* L)
+            {
+                lua_setthreaddata(L, &info);
+            };
+            navigationContext.luauConfigInterrupt = [](lua_State* L, int gc)
+            {
+                LuauConfigInterruptInfo* info = static_cast<LuauConfigInterruptInfo*>(lua_getthreaddata(L));
+                if (info->limits.finishTime && Luau::TimeTrace::getClock() > *info->limits.finishTime)
+                    throw Luau::TimeLimitError{info->module};
+                if (info->limits.cancellationToken && info->limits.cancellationToken->requested())
+                    throw Luau::UserCancelError{info->module};
+            };
+
             Luau::Require::ErrorHandler nullErrorHandler{};
 
             Luau::Require::Navigator navigator(navigationContext, nullErrorHandler);
@@ -206,43 +276,85 @@ struct CliConfigResolver : Luau::ConfigResolver
     mutable std::unordered_map<std::string, Luau::Config> configCache;
     mutable std::vector<std::pair<std::string, std::string>> configErrors;
 
-    CliConfigResolver(Luau::Mode mode)
+    explicit CliConfigResolver(Luau::Mode mode)
     {
         defaultConfig.mode = mode;
     }
 
-    const Luau::Config& getConfig(const Luau::ModuleName& name) const override
+    const Luau::Config& getConfig(const Luau::ModuleName& name, const Luau::TypeCheckLimits& limits) const override
     {
         std::optional<std::string> path = getParentPath(name);
         if (!path)
             return defaultConfig;
 
-        return readConfigRec(*path);
+        return readConfigRec(*path, limits);
     }
 
-    const Luau::Config& readConfigRec(const std::string& path) const
+    const Luau::Config& readConfigRec(const std::string& path, const Luau::TypeCheckLimits& limits) const
     {
         auto it = configCache.find(path);
         if (it != configCache.end())
             return it->second;
 
         std::optional<std::string> parent = getParentPath(path);
-        Luau::Config result = parent ? readConfigRec(*parent) : defaultConfig;
+        Luau::Config result = parent ? readConfigRec(*parent, limits) : defaultConfig;
 
-        std::string configPath = joinPaths(path, Luau::kConfigName);
+        std::optional<std::string> configPath = joinPaths(path, Luau::kConfigName);
+        if (!isFile(*configPath))
+            configPath = std::nullopt;
 
-        if (std::optional<std::string> contents = readFile(configPath))
+        std::optional<std::string> luauConfigPath = joinPaths(path, Luau::kLuauConfigName);
+        if (!isFile(*luauConfigPath))
+            luauConfigPath = std::nullopt;
+
+        if (configPath && luauConfigPath)
         {
-            Luau::ConfigOptions::AliasOptions aliasOpts;
-            aliasOpts.configLocation = configPath;
-            aliasOpts.overwriteAliases = true;
+            std::string ambiguousError = Luau::format("Both %s and %s files exist", Luau::kConfigName, Luau::kLuauConfigName);
+            configErrors.emplace_back(*configPath, std::move(ambiguousError));
+        }
+        else if (configPath)
+        {
+            if (std::optional<std::string> contents = readFile(*configPath))
+            {
+                Luau::ConfigOptions::AliasOptions aliasOpts;
+                aliasOpts.configLocation = *configPath;
+                aliasOpts.overwriteAliases = true;
 
-            Luau::ConfigOptions opts;
-            opts.aliasOptions = std::move(aliasOpts);
+                Luau::ConfigOptions opts;
+                opts.aliasOptions = std::move(aliasOpts);
 
-            std::optional<std::string> error = Luau::parseConfig(*contents, result, opts);
-            if (error)
-                configErrors.push_back({configPath, *error});
+                std::optional<std::string> error = Luau::parseConfig(*contents, result, opts);
+                if (error)
+                    configErrors.emplace_back(*configPath, *error);
+            }
+        }
+        else if (luauConfigPath)
+        {
+            if (std::optional<std::string> contents = readFile(*luauConfigPath))
+            {
+                Luau::ConfigOptions::AliasOptions aliasOpts;
+                aliasOpts.configLocation = *configPath;
+                aliasOpts.overwriteAliases = true;
+
+                Luau::InterruptCallbacks callbacks;
+                LuauConfigInterruptInfo info{limits, *luauConfigPath};
+                callbacks.initCallback = [&info](lua_State* L)
+                {
+                    lua_setthreaddata(L, &info);
+                };
+                callbacks.interruptCallback = [](lua_State* L, int gc)
+                {
+                    LuauConfigInterruptInfo* info = static_cast<LuauConfigInterruptInfo*>(lua_getthreaddata(L));
+                    if (info->limits.finishTime && Luau::TimeTrace::getClock() > *info->limits.finishTime)
+                        throw Luau::TimeLimitError{info->module};
+                    if (info->limits.cancellationToken && info->limits.cancellationToken->requested())
+                        throw Luau::UserCancelError{info->module};
+                };
+
+                std::optional<std::string> error = Luau::extractLuauConfig(*contents, result, aliasOpts, std::move(callbacks));
+                if (error)
+                    configErrors.emplace_back(*luauConfigPath, *error);
+            }
         }
 
         return configCache[path] = result;
@@ -251,7 +363,7 @@ struct CliConfigResolver : Luau::ConfigResolver
 
 struct TaskScheduler
 {
-    TaskScheduler(unsigned threadCount)
+    explicit TaskScheduler(unsigned threadCount)
         : threadCount(threadCount)
     {
         for (unsigned i = 0; i < threadCount; i++)
@@ -273,6 +385,9 @@ struct TaskScheduler
         for (std::thread& worker : workers)
             worker.join();
     }
+
+    TaskScheduler(const TaskScheduler&) = delete;
+    TaskScheduler& operator=(const TaskScheduler&) = delete;
 
     std::function<void()> pop()
     {
@@ -337,7 +452,7 @@ int main(int argc, char** argv)
     bool annotate = false;
     int threadCount = 0;
     std::string basePath = "";
-
+    Luau::SolverMode solverMode = Luau::SolverMode::New;
     for (int i = 1; i < argc; ++i)
     {
         if (argv[i][0] != '-')
@@ -349,6 +464,8 @@ int main(int argc, char** argv)
             format = ReportFormat::Gnu;
         else if (strcmp(argv[i], "--mode=strict") == 0)
             mode = Luau::Mode::Strict;
+        else if (strcmp(argv[i], "--mode=nonstrict") == 0)
+            mode = Luau::Mode::Nonstrict;
         else if (strcmp(argv[i], "--annotate") == 0)
             annotate = true;
         else if (strcmp(argv[i], "--timetrace") == 0)
@@ -359,6 +476,16 @@ int main(int argc, char** argv)
             threadCount = int(strtol(argv[i] + 2, nullptr, 10));
         else if (strncmp(argv[i], "--logbase=", 10) == 0)
             basePath = std::string{argv[i] + 10};
+        else if (strcmp(argv[i], "--solver=old") == 0)
+            solverMode = Luau::SolverMode::Old;
+        else if (strcmp(argv[i], "--solver=new") == 0)
+            solverMode = Luau::SolverMode::New;
+        else
+        {
+            fprintf(stderr, "Error: Unrecognized option '%s'.\n\n", argv[i]);
+            displayHelp(argv[0]);
+            return 1;
+        }
     }
 
 #if !defined(LUAU_ENABLE_TIME_TRACE)
@@ -375,7 +502,8 @@ int main(int argc, char** argv)
 
     CliFileResolver fileResolver;
     CliConfigResolver configResolver(mode);
-    Luau::Frontend frontend(&fileResolver, &configResolver, frontendOptions);
+
+    Luau::Frontend frontend(solverMode, &fileResolver, &configResolver, frontendOptions);
 
     if (FFlag::DebugLuauLogSolverToJsonFile)
     {
@@ -391,7 +519,7 @@ int main(int argc, char** argv)
 
             std::ofstream os(path);
 
-            os << log << std::endl;
+            os << log << "\n";
             printf("Wrote JSON log to %s\n", path.c_str());
         };
     }
@@ -404,6 +532,9 @@ int main(int argc, char** argv)
 #endif
 
     std::vector<std::string> files = getSourceFiles(argc, argv);
+
+    if (FFlag::DebugLuauAnalyzeDumpsCFG)
+        return dumpControlFlowGraphs(files);
 
     for (const std::string& path : files)
         frontend.queueModuleCheck(path);
@@ -421,9 +552,10 @@ int main(int argc, char** argv)
 
         checkedModules = frontend.checkQueuedModules(
             std::nullopt,
-            [&](std::function<void()> f)
+            [&](std::vector<std::function<void()>> tasks)
             {
-                scheduler.push(std::move(f));
+                for (auto& task : tasks)
+                    scheduler.push(std::move(task));
             }
         );
     }
@@ -443,13 +575,26 @@ int main(int argc, char** argv)
             "InternalCompilerError",
             Luau::toString(error, Luau::TypeErrorToStringOptions{frontend.fileResolver}).c_str()
         );
-        return 1;
+
+        // Internal compile errors get their own exit code.
+        return 2;
     }
 
     int failed = 0;
 
     for (const Luau::ModuleName& name : checkedModules)
-        failed += !reportModuleResult(frontend, name, format, annotate);
+        failed += reportModuleResult(frontend, name, format, annotate) ? 0 : 1;
+
+    std::unordered_set<Luau::ModuleName> checkedNames(checkedModules.begin(), checkedModules.end());
+
+    for (const std::string& path : files)
+    {
+        if (checkedNames.count(path) == 0)
+        {
+            fprintf(stderr, "Error opening %s\n", path.c_str());
+            failed++;
+        }
+    }
 
     if (!configResolver.configErrors.empty())
     {
@@ -462,5 +607,5 @@ int main(int argc, char** argv)
     if (format == ReportFormat::Luacheck)
         return 0;
     else
-        return failed ? 1 : 0;
+        return failed != 0 ? 1 : 0;
 }

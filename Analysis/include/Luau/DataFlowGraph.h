@@ -57,17 +57,17 @@ private:
     NotNull<DefArena> defArena;
     NotNull<RefinementKeyArena> keyArena;
 
-    DenseHashMap<const AstExpr*, const Def*> astDefs{nullptr};
+    DenseHashMap<const AstExpr*, const Def*> astDefs;
 
     // Sometimes we don't have the AstExprLocal* but we have AstLocal*, and sometimes we need to extract that DefId.
-    DenseHashMap<const AstLocal*, const Def*> localDefs{nullptr};
+    DenseHashMap<const AstLocal*, const Def*> localDefs;
 
     // There's no AstStatDeclaration, and it feels useless to introduce it just to enforce an invariant in one place.
     // All keys in this maps are really only statements that ambiently declares a symbol.
-    DenseHashMap<const AstStat*, const Def*> declaredDefs{nullptr};
-    DenseHashMap<const Def*, Symbol> defToSymbol{nullptr};
+    DenseHashMap<const AstStat*, const Def*> declaredDefs;
+    DenseHashMap<const Def*, Symbol> defToSymbol;
 
-    DenseHashMap<const AstExpr*, const RefinementKey*> astRefinementKeys{nullptr};
+    DenseHashMap<const AstExpr*, const RefinementKey*> astRefinementKeys;
     friend struct DataFlowGraphBuilder;
 };
 
@@ -86,16 +86,13 @@ struct DfgScope
     using Bindings = DenseHashMap<Symbol, const Def*>;
     using Props = DenseHashMap<const Def*, std::unordered_map<std::string, const Def*>>;
 
-    Bindings bindings{Symbol{}};
-    Props props{nullptr};
+    Bindings bindings;
+    Props props;
 
     std::optional<DefId> lookup(Symbol symbol) const;
     std::optional<DefId> lookup(DefId def, const std::string& key) const;
 
     void inherit(const DfgScope* childScope);
-
-    bool canUpdateDefinition(Symbol symbol) const;
-    bool canUpdateDefinition(DefId def, const std::string& key) const;
 };
 
 struct DataFlowResult
@@ -115,6 +112,8 @@ struct DataFlowGraphBuilder
         NotNull<struct InternalErrorReporter> handle
     );
 
+    static DataFlowGraph empty(NotNull<DefArena> defArena, NotNull<RefinementKeyArena> keyArena);
+
 private:
     DataFlowGraphBuilder(NotNull<DefArena> defArena, NotNull<RefinementKeyArena> keyArena);
 
@@ -133,7 +132,6 @@ private:
     /// A stack of scopes used by the visitor to see where we are.
     ScopeStack scopeStack;
     NotNull<DfgScope> currentScope();
-    DfgScope* currentScope_DEPRECATED();
 
     struct FunctionCapture
     {
@@ -142,14 +140,14 @@ private:
         size_t versionOffset = 0;
     };
 
-    DenseHashMap<Symbol, FunctionCapture> captures{Symbol{}};
+    DenseHashMap<Symbol, FunctionCapture> captures;
     void resolveCaptures();
 
     DfgScope* makeChildScope(DfgScope::ScopeType scopeType = DfgScope::Linear);
 
     void join(DfgScope* p, DfgScope* a, DfgScope* b);
     void joinBindings(DfgScope* p, const DfgScope& a, const DfgScope& b);
-    void joinProps(DfgScope* p, const DfgScope& a, const DfgScope& b);
+    void joinProps(DfgScope* result, const DfgScope& a, const DfgScope& b);
 
     DefId lookup(Symbol symbol, Location location);
     DefId lookup(DefId def, const std::string& key, Location location);
@@ -177,6 +175,7 @@ private:
     ControlFlow visit(AstStatDeclareGlobal* d);
     ControlFlow visit(AstStatDeclareFunction* d);
     ControlFlow visit(AstStatDeclareExternType* d);
+    ControlFlow visit(AstStatClass* d);
     ControlFlow visit(AstStatError* error);
 
     DataFlowResult visitExpr(AstExpr* e);
@@ -186,13 +185,17 @@ private:
     DataFlowResult visitExpr(AstExprCall* c);
     DataFlowResult visitExpr(AstExprIndexName* i);
     DataFlowResult visitExpr(AstExprIndexExpr* i);
+
     DataFlowResult visitExpr(AstExprFunction* f);
+    DataFlowResult visitFunction(AstExprFunction* f, NotNull<DfgScope> signatureScope);
+
     DataFlowResult visitExpr(AstExprTable* t);
     DataFlowResult visitExpr(AstExprUnary* u);
     DataFlowResult visitExpr(AstExprBinary* b);
     DataFlowResult visitExpr(AstExprTypeAssertion* t);
     DataFlowResult visitExpr(AstExprIfElse* i);
     DataFlowResult visitExpr(AstExprInterpString* i);
+    DataFlowResult visitExpr(AstExprInstantiate* i);
     DataFlowResult visitExpr(AstExprError* error);
 
     void visitLValue(AstExpr* e, DefId incomingDef);

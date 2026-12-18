@@ -7,8 +7,10 @@
 
 #include "doctest.h"
 
-LUAU_FASTFLAG(LuauSolverV2);
-LUAU_FASTFLAG(LuauEagerGeneralization4);
+LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauDoesCallErrorUnwrapsGroups)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 
 using namespace Luau;
 
@@ -43,7 +45,7 @@ TEST_CASE_FIXTURE(Fixture, "UnknownGlobal")
     LintResult result = lint("--!nocheck\nreturn foo");
 
     REQUIRE(1 == result.warnings.size());
-    CHECK_EQ(result.warnings[0].text, "Unknown global 'foo'");
+    CHECK_EQ(result.warnings[0].text, "Unknown global 'foo'; consider assigning to it first");
 }
 
 TEST_CASE_FIXTURE(Fixture, "DeprecatedGlobal")
@@ -543,6 +545,31 @@ return foo1
     REQUIRE(0 == result.warnings.size());
 }
 
+TEST_CASE_FIXTURE(Fixture, "UnreachableCodeGroupedErrorCall")
+{
+    ScopedFastFlag sff{FFlag::LuauDoesCallErrorUnwrapsGroups, true};
+
+    LintResult result = lint(R"(
+function ungrouped()
+    error("message")
+    print("unreachable")
+end
+
+function grouped()
+    (error)("message")
+    print("unreachable")
+end
+
+return ungrouped, grouped
+)");
+
+    REQUIRE(2 == result.warnings.size());
+    CHECK_EQ(result.warnings[0].location.begin.line, 3);
+    CHECK_EQ(result.warnings[0].text, "Unreachable code (previous statement always errors)");
+    CHECK_EQ(result.warnings[1].location.begin.line, 8);
+    CHECK_EQ(result.warnings[1].text, "Unreachable code (previous statement always errors)");
+}
+
 TEST_CASE_FIXTURE(Fixture, "UnreachableCodeErrorReturnNonSilentBranchy")
 {
     LintResult result = lint(R"(
@@ -634,20 +661,18 @@ TEST_CASE_FIXTURE(Fixture, "UnknownType")
 local game = ...
 local _e01 = type(game) == "Part"
 local _e02 = typeof(game) == "Bar"
-local _e03 = typeof(game) == "vector"
+local _ok = typeof(game) == "vector"
 
 local _o01 = type(game) == "number"
 local _o02 = type(game) == "vector"
 local _o03 = typeof(game) == "Part"
 )");
 
-    REQUIRE(3 == result.warnings.size());
+    REQUIRE(2 == result.warnings.size());
     CHECK_EQ(result.warnings[0].location.begin.line, 2);
     CHECK_EQ(result.warnings[0].text, "Unknown type 'Part' (expected primitive type)");
     CHECK_EQ(result.warnings[1].location.begin.line, 3);
     CHECK_EQ(result.warnings[1].text, "Unknown type 'Bar'");
-    CHECK_EQ(result.warnings[2].location.begin.line, 4);
-    CHECK_EQ(result.warnings[2].text, "Unknown type 'vector' (expected primitive or userdata type)");
 }
 
 TEST_CASE_FIXTURE(Fixture, "ForRangeTable")
@@ -1268,7 +1293,7 @@ end
 
 TEST_CASE_FIXTURE(Fixture, "read_write_table_props")
 {
-    ScopedFastFlag sff{FFlag::LuauSolverV2, true};
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
 
     LintResult result = lint(R"(-- line 1
         type A = {x: number}
@@ -1626,7 +1651,7 @@ static void checkDeprecatedWarning(const Luau::LintWarning& warning, const Luau:
 
 TEST_CASE_FIXTURE(Fixture, "DeprecatedAttribute")
 {
-    ScopedFastFlag _{FFlag::LuauSolverV2, true};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     // @deprecated works on local functions
     {
@@ -1871,11 +1896,326 @@ end
         REQUIRE(1 == result.warnings.size());
         checkDeprecatedWarning(result.warnings[0], Position(12, 0), Position(12, 22), "Member 'deposit' is deprecated");
     }
+
+    // @deprecated works on anonymous functions assigned to locals
+    {
+        LintResult result = lint(R"(
+local foo = @deprecated function()
+end
+
+foo()
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(result.warnings[0], Position(4, 0), Position(4, 3), "Function 'foo' is deprecated");
+    }
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "DeprecatedAttributeOnFunctionInCompositeTable")
+{
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
+
+    LintResult result = lint(R"(
+        local module = {}
+
+        @deprecated
+        function module:foo(arg: string?): number?
+            return 0
+        end
+
+        local intersection = module :: typeof(module) & {}
+        intersection:foo()
+
+        local union = module :: typeof(module) | { foo: typeof(module.foo), extra: boolean }
+        union:foo()
+
+        type WithMetatable = setmetatable<typeof(module), {}>
+        local withMetatable: WithMetatable = nil :: any
+        withMetatable:foo()
+
+        type WithIndex = setmetatable<{}, { __index: typeof(module) }>
+        local withIndex: WithIndex = nil :: any
+        withIndex:foo()
+    )");
+
+    REQUIRE(4 == result.warnings.size());
+    CHECK_EQ(result.warnings[0].text, "Member 'foo' is deprecated");
+    CHECK_EQ(result.warnings[1].text, "Member 'foo' is deprecated");
+    CHECK_EQ(result.warnings[2].text, "Member 'foo' is deprecated");
+    CHECK_EQ(result.warnings[3].text, "Member 'foo' is deprecated");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "DeprecatedAttributeOnFunctionInCompositeTable2")
+{
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
+
+    LintResult result = lint(R"(
+        local module = {}
+
+        @deprecated
+        function module:foo(arg: string?): number?
+            return 0
+        end
+
+        type A = typeof(module) & {}
+        type B = (A | { }) & {}
+
+        local intersection = module :: B
+        intersection:foo()
+
+        local union = module :: B | { foo: typeof(module.foo), extra: boolean }
+        union:foo()
+
+        type WithMetatable = setmetatable<B, {}>
+        local withMetatable: WithMetatable = nil :: any
+        withMetatable:foo()
+
+        type WithIndex = setmetatable<{}, { __index: B }>
+        local withIndex: WithIndex = nil :: any
+        withIndex:foo()
+    )");
+
+    REQUIRE(4 == result.warnings.size());
+    CHECK_EQ(result.warnings[0].text, "Member 'foo' is deprecated");
+    CHECK_EQ(result.warnings[1].text, "Member 'foo' is deprecated");
+    CHECK_EQ(result.warnings[2].text, "Member 'foo' is deprecated");
+    CHECK_EQ(result.warnings[3].text, "Member 'foo' is deprecated");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "DeprecatedAttributeOnNestedCompositeFunctions")
+{
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
+
+    LintResult result = lint(R"(
+        local deprecatedNumber = @deprecated function(value: number): number
+            return value
+        end
+        local deprecatedString = @deprecated function(value: string): string
+            return value
+        end
+        local deprecatedBoolean = @deprecated function(value: boolean): boolean
+            return value
+        end
+        local deprecatedThread = @deprecated function(value: thread): thread
+            return value
+        end
+        local deprecatedTable = @deprecated function(value: {}): {}
+            return value
+        end
+        local deprecatedNil = @deprecated function(value: nil): nil
+            return value
+        end
+
+        type UnionOfIntersections =
+            (typeof(deprecatedNumber) & typeof(deprecatedString) & typeof(deprecatedBoolean)) |
+            (typeof(deprecatedBoolean) & typeof(deprecatedThread)) |
+            (typeof(deprecatedTable) & typeof(deprecatedNil))
+        local unionContainer: { foo: UnionOfIntersections } = nil :: any
+        local _ = unionContainer.foo
+
+        type IntersectionOfUnions =
+            (typeof(deprecatedNumber) | typeof(deprecatedString) | typeof(deprecatedBoolean)) &
+            (typeof(deprecatedBoolean) | typeof(deprecatedThread)) &
+            (typeof(deprecatedTable) | typeof(deprecatedNil))
+        local intersectionContainer: { foo: IntersectionOfUnions } = nil :: any
+        local _ = intersectionContainer.foo
+    )");
+
+    REQUIRE(2 == result.warnings.size());
+    checkDeprecatedWarning(result.warnings[0], Position(25, 18), Position(25, 36), "Member 'foo' is deprecated");
+    checkDeprecatedWarning(result.warnings[1], Position(32, 18), Position(32, 43), "Member 'foo' is deprecated");
+}
+
+TEST_CASE_FIXTURE(Fixture, "DeprecatedAttributeWithParams")
+{
+    // @deprecated works on local functions
+    {
+        LintResult result = lint(R"(
+@[deprecated{ use = "prodfun", reason = "Too old." }]
+local function testfun(x)
+    return x + 1
+end
+
+testfun(1)
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(
+            result.warnings[0], Position(6, 0), Position(6, 7), "Function 'testfun' is deprecated, use 'prodfun' instead. Too old."
+        );
+    }
+
+    // @deprecated works on globals functions
+    {
+        LintResult result = lint(R"(
+@[deprecated{ use = "prodfun", reason = "Too old." }]
+function testfun(x)
+    return x + 1
+end
+
+testfun(1)
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(
+            result.warnings[0], Position(6, 0), Position(6, 7), "Function 'testfun' is deprecated, use 'prodfun' instead. Too old."
+        );
+    }
+
+    // @deprecated with only 'use' works on local functions
+    {
+        LintResult result = lint(R"(
+@[deprecated{ use = "prodfun" }]
+local function testfun(x)
+    return x + 1
+end
+
+testfun(1)
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(result.warnings[0], Position(6, 0), Position(6, 7), "Function 'testfun' is deprecated, use 'prodfun' instead");
+    }
+
+    // @deprecated with only 'use' works on globals functions
+    {
+        LintResult result = lint(R"(
+@[deprecated{ use = "prodfun" }]
+function testfun(x)
+    return x + 1
+end
+
+testfun(1)
+)");
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(result.warnings[0], Position(6, 0), Position(6, 7), "Function 'testfun' is deprecated, use 'prodfun' instead");
+    }
+
+
+    // @deprecated with only 'reason' works on local functions
+    {
+        LintResult result = lint(R"(
+@[deprecated{ reason = "Too old." }]
+local function testfun(x)
+    return x + 1
+end
+
+testfun(1)
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(result.warnings[0], Position(6, 0), Position(6, 7), "Function 'testfun' is deprecated. Too old.");
+    }
+
+    // @deprecated with only 'reason' works on globals functions
+    {
+        LintResult result = lint(R"(
+@[deprecated{ reason = "Too old." }]
+function testfun(x)
+    return x + 1
+end
+
+testfun(1)
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(result.warnings[0], Position(6, 0), Position(6, 7), "Function 'testfun' is deprecated. Too old.");
+    }
+
+    // @deprecated works for methods with a literal class name
+    {
+        LintResult result = lint(R"(
+Account = { balance=0 }
+
+@[deprecated{use = 'credit', reason = 'It sounds cool'}]
+function Account:deposit(v)
+    self.balance = self.balance + v
+end
+
+Account:deposit(200.00)
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(
+            result.warnings[0], Position(8, 0), Position(8, 15), "Member 'Account.deposit' is deprecated, use 'credit' instead. It sounds cool"
+        );
+    }
+
+    // @deprecated works for methods with a compound expression class name
+    {
+        LintResult result = lint(R"(
+Account = { balance=0 }
+
+function getAccount()
+    return Account
+end
+
+@[deprecated{use = 'credit', reason = 'It sounds cool'}]
+function Account:deposit (v)
+    self.balance = self.balance + v
+end
+
+(getAccount()):deposit(200.00)
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(
+            result.warnings[0], Position(12, 0), Position(12, 22), "Member 'deposit' is deprecated, use 'credit' instead. It sounds cool"
+        );
+    }
+
+    {
+        loadDefinition(R"(
+@[deprecated{use = 'foo', reason = 'Do better.'}] declare function bar(x: number): string
+)");
+
+        LintResult result = lint(R"(
+bar(2)
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(result.warnings[0], Position(1, 0), Position(1, 3), "Function 'bar' is deprecated, use 'foo' instead. Do better.");
+    }
+
+    {
+        loadDefinition(R"(
+declare Hooty : {
+    tooty : @[deprecated{use = 'foo', reason = 'bar'}] @checked (number) -> number
+}
+)");
+        LintResult result = lint(R"(
+print(Hooty:tooty(2.0))
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(result.warnings[0], Position(1, 6), Position(1, 17), "Member 'Hooty.tooty' is deprecated, use 'foo' instead. bar");
+    }
+
+    {
+        loadDefinition(R"(
+declare extern type Foo with
+   @[deprecated{use = 'foo', reason = 'baz'}]
+   function bar(self, value: number) : number
+end
+
+declare Foo: {
+   new: () -> Foo
+}
+)");
+
+        LintResult result = lint(R"(
+local foo = Foo.new()
+print(foo:bar(2.0))
+)");
+
+        REQUIRE(1 == result.warnings.size());
+        checkDeprecatedWarning(result.warnings[0], Position(2, 6), Position(2, 13), "Member 'bar' is deprecated, use 'foo' instead. baz");
+    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "DeprecatedAttributeFunctionDeclaration")
 {
-    ScopedFastFlag _{FFlag::LuauSolverV2, true};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     // @deprecated works on function type declarations
 
@@ -1893,7 +2233,7 @@ bar(2)
 
 TEST_CASE_FIXTURE(Fixture, "DeprecatedAttributeTableDeclaration")
 {
-    ScopedFastFlag _{FFlag::LuauSolverV2, true};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     // @deprecated works on table type declarations
 
@@ -1913,12 +2253,12 @@ print(Hooty:tooty(2.0))
 
 TEST_CASE_FIXTURE(Fixture, "DeprecatedAttributeMethodDeclaration")
 {
-    ScopedFastFlag _{FFlag::LuauSolverV2, true};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     // @deprecated works on table type declarations
 
     loadDefinition(R"(
-declare class Foo
+declare extern type Foo with
    @deprecated
    function bar(self, value: number) : number
 end
@@ -1995,7 +2335,7 @@ table.create(42, {} :: {})
 TEST_CASE_FIXTURE(BuiltinsFixture, "TableOperationsIndexer")
 {
     // CLI-116824 Linter incorrectly issues false positive when taking the length of a unannotated string function argument
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         return;
 
     LintResult result = lint(R"(
@@ -2201,6 +2541,92 @@ end
     CHECK_EQ(result.warnings[0].text, "Condition has already been checked on line 2");
 }
 
+TEST_CASE_FIXTURE(Fixture, "DuplicateConditionsIfLocalExcluded")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    LintOptions options;
+    options.setDefaults();
+    options.enableWarning(LintWarning::Code_DuplicateCondition);
+
+    LintResult result = lint(
+        R"(
+local x = ...
+if local a = x then
+elseif local b = x then
+elseif const c = x then
+end
+)",
+        options
+    );
+
+    CHECK_EQ(0, result.warnings.size());
+}
+
+TEST_CASE_FIXTURE(Fixture, "DuplicateConditionsMixedWithIfLocal")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    LintOptions options;
+    options.setDefaults();
+    options.enableWarning(LintWarning::Code_DuplicateCondition);
+
+    LintResult result = lint(
+        R"(
+local x = ...
+if x then
+elseif local b = x then
+elseif x then
+end
+)",
+        options
+    );
+
+    REQUIRE(1 == result.warnings.size());
+    CHECK_EQ(result.warnings[0].text, "Condition has already been checked on line 3");
+    CHECK_EQ(result.warnings[0].code, LintWarning::Code_DuplicateCondition);
+}
+
+TEST_CASE_FIXTURE(Fixture, "DuplicateConditionsIfLocalExpressionExcluded")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    LintOptions options;
+    options.setDefaults();
+    options.enableWarning(LintWarning::Code_DuplicateCondition);
+
+    LintResult result = lint(
+        R"(
+local x = ...
+return if local a = x then a elseif local b = x then b elseif const c = x then c else nil
+)",
+        options
+    );
+
+    CHECK_EQ(0, result.warnings.size());
+}
+
+TEST_CASE_FIXTURE(Fixture, "DuplicateConditionsMixedWithIfLocalExpression")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    LintOptions options;
+    options.setDefaults();
+    options.enableWarning(LintWarning::Code_DuplicateCondition);
+
+    LintResult result = lint(
+        R"(
+local x = ...
+return if x then 1 elseif local b = x then b elseif x then 3 else 0
+)",
+        options
+    );
+
+    // The middle `elseif local b = x` binding is excluded, so only the two plain `x` conditions collide.
+    REQUIRE(1 == result.warnings.size());
+    CHECK_EQ(result.warnings[0].code, LintWarning::Code_DuplicateCondition);
+}
+
 TEST_CASE_FIXTURE(Fixture, "WrongCommentOptimize")
 {
     LintResult result = lint(R"(
@@ -2359,6 +2785,19 @@ f(3)(4)
 
     CHECK_EQ(result.warnings[1].text, "native attribute on a function is redundant in a native module; consider removing it");
     CHECK_EQ(result.warnings[1].location, Location(Position(5, 4), Position(5, 11)));
+}
+
+TEST_CASE_FIXTURE(Fixture, "type_instantiation_lints")
+{
+    LintResult result = lint(R"(
+local function a<b>(cool: b)
+    print(cool)
+end
+
+a<<"hi">>("hi")
+)");
+
+    REQUIRE(0 == result.warnings.size());
 }
 
 TEST_SUITE_END();

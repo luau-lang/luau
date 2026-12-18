@@ -1,9 +1,9 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #pragma once
 
-#include "Luau/EqSatSimplification.h"
 #include "Luau/NotNull.h"
-#include "Luau/Set.h"
+#include "Luau/DenseHash.h"
+#include "Luau/OrderedDenseHashMap.h"
 #include "Luau/TypeFwd.h"
 #include "Luau/TypeIds.h"
 #include "Luau/UnifierSharedState.h"
@@ -19,27 +19,9 @@ namespace Luau
 struct InternalErrorReporter;
 struct Module;
 struct Scope;
+struct TypeFunctionRuntime;
 
 using ModulePtr = std::shared_ptr<Module>;
-
-bool isSubtype(
-    TypeId subTy,
-    TypeId superTy,
-    NotNull<Scope> scope,
-    NotNull<BuiltinTypes> builtinTypes,
-    NotNull<Simplifier> simplifier,
-    InternalErrorReporter& ice,
-    SolverMode solverMode
-);
-bool isSubtype(
-    TypePackId subPack,
-    TypePackId superPack,
-    NotNull<Scope> scope,
-    NotNull<BuiltinTypes> builtinTypes,
-    NotNull<Simplifier> simplifier,
-    InternalErrorReporter& ice,
-    SolverMode solverMode
-);
 
 } // namespace Luau
 
@@ -145,6 +127,12 @@ struct NormalizedExternType
      */
     std::unordered_map<TypeId, TypeIds> externTypes;
 
+    /*
+     * We track an overall collection of shapes that extend this extern type.
+     * This should be interpreted as a big intersection of the given types.
+     */
+    TypeIds shapeExtensions;
+
     /**
      * In order to maintain a consistent insertion order, we use this vector to
      * keep track of it. An ordered std::map will sort by pointer identity,
@@ -179,7 +167,7 @@ struct NormalizedFunctionType
 // * X is either a free type, a generic or a blocked type.
 // * T is a normalized type.
 struct NormalizedType;
-using NormalizedTyvars = std::unordered_map<TypeId, std::unique_ptr<NormalizedType>>;
+using NormalizedTyvars = OrderedDenseHashMap<TypeId, std::unique_ptr<NormalizedType>>;
 
 // Operations provided by `Normalizer` can have ternary results:
 //   1. The operation returned true.
@@ -202,6 +190,8 @@ enum class NormalizationResult
 // * G is a union of generic/free/blocked types, intersected with a normalized type
 struct NormalizedType
 {
+    NotNull<BuiltinTypes> builtinTypes;
+
     // The top part of the type.
     // This type is either never, unknown, or any.
     // If this type is not never, all the other fields are null.
@@ -275,11 +265,17 @@ struct NormalizedType
     /// Returns true if the type is a subtype of boolean(it could be a singleton). Behaves like Type::isBoolean()
     bool isSubtypeOfBooleans() const;
 
+    /// Returns true if the type is a subtype of `table`.
+    bool isSubtypeOfTable() const;
+
     /// Returns true if this type should result in error suppressing behavior.
     bool shouldSuppressErrors() const;
 
-    /// Returns true if this type contains the primitve top table type, `table`.
+    /// Returns true if this type contains the primitive top table type, `table`.
     bool hasTopTable() const;
+
+    /// Returns true if this type is `nil` or `nil | *error-type*`
+    bool isNil() const;
 
     // Helpers that improve readability of the above (they just say if the component is present)
     bool hasTops() const;
@@ -300,7 +296,7 @@ struct NormalizedType
 };
 
 
-using SeenTablePropPairs = Set<std::pair<TypeId, TypeId>, TypeIdPairHash>;
+using SeenTablePropPairs = DenseHashSet<std::pair<TypeId, TypeId>, TypeIdPairHash>;
 
 class Normalizer
 {
@@ -309,8 +305,10 @@ class Normalizer
     std::unordered_map<const TypeIds*, TypeId> cachedUnions;
     std::unordered_map<const TypeIds*, std::unique_ptr<TypeIds>> cachedTypeIds;
 
-    DenseHashMap<TypeId, bool> cachedIsInhabited{nullptr};
-    DenseHashMap<std::pair<TypeId, TypeId>, bool, TypeIdPairHash> cachedIsInhabitedIntersection{{nullptr, nullptr}};
+    DenseHashMap<TypeId, bool> cachedIsInhabited;
+    DenseHashMap<std::pair<TypeId, TypeId>, bool, TypeIdPairHash> cachedIsInhabitedIntersection;
+
+    std::optional<int> fuel{std::nullopt};
 
     bool withinResourceLimits();
     bool useNewLuauSolver() const;
@@ -337,13 +335,28 @@ public:
 
     // If this returns null, the typechecker should emit a "too complex" error
     std::shared_ptr<const NormalizedType> normalize(TypeId ty);
-    void clearNormal(NormalizedType& norm);
+
+    void clearCaches();
+
+    NormalizationResult isIntersectionInhabited(TypeId left, TypeId right);
+
+    // Check for inhabitance
+    NormalizationResult isInhabited(TypeId ty);
+    NormalizationResult isInhabited(const NormalizedType* norm);
+
+    // -------- Convert back from a normalized type to a type
+    TypeId typeFromNormal(const NormalizedType& norm);
+
+    std::optional<TypePackId> intersectionOfTypePacks(TypePackId here, TypePackId there);
+
+private:
+    std::optional<TypePackId> intersectionOfTypePacks_INTERNAL(TypePackId here, TypePackId there);
 
     // ------- Cached TypeIds
     TypeId unionType(TypeId here, TypeId there);
     TypeId intersectionType(TypeId here, TypeId there);
     const TypeIds* cacheTypeIds(TypeIds tys);
-    void clearCaches();
+    void clearNormal(NormalizedType& norm);
 
     // ------- Normalizing unions
     void unionTysWithTy(TypeIds& here, TypeId there);
@@ -366,7 +379,7 @@ public:
         NormalizedType& here,
         TypeId there,
         SeenTablePropPairs& seenTablePropPairs,
-        Set<TypeId>& seenSetTypes,
+        DenseHashSet<TypeId>& seenSetTypes,
         int ignoreSmallerTyvars = -1
     );
 
@@ -378,15 +391,18 @@ public:
     void subtractSingleton(NormalizedType& here, TypeId ty);
     NormalizationResult intersectNormalWithNegationTy(TypeId toNegate, NormalizedType& intersect);
 
+    NormalizationResult unionNormalWithNegationTy(NormalizedType& here, TypeId there);
+
     // ------- Normalizing intersections
     TypeId intersectionOfTops(TypeId here, TypeId there);
     TypeId intersectionOfBools(TypeId here, TypeId there);
     void intersectExternTypes(NormalizedExternType& heres, const NormalizedExternType& theres);
     void intersectExternTypesWithExternType(NormalizedExternType& heres, TypeId there);
+    void intersectExternTypesWithShape(NormalizedExternType& heres, TypeId there);
     void intersectStrings(NormalizedStringType& here, const NormalizedStringType& there);
-    std::optional<TypePackId> intersectionOfTypePacks(TypePackId here, TypePackId there);
-    std::optional<TypeId> intersectionOfTables(TypeId here, TypeId there, SeenTablePropPairs& seenTablePropPairs, Set<TypeId>& seenSet);
-    void intersectTablesWithTable(TypeIds& heres, TypeId there, SeenTablePropPairs& seenTablePropPairs, Set<TypeId>& seenSetTypes);
+    bool hasStringIndexer(const TableType* tt);
+    std::optional<TypeId> intersectionOfTables(TypeId here, TypeId there, SeenTablePropPairs& seenTablePropPairs, DenseHashSet<TypeId>& seenSet);
+    void intersectTablesWithTable(TypeIds& heres, TypeId there, SeenTablePropPairs& seenTablePropPairs, DenseHashSet<TypeId>& seenSetTypes);
     void intersectTables(TypeIds& heres, const TypeIds& theres);
     std::optional<TypeId> intersectionOfFunctions(TypeId here, TypeId there);
     void intersectFunctionsWithFunction(NormalizedFunctionType& heress, TypeId there);
@@ -395,29 +411,48 @@ public:
         NormalizedTyvars& here,
         TypeId there,
         SeenTablePropPairs& seenTablePropPairs,
-        Set<TypeId>& seenSetTypes
+        DenseHashSet<TypeId>& seenSetTypes
     );
     NormalizationResult intersectNormals(NormalizedType& here, const NormalizedType& there, int ignoreSmallerTyvars = -1);
-    NormalizationResult intersectNormalWithTy(NormalizedType& here, TypeId there, SeenTablePropPairs& seenTablePropPairs, Set<TypeId>& seenSetTypes);
+    NormalizationResult intersectNormalWithTy(
+        NormalizedType& here,
+        TypeId there,
+        SeenTablePropPairs& seenTablePropPairs,
+        DenseHashSet<TypeId>& seenSetTypes
+    );
     NormalizationResult normalizeIntersections(
         const std::vector<TypeId>& intersections,
         NormalizedType& outType,
         SeenTablePropPairs& seenTablePropPairs,
-        Set<TypeId>& seenSet
+        DenseHashSet<TypeId>& seenSet
     );
 
-    // Check for inhabitance
-    NormalizationResult isInhabited(TypeId ty);
-    NormalizationResult isInhabited(TypeId ty, Set<TypeId>& seen);
-    NormalizationResult isInhabited(const NormalizedType* norm);
-    NormalizationResult isInhabited(const NormalizedType* norm, Set<TypeId>& seen);
+    NormalizationResult isInhabited(TypeId ty, DenseHashSet<TypeId>& seen);
+    NormalizationResult isInhabited(const NormalizedType* norm, DenseHashSet<TypeId>& seen);
 
     // Check for intersections being inhabited
-    NormalizationResult isIntersectionInhabited(TypeId left, TypeId right);
-    NormalizationResult isIntersectionInhabited(TypeId left, TypeId right, SeenTablePropPairs& seenTablePropPairs, Set<TypeId>& seenSet);
+    NormalizationResult isIntersectionInhabited(TypeId left, TypeId right, SeenTablePropPairs& seenTablePropPairs, DenseHashSet<TypeId>& seenSet);
 
-    // -------- Convert back from a normalized type to a type
-    TypeId typeFromNormal(const NormalizedType& norm);
+
+    // Fuel setup
+
+    bool initializeFuel();
+    void clearFuel();
+    void consumeFuel();
+
+    friend struct FuelInitializer;
 };
+
+bool isSubtype(
+    TypeId subTy,
+    TypeId superTy,
+    NotNull<TypeArena> arena,
+    NotNull<BuiltinTypes> builtinTypes,
+    NotNull<Scope> scope,
+    NotNull<Normalizer> normalizer,
+    NotNull<TypeFunctionRuntime> typeFunctionRuntime,
+    NotNull<InternalErrorReporter> reporter
+);
+
 
 } // namespace Luau

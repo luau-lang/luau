@@ -1,6 +1,8 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "CodeGenUtils.h"
 
+#include "lclass.h"
+#include "lobject.h"
 #include "lvm.h"
 
 #include "lbuiltins.h"
@@ -17,6 +19,9 @@
 #include "ludata.h"
 
 #include <string.h>
+
+LUAU_FASTFLAG(LuauRuntimeFeedback)
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 // All external function calls that can cause stack realloc or Lua calls have to be wrapped in VM_PROTECT
 // This makes sure that we save the pc (in case the Lua call needs to generate a backtrace) before the call,
@@ -36,11 +41,13 @@
 #define VM_PROTECT_PC() L->ci->savedpc = pc
 
 #define VM_REG(i) (LUAU_ASSERT(unsigned(i) < unsigned(L->top - base)), &base[i])
-#define VM_KV(i) (LUAU_ASSERT(unsigned(i) < unsigned(cl->l.p->sizek)), &k[i])
+#define VM_KV(i) (LUAU_ASSERT(unsigned(i) < unsigned(L->ci->p->sizek)), &k[i])
 #define VM_UV(i) (LUAU_ASSERT(unsigned(i) < unsigned(cl->nupvalues)), &cl->l.uprefs[i])
 
 #define VM_PATCH_C(pc, slot) *const_cast<Instruction*>(pc) = ((uint8_t(slot) << 24) | (0x00ffffffu & *(pc)))
 #define VM_PATCH_E(pc, slot) *const_cast<Instruction*>(pc) = ((uint32_t(slot) << 8) | (0x000000ffu & *(pc)))
+#define VM_PATCH_OP(pc, op) *const_cast<Instruction*>(pc) = (uint8_t(op) | (0xffffff00u & *(pc)))
+#define VM_PATCH_AUX_SLOT(pc, k, slot) *const_cast<Instruction*>(pc) = ((k) | (uint32_t(slot) << 16))
 
 #define VM_INTERRUPT() \
     { \
@@ -129,7 +136,35 @@ bool forgLoopNodeIter(lua_State* L, LuaTable* h, int index, TValue* ra)
     return false;
 }
 
-bool forgLoopNonTableFallback(lua_State* L, int insnA, int aux)
+int forgLoopNonTableFallback(lua_State* L, int insnA, int aux)
+{
+    TValue* base = L->base;
+    TValue* ra = VM_REG(insnA);
+
+    // note: it's safe to push arguments past top for complicated reasons (see lvmexecute.cpp)
+    setobj2s(L, ra + 3 + 2, ra + 2);
+    setobj2s(L, ra + 3 + 1, ra + 1);
+    setobj2s(L, ra + 3, ra);
+
+    L->top = ra + 3 + 3; // func + 2 args (state and index)
+    LUAU_ASSERT(L->top <= L->stack_last);
+
+    if (luaD_performcally(L, ra + 3, uint8_t(aux)))
+        return -1; // yield/break, caller must exit native execution
+
+    L->top = L->ci->top;
+
+    // recompute ra since stack might have been reallocated
+    base = L->base;
+    ra = VM_REG(insnA);
+
+    // copy first variable back into the iteration index
+    setobj2s(L, ra + 2, ra + 3);
+
+    return ttisnil(ra + 3) ? 0 : 1;
+}
+
+bool forgLoopNonTableFallback_DEPRECATED(lua_State* L, int insnA, int aux)
 {
     TValue* base = L->base;
     TValue* ra = VM_REG(insnA);
@@ -159,8 +194,7 @@ void forgPrepXnextFallback(lua_State* L, TValue* ra, int pc)
 {
     if (!ttisfunction(ra))
     {
-        Closure* cl = clvalue(L->ci->func);
-        L->ci->savedpc = cl->l.p->code + pc;
+        L->ci->savedpc = L->ci->p->code + pc;
 
         luaG_typeerror(L, ra, "iterate over");
     }
@@ -178,6 +212,11 @@ Closure* callProlog(lua_State* L, TValue* ra, StkId argtop, int nresults)
     Closure* ccl = clvalue(ra);
 
     CallInfo* ci = incr_ci(L);
+    ci->p = getproto(ccl);
+
+    if (FFlag::LuauRuntimeFeedback && ci->p)
+        ci->p->execcount++;
+
     ci->func = ra;
     ci->base = ra + 1;
     ci->top = argtop + ccl->stacksize; // note: technically UB since we haven't reallocated the stack yet
@@ -235,12 +274,17 @@ Udata* newUserdata(lua_State* L, size_t s, int tag)
     return u;
 }
 
+LuauVector* newVector(lua_State* L, double x, double y, double z)
+{
+    return luaM_newvector(L, x, y, z, 0.0);
+}
+
 void getImport(lua_State* L, StkId res, unsigned id, unsigned pc)
 {
-    Closure* cl = clvalue(L->ci->func);
-    L->ci->savedpc = cl->l.p->code + pc;
+    Proto* p = L->ci->p;
+    L->ci->savedpc = p->code + pc;
 
-    luaV_getimport(L, cl->env, cl->l.p->k, res, id, /*propagatenil*/ false);
+    luaV_getimport(L, clvalue(L->ci->func)->env, p->k, res, id, /*propagatenil*/ false);
 }
 
 // Extracted as-is from lvmexecute.cpp with the exception of control flow (reentry) and removed interrupts/savedpc
@@ -256,6 +300,7 @@ Closure* callFallback(lua_State* L, StkId ra, StkId argtop, int nresults)
     Closure* ccl = clvalue(ra);
 
     CallInfo* ci = incr_ci(L);
+    ci->p = getproto(ccl);
     ci->func = ra;
     ci->base = ra + 1;
     ci->top = argtop + ccl->stacksize; // note: technically UB since we haven't reallocated the stack yet
@@ -277,6 +322,9 @@ Closure* callFallback(lua_State* L, StkId ra, StkId argtop, int nresults)
     {
         Proto* p = ccl->l.p;
 
+        if (FFlag::LuauRuntimeFeedback)
+            p->execcount++;
+
         // fill unused parameters with nil
         StkId argi = L->top;
         StkId argend = L->base + p->numparams;
@@ -287,7 +335,7 @@ Closure* callFallback(lua_State* L, StkId ra, StkId argtop, int nresults)
         // keep executing new function
         ci->savedpc = p->code;
 
-        if (LUAU_LIKELY(p->execdata != NULL))
+        if (LUAU_LIKELY(p->exectarget != 0))
             ci->flags = LUA_CALLINFO_NATIVE;
 
         return ccl;
@@ -325,6 +373,137 @@ Closure* callFallback(lua_State* L, StkId ra, StkId argtop, int nresults)
         // keep executing current function
         return NULL;
     }
+}
+
+Closure* callNamecall(lua_State* L, const Instruction* pc, StkId base, TValue* k)
+{
+    const Instruction* namecallpc = pc;
+    Instruction insn = *pc++;
+    uint32_t aux = *pc++;
+    Instruction call = *pc++;
+    LUAU_ASSERT(LUAU_INSN_OP(call) == LOP_CALL || LUAU_INSN_OP(call) == LOP_CALLFB);
+    if (LUAU_INSN_OP(call) == LOP_CALLFB)
+        pc++;
+
+    int nparams = LUAU_INSN_B(call) - 1;
+    int nresults = LUAU_INSN_C(call) - 1;
+    LUAU_ASSERT(LUAU_INSN_A(call) == LUAU_INSN_A(insn));
+
+    if (LUAU_INSN_OP(insn) == LOP_NAMECALLUDATA)
+    {
+        uint32_t kidx = LUAU_INSN_AUX_KV16(aux);
+        StkId ra = VM_REG(LUAU_INSN_A(insn));
+        StkId rb = VM_REG(LUAU_INSN_B(insn));
+
+        if (ttisuserdata(rb))
+        {
+            int utag = uvalue(rb)->tag;
+            lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
+            lua_UserdataDirectNamecall onudatanamecall = udatadirect.namecall;
+            TValue* tm = &udatadirect.namecalltm;
+
+            if (LUAU_LIKELY(onudatanamecall != nullptr && !ttisnil(tm)))
+            {
+                TString* name = tsvalue(VM_KV(kidx));
+                void* udata = uvalue(rb)->data;
+
+                // note: order of copies allows rb to alias ra+1 or ra
+                setobj2s(L, ra + 1, rb);
+                setobj2s(L, ra, tm);
+
+                StkId callRa = VM_REG(LUAU_INSN_A(insn));
+                LUAU_ASSERT(callRa == ra);
+
+                L->ci->savedpc = pc;
+                L->namecall = name;
+                L->top = nparams == LUA_MULTRET ? L->top : ra + 1 + nparams;
+
+                // note: namecalls do not increase C call number and allow yielding
+
+                luau_setupcci(L, nresults, ra);
+
+                LUAU_ASSERT(name->atom >= 0);
+
+                uint16_t cachedslot = LUAU_INSN_AUX_SLOT(aux);
+                int results = onudatanamecall(L, udata, name->atom, &cachedslot, utag);
+
+                // update cached slot if instruction didn't deoptimize
+                if (cachedslot != LUAU_INSN_AUX_SLOT(aux) && LUAU_INSN_OP(*namecallpc) == LOP_NAMECALLUDATA)
+                    VM_PATCH_AUX_SLOT(namecallpc + 1, kidx, cachedslot);
+
+                // yield
+                if (results < 0)
+                    return (Closure*)CALL_FALLBACK_YIELD;
+
+                CallInfo* ci = L->ci;
+                CallInfo* cip = ci - 1;
+
+                StkId res = ci->func;
+                StkId vali = L->top - results;
+                StkId valend = L->top;
+
+                int i;
+                for (i = nresults; i != 0 && vali < valend; i--)
+                    setobj2s(L, res++, vali++);
+                while (i-- > 0)
+                    setnilvalue(res++);
+
+                L->ci = cip;
+                L->base = cip->base;
+                L->top = nresults == LUA_MULTRET ? res : cip->top;
+
+                return nullptr;
+            }
+        }
+
+        // Slow path - backpatch and dispatch to regular namecall
+        VM_PATCH_OP(namecallpc, LOP_NAMECALL);
+        VM_PATCH_AUX_SLOT(namecallpc + 1, kidx, 0);
+    }
+
+    executeNAMECALL(L, namecallpc, base, k);
+
+    base = L->base;
+    L->ci->savedpc = pc;
+
+    StkId ra = VM_REG(LUAU_INSN_A(call));
+    StkId argtop = nparams == LUA_MULTRET ? L->top : ra + 1 + nparams;
+
+    return callFallback(L, ra, argtop, nresults);
+}
+
+int fastPcallSetup(lua_State* L, StkId ra, int pfid, int nparams, int nresults)
+{
+    LUAU_ASSERT(pfid == 0 || pfid == 1);
+
+    if (nparams == LUA_MULTRET)
+        nparams = int(L->top - (ra + 1));
+
+    setclvalue(L, ra, pfid == 0 ? L->global->builtinPcall : L->global->builtinXpcall);
+
+    int errfunc = pfid; // for current supported functions this happens to match
+
+    L->top = ra + 1 + nparams;
+
+    luau_pushhandlerci(L, ra, errfunc, nresults);
+
+    StkId callerfunc = L->ci->base + errfunc;
+    int calleeresults = (nresults > 0) ? nresults - 1 : nresults;
+    int pr = luau_precall(L, callerfunc, calleeresults);
+
+    if (pr == PCRLUA)
+    {
+        L->ci->flags |= LUA_CALLINFO_RETURN;
+        return 0;
+    }
+    else if (pr == PCRC)
+    {
+        luau_pospcallsuccess(L);
+        return -1;
+    }
+
+    LUAU_ASSERT(pr == PCRYIELD);
+    return 1;
 }
 
 const Instruction* executeGETGLOBAL(lua_State* L, const Instruction* pc, StkId base, TValue* k)
@@ -377,9 +556,80 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 {
     [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
     Instruction insn = *pc++;
+    int op = LUAU_INSN_OP(insn);
     StkId ra = VM_REG(LUAU_INSN_A(insn));
     StkId rb = VM_REG(LUAU_INSN_B(insn));
     uint32_t aux = *pc++;
+
+    if (op == LOP_GETUDATAKS)
+    {
+        uint32_t kidx = LUAU_INSN_AUX_KV16(aux);
+        TValue* kv = VM_KV(kidx);
+        LUAU_ASSERT(ttisstring(kv));
+
+        if (LUAU_LIKELY(ttisuserdata(rb)))
+        {
+            int utag = uvalue(rb)->tag;
+            lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
+            lua_UserdataDirectAccess onudataindex = udatadirect.index;
+            TValue* tm = &udatadirect.indextm;
+
+            if (LUAU_LIKELY(onudataindex != nullptr && !ttisnil(tm)))
+            {
+                void* udata = uvalue(rb)->data;
+
+                // note: it's safe to push arguments past top for complicated reasons (see top of the file)
+                LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
+                StkId top = L->top;
+                setobj2s(L, top + 0, tm);
+                setobj2s(L, top + 1, rb);
+                setobj2s(L, top + 2, kv);
+                L->top += 3;
+
+                L->ci->savedpc = pc;
+
+                ++L->nCcalls;
+
+                if (L->nCcalls >= LUAI_MAXCCALLS)
+                    luaD_checkCstack(L);
+
+                luau_setupcci(L, 1, top);
+
+                uint16_t cachedslot = LUAU_INSN_AUX_SLOT(aux);
+                onudataindex(L, udata, tsvalue(kv)->atom, &cachedslot, utag);
+
+                // update cached slot if instruction didn't deoptimize
+                if (cachedslot != LUAU_INSN_AUX_SLOT(aux) && LUAU_INSN_OP(*(pc - 2)) == LOP_GETUDATAKS)
+                    VM_PATCH_AUX_SLOT(pc - 1, kidx, cachedslot);
+
+                // ci is our callinfo, cip is our parent
+                CallInfo* ci = L->ci;
+                CallInfo* cip = ci - 1;
+
+                L->ci = cip;
+                L->base = cip->base;
+                --L->nCcalls;
+
+                // stack may have been reallocated, so we need to refresh base ptr
+                base = L->base;
+                ra = VM_REG(LUAU_INSN_A(insn));
+
+                // grab result while L->top is still pointed to the previous function frame
+                setobj2s(L, ra, L->top - 1);
+
+                // then update top
+                L->top = cip->top;
+
+                return pc;
+            }
+        }
+
+        // Slow path - backpatch and dispatch to regular table access
+        VM_PATCH_OP(pc - 2, LOP_GETTABLEKS);
+        VM_PATCH_AUX_SLOT(pc - 1, kidx, 0);
+        aux = kidx;
+    }
+
     TValue* kv = VM_KV(aux);
     LUAU_ASSERT(ttisstring(kv));
 
@@ -418,6 +668,43 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
     }
     else
     {
+        // fast-path: registered direct field handler
+        if (ttisuserdata(rb))
+        {
+            LuaTable* dispatch = L->global->udatadirectfields[uvalue(rb)->tag];
+            if (dispatch)
+            {
+                int slot = LUAU_INSN_C(insn) & dispatch->nodemask8;
+                LuaNode* n = &dispatch->node[slot];
+
+#if LUA_VECTOR_DOUBLE == 1
+                DirectFieldResult dfr{L, ra};
+                void* resultarg = &dfr;
+#else
+                void* resultarg = ra;
+#endif
+
+                if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))
+                {
+                    lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(gval(n)));
+                    fn(uvalue(rb)->data, resultarg);
+                    return pc;
+                }
+
+                const TValue* fptr = luaH_getstr(dispatch, tsvalue(kv));
+                if (!ttisnil(fptr))
+                {
+                    // cache slot for future lookups
+                    VM_PATCH_C(pc - 2, gval2slot(dispatch, fptr));
+                    lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(fptr));
+                    fn(uvalue(rb)->data, resultarg);
+                    return pc;
+                }
+            }
+
+            // fall through to slow path
+        }
+
         // fast-path: user data with C __index TM
         const TValue* fn = 0;
         if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
@@ -450,7 +737,7 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 
             if (unsigned(ic) < LUA_VECTOR_SIZE && name[1] == '\0')
             {
-                const float* v = vvalue(rb); // silences ubsan when indexing v[]
+                const LUA_VECTOR_TYPE* v = vvalue(rb); // silences ubsan when indexing v[]
                 setnvalue(ra, v[ic]);
                 return pc;
             }
@@ -489,9 +776,72 @@ const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 {
     [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
     Instruction insn = *pc++;
+    int op = LUAU_INSN_OP(insn);
     StkId ra = VM_REG(LUAU_INSN_A(insn));
     StkId rb = VM_REG(LUAU_INSN_B(insn));
     uint32_t aux = *pc++;
+
+    if (op == LOP_SETUDATAKS)
+    {
+        uint32_t kidx = LUAU_INSN_AUX_KV16(aux);
+        TValue* kv = VM_KV(kidx);
+        LUAU_ASSERT(ttisstring(kv));
+
+        if (LUAU_LIKELY(ttisuserdata(rb)))
+        {
+            int utag = uvalue(rb)->tag;
+            lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
+            lua_UserdataDirectAccess onudatanewindex = udatadirect.newindex;
+            TValue* tm = &udatadirect.newindextm;
+
+            if (LUAU_LIKELY(onudatanewindex != nullptr && !ttisnil(tm)))
+            {
+                void* udata = uvalue(rb)->data;
+
+                // note: it's safe to push arguments past top for complicated reasons (see top of the file)
+                LUAU_ASSERT(L->top + 4 < L->stack + L->stacksize);
+                StkId top = L->top;
+                setobj2s(L, top + 0, tm);
+                setobj2s(L, top + 1, rb);
+                setobj2s(L, top + 2, kv);
+                setobj2s(L, top + 3, ra);
+                L->top += 4;
+
+                L->ci->savedpc = pc;
+
+                ++L->nCcalls;
+
+                if (L->nCcalls >= LUAI_MAXCCALLS)
+                    luaD_checkCstack(L);
+
+                luau_setupcci(L, 0, top);
+
+                uint16_t cachedslot = LUAU_INSN_AUX_SLOT(aux);
+                onudatanewindex(L, udata, tsvalue(kv)->atom, &cachedslot, utag);
+
+                // update cached slot if instruction didn't deoptimize
+                if (cachedslot != LUAU_INSN_AUX_SLOT(aux) && LUAU_INSN_OP(*(pc - 2)) == LOP_SETUDATAKS)
+                    VM_PATCH_AUX_SLOT(pc - 1, kidx, cachedslot);
+
+                // ci is our callinfo, cip is our parent
+                CallInfo* ci = L->ci;
+                CallInfo* cip = ci - 1;
+
+                L->ci = cip;
+                L->base = cip->base;
+                L->top = cip->top;
+                --L->nCcalls;
+
+                return pc;
+            }
+        }
+
+        // Slow path - backpatch and dispatch to regular table access
+        VM_PATCH_OP(pc - 2, LOP_SETTABLEKS);
+        VM_PATCH_AUX_SLOT(pc - 1, kidx, 0);
+        aux = kidx;
+    }
+
     TValue* kv = VM_KV(aux);
     LUAU_ASSERT(ttisstring(kv));
 
@@ -559,10 +909,11 @@ const Instruction* executeNAMECALL(lua_State* L, const Instruction* pc, StkId ba
 {
     [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
     Instruction insn = *pc++;
+    int op = LUAU_INSN_OP(insn);
     StkId ra = VM_REG(LUAU_INSN_A(insn));
     StkId rb = VM_REG(LUAU_INSN_B(insn));
     uint32_t aux = *pc++;
-    TValue* kv = VM_KV(aux);
+    TValue* kv = VM_KV(op == LOP_NAMECALLUDATA ? LUAU_INSN_AUX_KV16(aux) : aux);
     LUAU_ASSERT(ttisstring(kv));
 
     if (ttistable(rb))
@@ -635,7 +986,7 @@ const Instruction* executeNAMECALL(lua_State* L, const Instruction* pc, StkId ba
     }
 
     // intentional fallthrough to CALL
-    LUAU_ASSERT(LUAU_INSN_OP(*pc) == LOP_CALL);
+    LUAU_ASSERT(LUAU_INSN_OP(*pc) == LOP_CALL || LUAU_INSN_OP(*pc) == LOP_CALLFB);
     return pc;
 }
 
@@ -732,14 +1083,14 @@ const Instruction* executeFORGPREP(lua_State* L, const Instruction* pc, StkId ba
     }
 
     pc += LUAU_INSN_D(insn);
-    LUAU_ASSERT(unsigned(pc - cl->l.p->code) < unsigned(cl->l.p->sizecode));
+    LUAU_ASSERT(unsigned(pc - L->ci->p->code) < unsigned(L->ci->p->sizecode));
     return pc;
 }
 
 void executeGETVARARGSMultRet(lua_State* L, const Instruction* pc, StkId base, int rai)
 {
     [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
-    int n = cast_int(base - L->ci->func) - cl->l.p->numparams - 1;
+    int n = cast_int(base - L->ci->func) - L->ci->p->numparams - 1;
 
     VM_PROTECT(luaD_checkstack(L, n));
     StkId ra = VM_REG(rai); // previous call may change the stack
@@ -753,7 +1104,7 @@ void executeGETVARARGSMultRet(lua_State* L, const Instruction* pc, StkId base, i
 void executeGETVARARGSConst(lua_State* L, StkId base, int rai, int b)
 {
     [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
-    int n = cast_int(base - L->ci->func) - cl->l.p->numparams - 1;
+    int n = cast_int(base - L->ci->func) - L->ci->p->numparams - 1;
 
     StkId ra = VM_REG(rai);
 
@@ -776,7 +1127,7 @@ const Instruction* executeDUPCLOSURE(lua_State* L, const Instruction* pc, StkId 
 
     // clone closure if the environment is not shared
     // note: we save closure to stack early in case the code below wants to capture it by value
-    Closure* ncl = (kcl->env == cl->env) ? kcl : luaF_newLclosure(L, kcl->nupvalues, cl->env, kcl->l.p);
+    Closure* ncl = (kcl->env == cl->env) ? kcl : luaF_newLclosure(L, kcl->nupvalues, cl->env, getproto(kcl));
     setclvalue(L, ra, ncl);
 
     // this loop does three things:
@@ -799,7 +1150,7 @@ const Instruction* executeDUPCLOSURE(lua_State* L, const Instruction* pc, StkId 
         // lazily clone the closure and update the upvalues
         if (ncl == kcl && kcl->preload == 0)
         {
-            ncl = luaF_newLclosure(L, kcl->nupvalues, cl->env, kcl->l.p);
+            ncl = luaF_newLclosure(L, kcl->nupvalues, cl->env, getproto(kcl));
             setclvalue(L, ra, ncl);
 
             ui = -1; // restart the loop to fill all upvalues
@@ -849,6 +1200,189 @@ const Instruction* executePREPVARARGS(lua_State* L, const Instruction* pc, StkId
 
     L->base = base;
     L->top = L->ci->top;
+    return pc;
+}
+
+// In a Luau frame L->top == ci->top, leaving the callee no stack space.
+// ci->top is restored after the call, otherwise it would keep growing.
+static ptrdiff_t reserveAtomicGcStack(lua_State* L)
+{
+    LUAU_ASSERT(L->top == L->ci->top);
+    ptrdiff_t frameTop = savestack(L, L->ci->top);
+    luaD_checkstack(L, LUA_MINSTACK);
+    expandstacklimit(L, L->top + LUA_MINSTACK);
+    return frameTop;
+}
+
+void callAtomicGc(lua_State* L, void* callee, void* ctx, void* self, int resultReg)
+{
+    ptrdiff_t frameTop = reserveAtomicGcStack(L);
+    reinterpret_cast<void (*)(lua_State*, void*, void*, int)>(callee)(L, ctx, self, resultReg);
+    L->ci->top = restorestack(L, frameTop);
+}
+
+int callAtomicGcGated(lua_State* L, void* callee, void* ctx, void* self, int resultReg)
+{
+    ptrdiff_t frameTop = reserveAtomicGcStack(L);
+    int result = reinterpret_cast<int (*)(lua_State*, void*, void*, int)>(callee)(L, ctx, self, resultReg);
+    L->ci->top = restorestack(L, frameTop);
+    return result;
+}
+
+const Instruction* executeNEWCLASS(lua_State* L, const Instruction* pc, StkId base, TValue* k)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+    [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
+    Instruction insn = *pc++;
+    TValue* ra = VM_REG(LUAU_INSN_A(insn));
+    uint8_t super = LUAU_INSN_B(insn);
+
+    // Load unreified class object from constant table using offset in aux
+    uint32_t aux = *pc++;
+    TValue* kv = VM_KV(aux);
+
+    VM_PROTECT_PC();
+    setobj2s(L, ra, kv);
+
+    LuauClass* newcls = classvalue(ra);
+    newcls->isopen = (LUAU_INSN_C(insn) & 0x1u) != 0; // bottom bit of C is the isopen flag
+
+    if (super != 0xff)
+    {
+        TValue* rb = VM_REG(super);
+
+        if (LUAU_UNLIKELY(!ttisclass(rb)))
+            luaG_typeerror(L, rb, "extend");
+
+        LuauClass* inherited = luaR_inheritclass(L, newcls, classvalue(rb));
+        setclassvalue(L, ra, inherited);
+    }
+
+    return pc;
+}
+
+const Instruction* executeNEWCLASSMEMBER(lua_State* L, const Instruction* pc, StkId base, TValue* k)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+    [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
+    Instruction insn = *pc++;
+    uint32_t aux = *pc++;
+    TValue* ra = VM_REG(LUAU_INSN_A(insn));
+    uint8_t visibility = LuauClassMemberVisibility(LUAU_INSN_B(insn));
+    LUAU_ASSERT(visibility == LuauClassMemberVisibility::LCMV_PUBLIC || visibility == LuauClassMemberVisibility::LCMV_PRIVATE);
+    TValue* rc = VM_REG(LUAU_INSN_C(insn));
+    VM_PROTECT_PC();
+    if (visibility == LuauClassMemberVisibility::LCMV_PUBLIC)
+    {
+        TValue* membername = VM_KV(aux);
+        luaR_addpublicstaticmember(L, classvalue(ra), tsvalue(membername), rc);
+    }
+    else
+    {
+        uint8_t pindex = LUAU_INSN_AUX_A(aux);
+        luaR_addprivatestaticmember(L, classvalue(ra), pindex, rc);
+    }
+    return pc;
+}
+
+const Instruction* executeGETPRIVATEFIELD(lua_State* L, const Instruction* pc, StkId base, TValue* k)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+    [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
+    Instruction insn = *pc++;
+    uint32_t aux = *pc++;
+
+    VM_PROTECT_PC();
+
+    TValue* ra = VM_REG(LUAU_INSN_A(insn));
+
+    TValue* rb = VM_REG(LUAU_INSN_B(insn));
+    if (LUAU_UNLIKELY(!(ttisobject(rb) || ttisclass(rb))))
+        luaG_typeerror(L, rb, "access private field of");
+
+    TValue* clsuv = VM_UV(LUAU_INSN_C(insn));
+    TValue* clsv = ttisupval(clsuv) ? upvalue(clsuv)->v : clsuv;
+    if (LUAU_UNLIKELY(!ttisclass(clsv)))
+        luaG_typeerror(L, clsv, "verify object is an instance of");
+
+    LuauClass* cls = classvalue(clsv);
+
+    if (ttisobject(rb))
+    {
+        LuauObject* inst = objectvalue(rb);
+
+        if (!luaR_isinstance(inst, cls))
+            luaG_runerror(L, "attempt to illegally access private field");
+
+        if (LUAU_INSN_AUX_STATIC(aux))
+        {
+            uint8_t pindex = LUAU_INSN_AUX_A(aux);
+            // If namecall flag is set, put class instance/object into register after target
+            if (LUAU_INSN_AUX_NAMECALL(aux))
+                setobj2s(L, ra + 1, rb);
+            setobj2s(L, ra, luaR_privatestaticmember(cls, pindex));
+        }
+        else
+        {
+            uint32_t pindex = LUAU_INSN_AUX_A(aux) + cls->ownprivatefieldsstart;
+            LUAU_ASSERT(pindex < inst->numberofmembers);
+            // If namecall flag is set, put class instance/object into register after target
+            if (LUAU_INSN_AUX_NAMECALL(aux))
+                setobj2s(L, ra + 1, rb);
+            setobj2s(L, ra, &inst->members[pindex]);
+        }
+    }
+    else
+    {
+        LuauClass* srccls = classvalue(rb);
+
+        if (LUAU_UNLIKELY(!luaR_issubclass(srccls, cls)))
+            luaG_runerror(L, "attempt to illegally access private field of a class");
+        if (LUAU_UNLIKELY(!LUAU_INSN_AUX_STATIC(aux)))
+            luaG_runerror(L, "attempt to access private instance field of a class");
+
+        uint8_t pindex = LUAU_INSN_AUX_A(aux);
+        // If namecall flag is set, put class instance/object into register after target
+        if (LUAU_INSN_AUX_NAMECALL(aux))
+            setobj2s(L, ra + 1, rb);
+        setobj2s(L, ra, luaR_privatestaticmember(cls, pindex));
+    }
+
+    return pc;
+}
+
+const Instruction* executeSETPRIVATEFIELD(lua_State* L, const Instruction* pc, StkId base, TValue* k)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+    [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
+    Instruction insn = *pc++;
+    uint32_t aux = *pc++;
+
+    TValue* ra = VM_REG(LUAU_INSN_A(insn));
+    TValue* rb = VM_REG(LUAU_INSN_B(insn));
+
+    VM_PROTECT_PC();
+
+    if (!ttisobject(rb))
+        luaG_typeerror(L, rb, "assign private field of");
+
+    TValue* clsuv = VM_UV(LUAU_INSN_C(insn));
+    TValue* clsv = ttisupval(clsuv) ? upvalue(clsuv)->v : clsuv;
+    if (!ttisclass(clsv))
+        luaG_typeerror(L, clsv, "assign private field of");
+
+    LuauObject* inst = objectvalue(rb);
+    LuauClass* cls = classvalue(clsv);
+
+    if (!luaR_isinstance(inst, cls))
+        luaG_runerror(L, "attempt to assign private field of an object with a different class");
+
+    uint32_t pindex = (aux & 0xffu) + cls->ownprivatefieldsstart;
+    LUAU_ASSERT(pindex < inst->numberofmembers);
+
+    setobj2class(L, &inst->members[pindex], ra);
+    luaC_barrier(L, inst, ra);
+
     return pc;
 }
 

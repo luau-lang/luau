@@ -2,9 +2,9 @@
 #include "Luau/TypePack.h"
 
 #include "Luau/Error.h"
+#include "Luau/StructuralTypeEquality.h"
 #include "Luau/TxnLog.h"
-
-LUAU_FASTFLAG(LuauReturnMappedGenericPacksFromSubtyping2)
+#include "Luau/TypeArena.h"
 
 namespace Luau
 {
@@ -71,6 +71,22 @@ GenericTypePack::GenericTypePack(Scope* scope, const Name& name)
     , scope(scope)
     , name(name)
     , explicitName(true)
+{
+}
+
+GenericTypePack::GenericTypePack(Scope* scope, Name name, Polarity polarity)
+    : index(Unifiable::freshIndex())
+    , scope(scope)
+    , name(std::move(name))
+    , explicitName(true)
+    , polarity(polarity)
+{
+}
+
+GenericTypePack::GenericTypePack(Polarity polarity)
+    : index(Unifiable::freshIndex())
+    , name("g" + std::to_string(index))
+    , polarity(polarity)
 {
 }
 
@@ -185,6 +201,14 @@ const TypeId& TypePackIterator::operator*()
     return tp->head[currentIndex];
 }
 
+std::optional<TypePackId> TypePackIterator::tryGetHead() const
+{
+    if (currentIndex == 0)
+        return currentTypePack;
+    else
+        return std::nullopt;
+}
+
 std::optional<TypePackId> TypePackIterator::tail()
 {
     LUAU_ASSERT(!tp);
@@ -208,7 +232,7 @@ TypePackIterator end(TypePackId tp)
 
 TypePackId getTail(TypePackId tp)
 {
-    DenseHashSet<TypePackId> seen{nullptr};
+    DenseHashSet<TypePackId> seen;
     while (tp)
     {
         tp = follow(tp);
@@ -224,64 +248,6 @@ TypePackId getTail(TypePackId tp)
     }
 
     return follow(tp);
-}
-
-bool areEqual(SeenSet& seen, const TypePackVar& lhs, const TypePackVar& rhs)
-{
-    TypePackId lhsId = const_cast<TypePackId>(&lhs);
-    TypePackId rhsId = const_cast<TypePackId>(&rhs);
-    TypePackIterator lhsIter = begin(lhsId);
-    TypePackIterator rhsIter = begin(rhsId);
-    TypePackIterator lhsEnd = end(lhsId);
-    TypePackIterator rhsEnd = end(rhsId);
-    while (lhsIter != lhsEnd && rhsIter != rhsEnd)
-    {
-        if (!areEqual(seen, **lhsIter, **rhsIter))
-            return false;
-        ++lhsIter;
-        ++rhsIter;
-    }
-
-    if (lhsIter != lhsEnd || rhsIter != rhsEnd)
-        return false;
-
-    if (!lhsIter.tail() && !rhsIter.tail())
-        return true;
-    if (!lhsIter.tail() || !rhsIter.tail())
-        return false;
-
-    TypePackId lhsTail = *lhsIter.tail();
-    TypePackId rhsTail = *rhsIter.tail();
-
-    {
-        const FreeTypePack* lf = get_if<FreeTypePack>(&lhsTail->ty);
-        const FreeTypePack* rf = get_if<FreeTypePack>(&rhsTail->ty);
-        if (lf && rf)
-            return lf->index == rf->index;
-    }
-
-    {
-        const Unifiable::Bound<TypePackId>* lb = get_if<Unifiable::Bound<TypePackId>>(&lhsTail->ty);
-        const Unifiable::Bound<TypePackId>* rb = get_if<Unifiable::Bound<TypePackId>>(&rhsTail->ty);
-        if (lb && rb)
-            return areEqual(seen, *lb->boundTo, *rb->boundTo);
-    }
-
-    {
-        const GenericTypePack* lg = get_if<GenericTypePack>(&lhsTail->ty);
-        const GenericTypePack* rg = get_if<GenericTypePack>(&rhsTail->ty);
-        if (lg && rg)
-            return lg->index == rg->index;
-    }
-
-    {
-        const VariadicTypePack* lv = get_if<VariadicTypePack>(&lhsTail->ty);
-        const VariadicTypePack* rv = get_if<VariadicTypePack>(&rhsTail->ty);
-        if (lv && rv)
-            return areEqual(seen, *lv->ty, *rv->ty);
-    }
-
-    return false;
 }
 
 TypePackId follow(TypePackId tp)
@@ -398,6 +364,21 @@ std::optional<TypeId> first(TypePackId tp, bool ignoreHiddenVariadics)
     return std::nullopt;
 }
 
+TypePackId typePackFromIterator(NotNull<TypeArena> arena, TypePackIterator startIter, TypePackIterator endIter)
+{
+    if (auto t = startIter.tryGetHead())
+        return *t;
+
+    TypePack p;
+
+    for (; startIter != endIter; ++startIter)
+        p.head.push_back(*startIter);
+
+    p.tail = startIter.tail();
+
+    return arena->addTypePack(std::move(p));
+}
+
 TypePackVar* asMutable(TypePackId tp)
 {
     return const_cast<TypePackVar*>(tp);
@@ -449,37 +430,6 @@ std::pair<std::vector<TypeId>, std::optional<TypePackId>> flatten(TypePackId tp,
     }
 
     tail = it.tail();
-
-    return {flattened, tail};
-}
-
-std::pair<std::vector<TypeId>, std::optional<TypePackId>> flatten(TypePackId tp, const DenseHashMap<TypePackId, TypePackId>& mappedGenericPacks)
-{
-    LUAU_ASSERT(FFlag::LuauReturnMappedGenericPacksFromSubtyping2);
-
-    tp = mappedGenericPacks.contains(tp) ? *mappedGenericPacks.find(tp) : tp;
-
-    std::vector<TypeId> flattened;
-    std::optional<TypePackId> tail = std::nullopt;
-    DenseHashSet<TypePackId> seenGenericPacks{nullptr};
-
-    while (tp)
-    {
-        TypePackIterator it(tp);
-
-        for (; it != end(tp); ++it)
-            flattened.push_back(*it);
-
-        if (const auto tpTail = it.tail(); tpTail && !seenGenericPacks.contains(*tpTail) && mappedGenericPacks.contains(*tpTail))
-        {
-            tp = *mappedGenericPacks.find(*tpTail);
-            seenGenericPacks.insert(*tpTail);
-            continue;
-        }
-
-        tail = it.tail();
-        break;
-    }
 
     return {flattened, tail};
 }
@@ -536,6 +486,29 @@ LUAU_NOINLINE Unifiable::Bound<TypePackId>* emplaceTypePack<BoundTypePack>(TypeP
 {
     LUAU_ASSERT(ty != follow(tyArg));
     return &ty->ty.emplace<BoundTypePack>(tyArg);
+}
+
+TypePackId sliceTypePack(
+    const size_t sliceIndex,
+    const TypePackId toBeSliced,
+    const std::vector<TypeId>& head,
+    const std::optional<TypePackId> tail,
+    const NotNull<BuiltinTypes> builtinTypes,
+    const NotNull<TypeArena> arena
+)
+{
+    if (sliceIndex == 0)
+        return toBeSliced;
+    else if (sliceIndex == head.size())
+        return tail.value_or(builtinTypes->emptyTypePack);
+    else
+    {
+        auto superHeadIter = begin(head);
+        for (size_t i = 0; i < sliceIndex; ++i)
+            ++superHeadIter;
+        std::vector<TypeId> headSlice(std::move(superHeadIter), end(head));
+        return arena->addTypePack(std::move(headSlice), tail);
+    }
 }
 
 } // namespace Luau

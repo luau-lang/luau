@@ -18,7 +18,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -38,6 +37,7 @@ struct TypeFun;
 struct Constraint;
 struct Subtyping;
 struct TypeChecker2;
+struct BuiltinTypeFunctions;
 
 enum struct SolverMode
 {
@@ -96,6 +96,11 @@ struct FreeType
     TypeId upperBound = nullptr;
 
     Polarity polarity = Polarity::Unknown;
+
+    // If set, this free type was created for a primitive literal (string or boolean).
+    // When generalized, it will be resolved to its lower-bound singleton if the upper
+    // bound was narrowed, or to this primitive type otherwise.
+    std::optional<TypeId> primitiveType;
 };
 
 struct GenericType
@@ -104,11 +109,13 @@ struct GenericType
     GenericType();
 
     explicit GenericType(TypeLevel level);
-    explicit GenericType(const Name& name, Polarity polarity = Polarity::Unknown);
-    explicit GenericType(Scope* scope, Polarity polarity = Polarity::Unknown);
+    explicit GenericType(const Name& name, Polarity polarity);
+    explicit GenericType(Scope* scope, Polarity polarity);
 
     GenericType(TypeLevel level, const Name& name);
     GenericType(Scope* scope, const Name& name);
+
+    GenericType(Scope* scope, Name name, Polarity polarity);
 
     int index;
     TypeLevel level;
@@ -214,7 +221,7 @@ struct StringSingleton
     }
 };
 
-// No type for float singletons, partly because === isn't any equalivalence on floats
+// No type for float singletons, partly because === isn't any equivalence on floats
 // (NaN != NaN).
 
 using SingletonVariant = Luau::Variant<BooleanSingleton, StringSingleton>;
@@ -317,8 +324,12 @@ struct MagicFunctionTypeCheckContext
 
 struct MagicFunction
 {
-    virtual std::optional<WithPredicate<TypePackId>>
-    handleOldSolver(struct TypeChecker&, const std::shared_ptr<struct Scope>&, const class AstExprCall&, WithPredicate<TypePackId>) = 0;
+    virtual std::optional<WithPredicate<TypePackId>> handleOldSolver(
+        struct TypeChecker&,
+        const std::shared_ptr<struct Scope>&,
+        const class AstExprCall&,
+        WithPredicate<TypePackId>
+    ) = 0;
 
     // Callback to allow custom typechecking of builtin function calls whose argument types
     // will only be resolved after constraint solving. For example, the arguments to string.format
@@ -355,13 +366,7 @@ struct FunctionType
     );
 
     // Local monomorphic function
-    FunctionType(
-        TypeLevel level,
-        TypePackId argTypes,
-        TypePackId retTypes,
-        std::optional<FunctionDefinition> defn = {},
-        bool hasSelf = false
-    );
+    FunctionType(TypeLevel level, TypePackId argTypes, TypePackId retTypes, std::optional<FunctionDefinition> defn = {}, bool hasSelf = false);
 
     // Local polymorphic function
     FunctionType(
@@ -391,34 +396,42 @@ struct FunctionType
     bool hasNoFreeOrGenericTypes = false;
     bool isCheckedFunction = false;
     bool isDeprecatedFunction = false;
+    std::shared_ptr<AstAttr::DeprecatedInfo> deprecatedInfo;
 };
 
 enum class TableState
 {
-    // Sealed tables have an exact, known shape
+    // A sealed table type describes an inexact subset of a table.  It
+    // participates in width subtyping.
     Sealed,
 
-    // An unsealed table can have extra properties added to it
+    // An unsealed table type represents a table whose construction has been
+    // directly witnessed by the analysis engine.  Adding extra properties to an
+    // unsealed table is permitted.
     Unsealed,
 
-    // Tables which are not yet fully understood.  We are still in the process of learning its shape.
+    // Tables which are not yet fully understood.  We are still in the process
+    // of learning its shape. Only used in the old solver.
     Free,
 
-    // A table which is a generic parameter to a function.  We know that certain properties are required,
-    // but we don't care about the full shape.
+    // A table which is a generic parameter to a function.  We know that certain
+    // properties are required, but we don't care about the full shape.  Only
+    // used in the old solver.
     Generic,
 };
 
 struct TableIndexer
 {
-    TableIndexer(TypeId indexType, TypeId indexResultType)
+    TableIndexer(TypeId indexType, TypeId indexResultType, bool isReadOnly = false)
         : indexType(indexType)
         , indexResultType(indexResultType)
+        , isReadOnly(isReadOnly)
     {
     }
 
     TypeId indexType;
     TypeId indexResultType;
+    bool isReadOnly = false;
 };
 
 struct Property
@@ -538,6 +551,18 @@ struct ClassUserData
     virtual ~ClassUserData() {}
 };
 
+struct Obj
+{
+    TypeId ty;
+};
+
+struct Klass
+{
+    TypeId ty;
+};
+
+using NominalRelation = Variant<Obj, Klass>;
+
 /** The type of an external userdata exposed to Luau.
  *
  * Extern types behave like tables in many ways, but there are some important differences:
@@ -558,7 +583,18 @@ struct ExternType
     std::shared_ptr<ClassUserData> userData;
     ModuleName definitionModuleName;
     std::optional<Location> definitionLocation;
+    bool isOpen = false;
     std::optional<TableIndexer> indexer;
+    /* This field represents a bidirectional relationship between classes and object types
+       Given a Class, this relation should be a Obj in the variant, representing an instantiation of the class
+       Given a Object, this relation should be a Klass in the variant, representing the class prototype
+       Other sources of Extern Types will not have this relation set - this is for the classes fixture so that
+       we can go between class and object easily, given just the extern type
+     */
+    std::optional<NominalRelation> relation;
+    // Always present, but possibly empty for user defined classes
+    DenseHashMap<Name, TypeId> privateProps;
+    DenseHashMap<Name, Location> privatePropLocations;
 
     ExternType(
         Name name,
@@ -568,7 +604,8 @@ struct ExternType
         Tags tags,
         std::shared_ptr<ClassUserData> userData,
         ModuleName definitionModuleName,
-        std::optional<Location> definitionLocation
+        std::optional<Location> definitionLocation,
+        bool isOpen = false
     )
         : name(std::move(name))
         , props(std::move(props))
@@ -578,6 +615,7 @@ struct ExternType
         , userData(std::move(userData))
         , definitionModuleName(std::move(definitionModuleName))
         , definitionLocation(definitionLocation)
+        , isOpen(isOpen)
     {
     }
 
@@ -614,8 +652,8 @@ struct UserDefinedFunctionData
     // References to AST elements are owned by the Module allocator which also stores this type
     AstStatTypeFunction* definition = nullptr;
 
-    DenseHashMap<Name, std::pair<AstStatTypeFunction*, size_t>> environmentFunction{""};
-    DenseHashMap<Name, std::pair<TypeFun*, size_t>> environmentAlias{""};
+    DenseHashMap<Name, std::pair<AstStatTypeFunction*, size_t>> environmentFunction;
+    DenseHashMap<Name, std::pair<TypeFun*, size_t>> environmentAlias;
 };
 
 enum struct TypeFunctionInstanceState
@@ -828,7 +866,7 @@ struct Type final
     {
     }
 
-    // Re-assignes the content of the type, but doesn't change the owning arena and can't make type persistent.
+    // Re-assigns the content of the type, but doesn't change the owning arena and can't make type persistent.
     void reassign(const Type& rhs)
     {
         ty = rhs.ty;
@@ -925,9 +963,6 @@ struct TypeFun
     bool operator==(const TypeFun& rhs) const;
 };
 
-using SeenSet = std::set<std::pair<const void*, const void*>>;
-bool areEqual(SeenSet& seen, const Type& lhs, const Type& rhs);
-
 enum class FollowOption
 {
     Normal,
@@ -1001,6 +1036,7 @@ private:
     bool debugFreezeArena = false;
 
 public:
+    std::unique_ptr<BuiltinTypeFunctions> typeFunctions;
     const TypeId nilType;
     const TypeId numberType;
     const TypeId stringType;
@@ -1009,6 +1045,8 @@ public:
     const TypeId bufferType;
     const TypeId functionType;
     const TypeId externType;
+    const TypeId objectType;
+    const TypeId classType;
     const TypeId tableType;
     const TypeId emptyTableType;
     const TypeId trueType;
@@ -1045,6 +1083,22 @@ const Property* lookupExternTypeProp(const ExternType* cls, const Name& name);
 
 // Whether `cls` is a subclass of `parent`
 bool isSubclass(const ExternType* cls, const ExternType* parent);
+
+const ExternType* getClassInstanceType(TypeId classTy);
+
+// Returns the parent of a user-defined class type.
+// For an instance type this is `parent`. Class objects do not chain through `parent` (so that `typeof(Derived)` is not a nominal subtype of
+// `typeof(Base)`), so for a class object we traverse: class object -> instance (Obj) -> parent -> class object (Klass). Returns nullopt if `et` is
+// not a user-defined class, or is a class object whose class has no user-defined superclass.
+std::optional<TypeId> getClassParent(const ExternType* et);
+
+// Looks up private prop in class type without looking up inheritance chain or checking whether the access is legal
+const TypeId* classHasPrivateProp(const ExternType* et, const Name& name);
+// Looks up a private member of a user-defined class. Private fields live on the
+// instance type and private methods on the class object, so a lookup on an
+// instance also searches its class object. Returns nullptr if `et` is not a
+// user-defined class or has no such member. We could be lexically inside an ancestor of et, so we walk up its inheritance chain too
+const TypeId* lookupPrivateProp(const ExternType* et, const Name& name, const Location& location);
 
 Type* asMutable(TypeId ty);
 
@@ -1178,7 +1232,7 @@ private:
     using SavedIterInfo = std::pair<const T*, size_t>;
 
     VecDeque<SavedIterInfo> stack;
-    DenseHashSet<const T*> seen{nullptr}; // Only needed to protect the iterator from hanging the thread.
+    DenseHashSet<const T*> seen; // Only needed to protect the iterator from hanging the thread.
 
     void advance()
     {

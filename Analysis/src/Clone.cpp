@@ -1,19 +1,18 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "Luau/Clone.h"
 
+#include "Luau/Ast.h"
 #include "Luau/Common.h"
 #include "Luau/NotNull.h"
 #include "Luau/Type.h"
 #include "Luau/TypeOrPack.h"
 #include "Luau/TypePack.h"
+#include "Luau/TypeUtils.h"
 #include "Luau/Unifiable.h"
 #include "Luau/VisitType.h"
 
-LUAU_FASTFLAG(LuauSolverV2)
-
 // For each `Luau::clone` call, we will clone only up to N amount of types _and_ packs, as controlled by this limit.
 LUAU_FASTINTVARIABLE(LuauTypeCloneIterationLimit, 100'000)
-LUAU_FASTFLAGVARIABLE(LuauSolverAgnosticClone)
 
 namespace Luau
 {
@@ -203,37 +202,22 @@ public:
 private:
     Property shallowClone(const Property& p)
     {
-        if (FFlag::LuauSolverV2 || FFlag::LuauSolverAgnosticClone)
-        {
-            std::optional<TypeId> cloneReadTy;
-            if (auto ty = p.readTy)
-                cloneReadTy = shallowClone(*ty);
+        std::optional<TypeId> cloneReadTy;
+        if (auto ty = p.readTy)
+            cloneReadTy = shallowClone(*ty);
 
-            std::optional<TypeId> cloneWriteTy;
-            if (auto ty = p.writeTy)
-                cloneWriteTy = shallowClone(*ty);
+        std::optional<TypeId> cloneWriteTy;
+        if (auto ty = p.writeTy)
+            cloneWriteTy = shallowClone(*ty);
 
-            Property cloned = Property::create(cloneReadTy, cloneWriteTy);
-            cloned.deprecated = p.deprecated;
-            cloned.deprecatedSuggestion = p.deprecatedSuggestion;
-            cloned.location = p.location;
-            cloned.tags = p.tags;
-            cloned.documentationSymbol = p.documentationSymbol;
-            cloned.typeLocation = p.typeLocation;
-            return cloned;
-        }
-        else
-        {
-            return Property{
-                shallowClone(p.type_DEPRECATED()),
-                p.deprecated,
-                p.deprecatedSuggestion,
-                p.location,
-                p.tags,
-                p.documentationSymbol,
-                p.typeLocation,
-            };
-        }
+        Property cloned = Property::create(cloneReadTy, cloneWriteTy);
+        cloned.deprecated = p.deprecated;
+        cloned.deprecatedSuggestion = p.deprecatedSuggestion;
+        cloned.location = p.location;
+        cloned.tags = p.tags;
+        cloned.documentationSymbol = p.documentationSymbol;
+        cloned.typeLocation = p.typeLocation;
+        return cloned;
     }
 
     void cloneChildren(TypeId ty)
@@ -270,7 +254,11 @@ private:
 
     void cloneChildren(ErrorType* t)
     {
-        // noop.
+        if (FFlag::LuauReduceTypeFunctionToSyntheticError)
+        {
+            if (t->synthetic)
+                t->synthetic = shallowClone(*t->synthetic);
+        }
     }
 
     void cloneChildren(BoundType* t)
@@ -284,11 +272,14 @@ private:
             t->lowerBound = shallowClone(t->lowerBound);
         if (t->upperBound)
             t->upperBound = shallowClone(t->upperBound);
+
+        if (t->primitiveType)
+            t->primitiveType = shallowClone(*t->primitiveType);
     }
 
     void cloneChildren(GenericType* t)
     {
-        // TOOD: clone upper bounds.
+        // TODO: clone upper bounds.
     }
 
     void cloneChildren(PrimitiveType* t)
@@ -363,6 +354,26 @@ private:
             t->indexer->indexType = shallowClone(t->indexer->indexType);
             t->indexer->indexResultType = shallowClone(t->indexer->indexResultType);
         }
+
+        if (FFlag::DebugLuauUserDefinedClasses && t->relation)
+        {
+            Luau::visit(
+                overloaded{
+                    [&](Obj& obj)
+                    {
+                        obj.ty = shallowClone(obj.ty);
+                    },
+                    [&](Klass& klass)
+                    {
+                        klass.ty = shallowClone(klass.ty);
+                    }
+                },
+                *t->relation
+            );
+
+            for (auto& [prop, ty] : t->privateProps)
+                ty = shallowClone(ty);
+        }
     }
 
     void cloneChildren(AnyType* t)
@@ -425,7 +436,7 @@ private:
 
     void cloneChildren(GenericTypePack* t)
     {
-        // TOOD: clone upper bounds.
+        // TODO: clone upper bounds.
     }
 
     void cloneChildren(BlockedTypePack* t)

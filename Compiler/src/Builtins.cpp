@@ -7,6 +7,10 @@
 
 #include <array>
 
+LUAU_FASTFLAGVARIABLE(LuauBufferVectorFastcalls)
+LUAU_FASTFLAGVARIABLE(LuauCompileTableBuiltinsCreateClear)
+
+
 namespace Luau
 {
 namespace Compile
@@ -22,6 +26,29 @@ Builtin getBuiltin(AstExpr* node, const DenseHashMap<AstName, Global>& globals, 
     }
     else if (AstExprIndexName* expr = node->as<AstExprIndexName>())
     {
+        if (AstExprLocal* object = expr->expr->as<AstExprLocal>())
+        {
+            const Variable* v = variables.find(object->local);
+
+            // Local that is initialized and not modified might hold the built-in library itself
+            if (v && !v->written && v->init)
+            {
+                AstExprGlobal* object = nullptr;
+
+                // Look for patterns like 'local m = math' and 'local math = math or replacement'
+                // Fastcall is used in safe env where libraries like 'math' are built-in
+                // This means that if we are still in safe env, 'math' was truthy and local was initialized to the library value
+                // If safe env is false, 'math' could be a polyfill or something else and fastcall takes the fallback, preserving the behavior
+                if (AstExprGlobal* global = v->init->as<AstExprGlobal>())
+                    object = global;
+                else if (AstExprBinary* cond = v->init->as<AstExprBinary>(); cond && cond->op == AstExprBinary::Or)
+                    object = cond->left->as<AstExprGlobal>();
+
+                if (object)
+                    return getGlobalState(globals, object->name) == Global::Default ? Builtin{object->name, expr->index} : Builtin();
+            }
+        }
+
         if (AstExprGlobal* object = expr->expr->as<AstExprGlobal>())
         {
             return getGlobalState(globals, object->name) == Global::Default ? Builtin{object->name, expr->index} : Builtin();
@@ -139,6 +166,12 @@ static int getBuiltinFunctionId(const Builtin& builtin, const CompileOptions& op
             return LBF_MATH_ROUND;
         if (builtin.method == "lerp")
             return LBF_MATH_LERP;
+        if (builtin.method == "isnan")
+            return LBF_MATH_ISNAN;
+        if (builtin.method == "isinf")
+            return LBF_MATH_ISINF;
+        if (builtin.method == "isfinite")
+            return LBF_MATH_ISFINITE;
     }
 
     if (builtin.object == "bit32")
@@ -193,6 +226,10 @@ static int getBuiltinFunctionId(const Builtin& builtin, const CompileOptions& op
             return LBF_TABLE_INSERT;
         if (builtin.method == "unpack")
             return LBF_TABLE_UNPACK;
+        if (FFlag::LuauCompileTableBuiltinsCreateClear && builtin.method == "create")
+            return LBF_TABLE_CREATE;
+        if (FFlag::LuauCompileTableBuiltinsCreateClear && builtin.method == "clear")
+            return LBF_TABLE_CLEAR;
     }
 
     if (builtin.object == "buffer")
@@ -223,6 +260,21 @@ static int getBuiltinFunctionId(const Builtin& builtin, const CompileOptions& op
             return LBF_BUFFER_READF64;
         if (builtin.method == "writef64")
             return LBF_BUFFER_WRITEF64;
+        if (FFlag::LuauBufferVectorFastcalls)
+        {
+            if (builtin.method == "readvectorf32x2")
+                return LBF_BUFFER_READVECTORF32X2;
+            if (builtin.method == "readvectorf32x3")
+                return LBF_BUFFER_READVECTORF32X3;
+            if (builtin.method == "readvectorf32x4")
+                return LBF_BUFFER_READVECTORF32X4;
+            if (builtin.method == "writevectorf32x2")
+                return LBF_BUFFER_WRITEVECTORF32X2;
+            if (builtin.method == "writevectorf32x3")
+                return LBF_BUFFER_WRITEVECTORF32X3;
+            if (builtin.method == "writevectorf32x4")
+                return LBF_BUFFER_WRITEVECTORF32X4;
+        }
     }
 
     if (builtin.object == "vector")
@@ -251,6 +303,8 @@ static int getBuiltinFunctionId(const Builtin& builtin, const CompileOptions& op
             return LBF_VECTOR_MIN;
         if (builtin.method == "max")
             return LBF_VECTOR_MAX;
+        if (builtin.method == "lerp")
+            return LBF_VECTOR_LERP;
     }
 
     if (options.vectorCtor)
@@ -488,6 +542,12 @@ BuiltinInfo getBuiltinInfo(int bfid)
     case LBF_TABLE_UNPACK:
         return {-1, -1}; // 1, 2 or 3 parameters
 
+    case LBF_TABLE_CREATE:
+        return {-1, 1}; // 1 or 2 parameters
+
+    case LBF_TABLE_CLEAR:
+        return {1, 0};
+
     case LBF_VECTOR:
         return {-1, 1}; // 3 or 4 parameters in some configurations
 
@@ -536,6 +596,16 @@ BuiltinInfo getBuiltinInfo(int bfid)
     case LBF_BUFFER_WRITEF64:
         return {3, 0, BuiltinInfo::Flag_NoneSafe};
 
+    case LBF_BUFFER_READVECTORF32X2:
+    case LBF_BUFFER_READVECTORF32X3:
+    case LBF_BUFFER_READVECTORF32X4:
+        return {2, 1, BuiltinInfo::Flag_NoneSafe};
+
+    case LBF_BUFFER_WRITEVECTORF32X2:
+    case LBF_BUFFER_WRITEVECTORF32X3:
+    case LBF_BUFFER_WRITEVECTORF32X4:
+        return {3, 0, BuiltinInfo::Flag_NoneSafe};
+
     case LBF_VECTOR_MAGNITUDE:
     case LBF_VECTOR_NORMALIZE:
         return {1, 1, BuiltinInfo::Flag_NoneSafe};
@@ -552,9 +622,17 @@ BuiltinInfo getBuiltinInfo(int bfid)
     case LBF_VECTOR_MIN:
     case LBF_VECTOR_MAX:
         return {-1, 1}; // variadic
+    case LBF_VECTOR_LERP:
+        return {3, 1, BuiltinInfo::Flag_NoneSafe};
 
     case LBF_MATH_LERP:
         return {3, 1, BuiltinInfo::Flag_NoneSafe};
+    case LBF_MATH_ISNAN:
+        return {1, 1, BuiltinInfo::Flag_NoneSafe};
+    case LBF_MATH_ISINF:
+        return {1, 1, BuiltinInfo::Flag_NoneSafe};
+    case LBF_MATH_ISFINITE:
+        return {1, 1, BuiltinInfo::Flag_NoneSafe};
     }
 
     LUAU_UNREACHABLE();

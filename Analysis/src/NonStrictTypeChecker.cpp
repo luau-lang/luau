@@ -4,67 +4,30 @@
 #include "Luau/Ast.h"
 #include "Luau/AstQuery.h"
 #include "Luau/Common.h"
-#include "Luau/Simplify.h"
-#include "Luau/Type.h"
-#include "Luau/Simplify.h"
-#include "Luau/Subtyping.h"
-#include "Luau/Normalize.h"
+#include "Luau/Def.h"
 #include "Luau/Error.h"
+#include "Luau/Normalize.h"
+#include "Luau/RecursionCounter.h"
+#include "Luau/Simplify.h"
+#include "Luau/StackPusher.h"
+#include "Luau/Subtyping.h"
 #include "Luau/TimeTrace.h"
+#include "Luau/ToString.h"
+#include "Luau/Type.h"
 #include "Luau/TypeArena.h"
 #include "Luau/TypeFunction.h"
-#include "Luau/Def.h"
-#include "Luau/ToString.h"
 #include "Luau/TypeUtils.h"
 
-#include <iostream>
 #include <iterator>
 
 LUAU_FASTFLAG(DebugLuauMagicTypes)
 
-LUAU_FASTFLAGVARIABLE(LuauNewNonStrictFixGenericTypePacks)
-LUAU_FASTFLAGVARIABLE(LuauNewNonStrictMoreUnknownSymbols)
-LUAU_FASTFLAGVARIABLE(LuauNewNonStrictNoErrorsPassingNever)
-LUAU_FASTFLAGVARIABLE(LuauNewNonStrictSuppressesDynamicRequireErrors)
+LUAU_FASTINTVARIABLE(LuauNonStrictTypeCheckerRecursionLimit, 300)
+LUAU_FASTFLAGVARIABLE(LuauAddRecursionCounterToNonStrictTypeChecker)
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 
 namespace Luau
 {
-
-/* Push a scope onto the end of a stack for the lifetime of the StackPusher instance.
- * NonStrictTypeChecker uses this to maintain knowledge about which scope encloses every
- * given AstNode.
- */
-struct StackPusher
-{
-    std::vector<NotNull<Scope>>* stack;
-    NotNull<Scope> scope;
-
-    explicit StackPusher(std::vector<NotNull<Scope>>& stack, Scope* scope)
-        : stack(&stack)
-        , scope(scope)
-    {
-        stack.push_back(NotNull{scope});
-    }
-
-    ~StackPusher()
-    {
-        if (stack)
-        {
-            LUAU_ASSERT(stack->back() == scope);
-            stack->pop_back();
-        }
-    }
-
-    StackPusher(const StackPusher&) = delete;
-    StackPusher&& operator=(const StackPusher&) = delete;
-
-    StackPusher(StackPusher&& other)
-        : stack(std::exchange(other.stack, nullptr))
-        , scope(other.scope)
-    {
-    }
-};
-
 
 struct NonStrictContext
 {
@@ -163,7 +126,6 @@ private:
 struct NonStrictTypeChecker
 {
     NotNull<BuiltinTypes> builtinTypes;
-    NotNull<Simplifier> simplifier;
     NotNull<TypeFunctionRuntime> typeFunctionRuntime;
     const NotNull<InternalErrorReporter> ice;
     NotNull<TypeArena> arena;
@@ -171,16 +133,16 @@ struct NonStrictTypeChecker
     Normalizer normalizer;
     Subtyping subtyping;
     NotNull<const DataFlowGraph> dfg;
-    DenseHashSet<TypeId> noTypeFunctionErrors{nullptr};
+    DenseHashSet<TypeId> noTypeFunctionErrors;
+    TypeFunctionAbsenceCache typeFunctionAbsenceCache;
     std::vector<NotNull<Scope>> stack;
-    DenseHashMap<TypeId, TypeId> cachedNegations{nullptr};
+    DenseHashMap<TypeId, TypeId> cachedNegations;
 
     const NotNull<TypeCheckLimits> limits;
 
     NonStrictTypeChecker(
         NotNull<TypeArena> arena,
         NotNull<BuiltinTypes> builtinTypes,
-        NotNull<Simplifier> simplifier,
         NotNull<TypeFunctionRuntime> typeFunctionRuntime,
         const NotNull<InternalErrorReporter> ice,
         NotNull<UnifierSharedState> unifierState,
@@ -189,13 +151,12 @@ struct NonStrictTypeChecker
         Module* module
     )
         : builtinTypes(builtinTypes)
-        , simplifier(simplifier)
         , typeFunctionRuntime(typeFunctionRuntime)
         , ice(ice)
         , arena(arena)
         , module(module)
         , normalizer{arena, builtinTypes, unifierState, SolverMode::New, /* cache inhabitance */ true}
-        , subtyping{builtinTypes, arena, simplifier, NotNull(&normalizer), typeFunctionRuntime, ice}
+        , subtyping{builtinTypes, arena, NotNull(&normalizer), typeFunctionRuntime, ice}
         , dfg(dfg)
         , limits(limits)
     {
@@ -208,6 +169,19 @@ struct NonStrictTypeChecker
         else
             return std::nullopt;
     }
+
+    void visitTypeArguments(const AstArray<AstTypeOrPack>& typeArguments)
+    {
+        for (const AstTypeOrPack& typeArgument : typeArguments)
+        {
+            LUAU_ASSERT(typeArgument.type || typeArgument.typePack);
+            if (typeArgument.type)
+                visit(typeArgument.type);
+            else
+                visit(typeArgument.typePack);
+        }
+    }
+
 
     TypeId flattenPack(TypePackId pack)
     {
@@ -240,8 +214,8 @@ struct NonStrictTypeChecker
         if (noTypeFunctionErrors.find(instance))
             return instance;
 
-        TypeFunctionContext context{arena, builtinTypes, stack.back(), simplifier, NotNull{&normalizer}, typeFunctionRuntime, ice, limits};
-        ErrorVec errors = reduceTypeFunctions(instance, location, NotNull{&context}, true).errors;
+        TypeFunctionContext context{arena, builtinTypes, stack.back(), NotNull{&normalizer}, typeFunctionRuntime, ice, limits, NotNull{&subtyping}};
+        ErrorVec errors = reduceTypeFunctions(instance, location, NotNull{&context}, true, &typeFunctionAbsenceCache).errors;
 
         if (errors.empty())
             noTypeFunctionErrors.insert(instance);
@@ -307,6 +281,8 @@ struct NonStrictTypeChecker
             return visit(s);
         else if (auto s = stat->as<AstStatDeclareExternType>())
             return visit(s);
+        else if (auto s = stat->as<AstStatClass>())
+            return visit(s);
         else if (auto s = stat->as<AstStatError>())
             return visit(s);
         else
@@ -318,6 +294,14 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstStatBlock* block)
     {
+        std::optional<RecursionCounter> _rc;
+        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
+        {
+            _rc.emplace(&nonStrictRecursionCount);
+            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+                return {};
+        }
+
         auto StackPusher = pushStack(block);
         NonStrictContext ctx;
 
@@ -348,24 +332,11 @@ struct NonStrictTypeChecker
         NonStrictContext condB = visit(ifStatement->condition, ValueContext::RValue);
         NonStrictContext branchContext;
 
-        if (FFlag::LuauNewNonStrictMoreUnknownSymbols)
+        NonStrictContext thenBody = visit(ifStatement->thenbody);
+        if (ifStatement->elsebody)
         {
-            NonStrictContext thenBody = visit(ifStatement->thenbody);
-            if (ifStatement->elsebody)
-            {
-                NonStrictContext elseBody = visit(ifStatement->elsebody);
-                branchContext = NonStrictContext::conjunction(builtinTypes, arena, thenBody, elseBody);
-            }
-        }
-        else
-        {
-            // If there is no else branch, don't bother generating warnings for the then branch - we can't prove there is an error
-            if (ifStatement->elsebody)
-            {
-                NonStrictContext thenBody = visit(ifStatement->thenbody);
-                NonStrictContext elseBody = visit(ifStatement->elsebody);
-                branchContext = NonStrictContext::conjunction(builtinTypes, arena, thenBody, elseBody);
-            }
+            NonStrictContext elseBody = visit(ifStatement->elsebody);
+            branchContext = NonStrictContext::conjunction(builtinTypes, arena, thenBody, elseBody);
         }
 
         return NonStrictContext::disjunction(builtinTypes, arena, condB, branchContext);
@@ -512,6 +483,100 @@ struct NonStrictTypeChecker
         return {};
     }
 
+    NonStrictContext visit(AstStatClass* declClass)
+    {
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+        bool hasPrivateProp = false;
+        bool hasConstructor = false;
+
+        for (auto prop : declClass->members)
+        {
+            Luau::visit(
+                overloaded{
+                    [&](const AstClassProperty& classProp)
+                    {
+                        visit(classProp.ty);
+
+                        if (classProp.access == AstClassAccess::Private)
+                            hasPrivateProp = true;
+                    },
+                    [&](const AstClassMethod& method)
+                    {
+                        visit(method.function);
+
+                        if (method.functionName == "__init")
+                            hasConstructor = true;
+                    }
+                },
+                prop
+            );
+        }
+
+        if (hasPrivateProp && !hasConstructor)
+            reportError(MissingConstructor{declClass->getName().value, "", true}, declClass->location);
+
+        if (declClass->super)
+        {
+            // Subtlety: The extends clause names an expression, so the type of this
+            // expression will be the class object, not the instance type that we're
+            // inheriting from.
+            const ExternType* superInstanceEtv = getClassInstanceType(lookupType(declClass->super));
+            if (!superInstanceEtv)
+                return {};
+
+            bool constructorDefined = false;
+
+            for (auto prop : declClass->members)
+            {
+                if (auto property = get_if<AstClassProperty>(&prop))
+                {
+                    // Slightly inefficient: we walk the inheritance chain for each property
+                    if (std::optional<Name> ancestor = propInInheritanceChain(superInstanceEtv, property->name.value))
+                    {
+                        reportError(
+                            IllegalClassPropertyOverride{property->name.value, Name{declClass->getName().value}, *ancestor}, property->nameLocation
+                        );
+                    }
+                }
+                else if (auto method = get_if<AstClassMethod>(&prop))
+                {
+                    if (method->functionName == "__eq" || method->functionName == "__lt" || method->functionName == "__le")
+                    {
+                        Name methodName = Name{method->functionName.value};
+                        for (const ExternType* curr = superInstanceEtv; curr; curr = get<ExternType>(follow(curr->parent)))
+                        {
+                            if (!curr->metatable)
+                                continue;
+
+                            if (const TableType* mt = get<TableType>(follow(*curr->metatable)))
+                            {
+                                if (mt->props.count(methodName) != 0)
+                                {
+                                    reportError(
+                                        IncompatibleClassMethodOverride{methodName, Name{declClass->getName().value}, Name{curr->name}},
+                                        method->nameLocation
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    else if (method->functionName == "__init")
+                        constructorDefined = true;
+                }
+            }
+
+            if (!constructorDefined)
+            {
+                if (std::optional<Name> ancestor = propInInheritanceChain(superInstanceEtv, "__init"))
+                    reportError(MissingConstructor{Name(declClass->getName().value), *ancestor, false}, declClass->location);
+            }
+        }
+
+        return {};
+    }
+
     NonStrictContext visit(AstStatError* error)
     {
         for (AstStat* stat : error->statements)
@@ -524,6 +589,14 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstExpr* expr, ValueContext context)
     {
+        std::optional<RecursionCounter> _rc;
+        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
+        {
+            _rc.emplace(&nonStrictRecursionCount);
+            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+                return {};
+        }
+
         auto pusher = pushStack(expr);
         if (auto e = expr->as<AstExprGroup>())
             return visit(e, context);
@@ -562,6 +635,8 @@ struct NonStrictTypeChecker
         else if (auto e = expr->as<AstExprInterpString>())
             return visit(e);
         else if (auto e = expr->as<AstExprError>())
+            return visit(e);
+        else if (auto e = expr->as<AstExprInstantiate>())
             return visit(e);
         else
         {
@@ -622,12 +697,10 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstExprCall* call)
     {
-        if (FFlag::LuauNewNonStrictMoreUnknownSymbols)
-        {
-            visit(call->func, ValueContext::RValue);
-            for (auto arg : call->args)
-                visit(arg, ValueContext::RValue);
-        }
+        visit(call->func, ValueContext::RValue);
+        visitTypeArguments(call->typeArguments);
+        for (auto arg : call->args)
+            visit(arg, ValueContext::RValue);
 
         NonStrictContext fresh{};
         TypeId* originalCallTy = module->astOriginalCallTypes.find(call->func);
@@ -656,8 +729,24 @@ struct NonStrictTypeChecker
             }
             arguments.insert(arguments.end(), call->args.begin(), call->args.end());
 
+            size_t argumentCount = arguments.size();
+            bool hasVariadicTail = false;
+
+            if (!arguments.empty())
+            {
+                AstExpr* last = arguments.back();
+                TypePackId* tp = module->astTypePacks.find(last);
+
+                if (tp && (last->is<AstExprCall>() || last->is<AstExprVarargs>()))
+                {
+                    auto [head, tail] = flatten(*tp);
+                    argumentCount = arguments.size() - 1 + head.size();
+                    hasVariadicTail = tail.has_value();
+                }
+            }
+
             std::vector<TypeId> argTypes;
-            argTypes.reserve(arguments.size());
+            argTypes.reserve(argumentCount);
 
             // Move all the types over from the argument typepack for `fn`
             TypePackIterator curr = begin(fn->argTypes);
@@ -670,7 +759,7 @@ struct NonStrictTypeChecker
             {
                 if (const VariadicTypePack* vtp = get<VariadicTypePack>(follow(*argTail)))
                 {
-                    while (argTypes.size() < arguments.size())
+                    while (argTypes.size() < argumentCount)
                     {
                         argTypes.push_back(vtp->ty);
                     }
@@ -678,14 +767,14 @@ struct NonStrictTypeChecker
             }
 
             std::string functionName = getFunctionNameAsString(*call->func).value_or("");
-            if (arguments.size() > argTypes.size())
+            if (argumentCount > argTypes.size())
             {
                 // We are passing more arguments than we expect, so we should error
-                reportError(CheckedFunctionIncorrectArgs{std::move(functionName), argTypes.size(), arguments.size()}, call->location);
+                reportError(CheckedFunctionIncorrectArgs{std::move(functionName), argTypes.size(), argumentCount}, call->location);
                 return fresh;
             }
 
-            for (size_t i = 0; i < arguments.size(); i++)
+            for (size_t i = 0; i < arguments.size() && i < argumentCount; i++)
             {
                 // For example, if the arg is "hi"
                 // The actual arg type is string
@@ -711,32 +800,26 @@ struct NonStrictTypeChecker
             }
 
             // Populate the context and now iterate through each of the arguments to the call to find out if we satisfy the types
+            NotNull<Scope> scope{findInnermostScope(call->location)};
             for (size_t i = 0; i < arguments.size(); i++)
             {
                 AstExpr* arg = arguments[i];
-                if (auto runTimeFailureType = willRunTimeError(arg, fresh))
+                if (auto runTimeFailureType = willRunTimeError(arg, fresh, scope))
                 {
-                    if (FFlag::LuauNewNonStrictNoErrorsPassingNever)
-                    {
-                        if (!get<NeverType>(follow(*runTimeFailureType)))
-                            reportError(CheckedFunctionCallError{argTypes[i], *runTimeFailureType, functionName, i}, arg->location);
-                    }
-                    else
-                        reportError(CheckedFunctionCallError{argTypes[i], *runTimeFailureType, functionName, i}, arg->location);
+                    reportError(CheckedFunctionCallError{argTypes[i], *runTimeFailureType, functionName, i}, arg->location);
                 }
             }
-
-            if (arguments.size() < argTypes.size())
+            if (argumentCount < argTypes.size() && !hasVariadicTail)
             {
                 // We are passing fewer arguments than we expect
                 // so we need to ensure that the rest of the args are optional.
                 bool remainingArgsOptional = true;
-                for (size_t i = arguments.size(); i < argTypes.size(); i++)
+                for (size_t i = argumentCount; i < argTypes.size(); i++)
                     remainingArgsOptional = remainingArgsOptional && isOptional(argTypes[i]);
 
                 if (!remainingArgsOptional)
                 {
-                    reportError(CheckedFunctionIncorrectArgs{std::move(functionName), argTypes.size(), arguments.size()}, call->location);
+                    reportError(CheckedFunctionIncorrectArgs{std::move(functionName), argTypes.size(), argumentCount}, call->location);
                     return fresh;
                 }
             }
@@ -763,9 +846,10 @@ struct NonStrictTypeChecker
         // TODO: should a function being used as an expression generate a context without the arguments?
         auto pusher = pushStack(exprFn);
         NonStrictContext remainder = visit(exprFn->body);
+        auto scope = pusher ? pusher->scope : NotNull{module->getModuleScope().get()};
         for (AstLocal* local : exprFn->args)
         {
-            if (std::optional<TypeId> ty = willRunTimeErrorFunctionDefinition(local, remainder))
+            if (std::optional<TypeId> ty = willRunTimeErrorFunctionDefinition(local, scope, remainder))
             {
                 const char* debugname = exprFn->debugname.value;
                 reportError(NonStrictFunctionDefinitionError{debugname ? debugname : "", local->name.value, *ty}, local->location);
@@ -774,7 +858,6 @@ struct NonStrictTypeChecker
 
             visit(local->annotation);
         }
-
         visitGenerics(exprFn->generics, exprFn->genericPacks);
 
         visit(exprFn->returnAnnotation);
@@ -787,6 +870,14 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstExprTable* table)
     {
+        std::optional<RecursionCounter> _rc;
+        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
+        {
+            _rc.emplace(&nonStrictRecursionCount);
+            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+                return {};
+        }
+
         for (auto [_, key, value] : table->items)
         {
             if (key)
@@ -838,6 +929,13 @@ struct NonStrictTypeChecker
             visit(expr, ValueContext::RValue);
 
         return {};
+    }
+
+    NonStrictContext visit(AstExprInstantiate* instantiate)
+    {
+        visitTypeArguments(instantiate->typeArguments);
+
+        return visit(instantiate->expr, ValueContext::RValue);
     }
 
     void visit(AstType* ty)
@@ -895,6 +993,13 @@ struct NonStrictTypeChecker
 
         if (alias.has_value())
         {
+            // Generic defaults should be resolved before the corresponding type parameter is added to the alias scope.
+            // At this point however, the parameter is present in the scope because of how `ConstraintGenerator` is set up.
+            // As a result, we can't use `scope->lookupType` to check for the existence of the type, because it will find
+            // the parameter incorrectly, and thus accept a self-referece as a default value.
+            if (!ty->prefix && module->astTypeReferenceLookupFailures.contains(ty))
+                return reportError(UnknownSymbol{ty->name.value, UnknownSymbol::Context::Type}, ty->location);
+
             size_t typesRequired = alias->typeParams.size();
             size_t packsRequired = alias->typePackParams.size();
 
@@ -1095,48 +1200,33 @@ struct NonStrictTypeChecker
         Scope* scope = findInnermostScope(tp->location);
         LUAU_ASSERT(scope);
 
-        if (FFlag::LuauNewNonStrictFixGenericTypePacks)
+        if (std::optional<TypePackId> alias = scope->lookupPack(tp->genericName.value))
         {
-            if (std::optional<TypePackId> alias = scope->lookupPack(tp->genericName.value))
-                return;
+            // Generic defaults should be resolved before the corresponding type parameter is added to the alias scope.
+            // At this point however, the parameter is present in the scope because of how `ConstraintGenerator` is set up.
+            // As a result, we can't use `scope->lookupPack` to check for the existence of the type pack, because it will find
+            // the parameter incorrectly, and thus accept a self-referece as a default value.
+            if (module->astTypePackReferenceLookupFailures.contains(tp))
+                return reportError(UnknownSymbol{tp->genericName.value, UnknownSymbol::Context::Type}, tp->location);
 
-            if (scope->lookupType(tp->genericName.value))
-                return reportError(
-                    SwappedGenericTypeParameter{
-                        tp->genericName.value,
-                        SwappedGenericTypeParameter::Kind::Pack,
-                    },
-                    tp->location
-                );
+            return;
+        }
 
-            reportError(UnknownSymbol{tp->genericName.value, UnknownSymbol::Context::Type}, tp->location);
-        }
-        else
-        {
-            std::optional<TypePackId> alias = scope->lookupPack(tp->genericName.value);
-            if (!alias.has_value())
-            {
-                if (scope->lookupType(tp->genericName.value))
-                {
-                    reportError(
-                        SwappedGenericTypeParameter{
-                            tp->genericName.value,
-                            SwappedGenericTypeParameter::Kind::Pack,
-                        },
-                        tp->location
-                    );
-                }
-            }
-            else
-            {
-                reportError(UnknownSymbol{tp->genericName.value, UnknownSymbol::Context::Type}, tp->location);
-            }
-        }
+        if (scope->lookupType(tp->genericName.value))
+            return reportError(
+                SwappedGenericTypeParameter{
+                    tp->genericName.value,
+                    SwappedGenericTypeParameter::Kind::Pack,
+                },
+                tp->location
+            );
+
+        reportError(UnknownSymbol{tp->genericName.value, UnknownSymbol::Context::Type}, tp->location);
     }
 
     void visitGenerics(AstArray<AstGenericType*> generics, AstArray<AstGenericTypePack*> genericPacks)
     {
-        DenseHashSet<AstName> seen{AstName{}};
+        DenseHashSet<AstName> seen;
 
         for (const auto* g : generics)
         {
@@ -1197,10 +1287,8 @@ struct NonStrictTypeChecker
         // TODO: weave in logger here?
     }
 
-    // If this fragment of the ast will run time error, return the type that causes this
-    std::optional<TypeId> willRunTimeError(AstExpr* fragment, const NonStrictContext& context)
+    std::optional<TypeId> willRunTimeError(AstExpr* fragment, const NonStrictContext& context, NotNull<Scope> scope)
     {
-        NotNull<Scope> scope{Luau::findScopeAtPosition(*module, fragment->location.end).get()};
         DefId def = dfg->getDef(fragment);
         std::vector<DefId> defs;
         collectOperands(def, &defs);
@@ -1210,10 +1298,15 @@ struct NonStrictTypeChecker
             {
 
                 TypeId actualType = lookupType(fragment);
+                if (shouldSkipRuntimeErrorTesting(actualType))
+                    continue;
                 SubtypingResult r = subtyping.isSubtype(actualType, *contextTy, scope);
                 if (r.normalizationTooComplex)
                     reportError(NormalizationTooComplex{}, fragment->location);
-                if (r.isSubtype)
+                // If this subtype test passed and we did not see an error
+                // suppressing bit, then return this as the type that will
+                // error at runtime.
+                if (r.isSubtype && !r.isErrorSuppressing)
                     return {actualType};
             }
         }
@@ -1221,9 +1314,8 @@ struct NonStrictTypeChecker
         return {};
     }
 
-    std::optional<TypeId> willRunTimeErrorFunctionDefinition(AstLocal* fragment, const NonStrictContext& context)
+    std::optional<TypeId> willRunTimeErrorFunctionDefinition(AstLocal* fragment, NotNull<Scope> scope, const NonStrictContext& context)
     {
-        NotNull<Scope> scope{Luau::findScopeAtPosition(*module, fragment->location.end).get()};
         DefId def = dfg->getDef(fragment);
         std::vector<DefId> defs;
         collectOperands(def, &defs);
@@ -1244,6 +1336,8 @@ struct NonStrictTypeChecker
     }
 
 private:
+    int nonStrictRecursionCount = 0;
+
     TypeId getOrCreateNegation(TypeId baseType)
     {
         TypeId& cachedResult = cachedNegations[baseType];
@@ -1251,11 +1345,16 @@ private:
             cachedResult = arena->addType(NegationType{baseType});
         return cachedResult;
     }
+
+    bool shouldSkipRuntimeErrorTesting(TypeId test)
+    {
+        TypeId t = follow(test);
+        return is<NeverType, TypeFunctionInstanceType>(t);
+    }
 };
 
 void checkNonStrict(
     NotNull<BuiltinTypes> builtinTypes,
-    NotNull<Simplifier> simplifier,
     NotNull<TypeFunctionRuntime> typeFunctionRuntime,
     NotNull<InternalErrorReporter> ice,
     NotNull<UnifierSharedState> unifierState,
@@ -1267,27 +1366,22 @@ void checkNonStrict(
 {
     LUAU_TIMETRACE_SCOPE("checkNonStrict", "Typechecking");
 
-    NonStrictTypeChecker typeChecker{
-        NotNull{&module->internalTypes}, builtinTypes, simplifier, typeFunctionRuntime, ice, unifierState, dfg, limits, module
-    };
+    NonStrictTypeChecker typeChecker{NotNull{module->internalTypes.get()}, builtinTypes, typeFunctionRuntime, ice, unifierState, dfg, limits, module};
     typeChecker.visit(sourceModule.root);
     unfreeze(module->interfaceTypes);
     copyErrors(module->errors, module->interfaceTypes, builtinTypes);
 
-    if (FFlag::LuauNewNonStrictSuppressesDynamicRequireErrors)
-    {
-        module->errors.erase(
-            std::remove_if(
-                module->errors.begin(),
-                module->errors.end(),
-                [](auto err)
-                {
-                    return get<UnknownRequire>(err) != nullptr;
-                }
-            ),
-            module->errors.end()
-        );
-    }
+    module->errors.erase(
+        std::remove_if(
+            module->errors.begin(),
+            module->errors.end(),
+            [](auto err)
+            {
+                return get<UnknownRequire>(err) != nullptr;
+            }
+        ),
+        module->errors.end()
+    );
 
     freeze(module->interfaceTypes);
 }

@@ -14,10 +14,8 @@
 
 using namespace Luau;
 
-LUAU_FASTFLAG(LuauSolverV2)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
+LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(DebugLuauForbidInternalTypes)
-LUAU_FASTFLAG(LuauAvoidGenericsLeakingDuringFunctionCallCheck)
 
 TEST_SUITE_BEGIN("Generalization");
 
@@ -29,10 +27,10 @@ struct GeneralizationFixture
     ScopePtr scope = std::make_shared<Scope>(globalScope);
     ToStringOptions opts;
 
-    DenseHashSet<TypeId> generalizedTypes_{nullptr};
+    DenseHashSet<TypeId> generalizedTypes_;
     NotNull<DenseHashSet<TypeId>> generalizedTypes{&generalizedTypes_};
 
-    ScopedFastFlag sff{FFlag::LuauSolverV2, true};
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     std::pair<TypeId, FreeType*> freshType()
     {
@@ -125,61 +123,6 @@ TEST_CASE_FIXTURE(GeneralizationFixture, "dont_traverse_into_class_types_when_ge
     CHECK(is<FreeType>(*genPropTy));
 }
 
-TEST_CASE_FIXTURE(GeneralizationFixture, "cache_fully_generalized_types")
-{
-    CHECK(generalizedTypes->empty());
-
-    TypeId tinyTable = arena.addType(
-        TableType{TableType::Props{{"one", builtinTypes.numberType}, {"two", builtinTypes.stringType}}, std::nullopt, TypeLevel{}, TableState::Sealed}
-    );
-
-    generalize(tinyTable);
-
-    CHECK(generalizedTypes->contains(tinyTable));
-    CHECK(generalizedTypes->contains(builtinTypes.numberType));
-    CHECK(generalizedTypes->contains(builtinTypes.stringType));
-}
-
-TEST_CASE_FIXTURE(GeneralizationFixture, "dont_cache_types_that_arent_done_yet")
-{
-    TypeId freeTy = arena.addType(FreeType{NotNull{globalScope.get()}, builtinTypes.neverType, builtinTypes.stringType});
-
-    TypeId fnTy = arena.addType(FunctionType{builtinTypes.emptyTypePack, arena.addTypePack(TypePack{{builtinTypes.numberType}})});
-
-    TypeId tableTy = arena.addType(
-        TableType{TableType::Props{{"one", builtinTypes.numberType}, {"two", freeTy}, {"three", fnTy}}, std::nullopt, TypeLevel{}, TableState::Sealed}
-    );
-
-    generalize(tableTy);
-
-    CHECK(generalizedTypes->contains(fnTy));
-    CHECK(generalizedTypes->contains(builtinTypes.numberType));
-    CHECK(generalizedTypes->contains(builtinTypes.neverType));
-    CHECK(generalizedTypes->contains(builtinTypes.stringType));
-    CHECK(!generalizedTypes->contains(freeTy));
-    CHECK(!generalizedTypes->contains(tableTy));
-}
-
-TEST_CASE_FIXTURE(GeneralizationFixture, "functions_containing_cyclic_tables_can_be_cached")
-{
-    TypeId selfTy = arena.addType(BlockedType{});
-
-    TypeId methodTy = arena.addType(FunctionType{
-        arena.addTypePack({selfTy}),
-        arena.addTypePack({builtinTypes.numberType}),
-    });
-
-    asMutable(selfTy)->ty.emplace<TableType>(
-        TableType::Props{{"count", builtinTypes.numberType}, {"method", methodTy}}, std::nullopt, TypeLevel{}, TableState::Sealed
-    );
-
-    generalize(methodTy);
-
-    CHECK(generalizedTypes->contains(methodTy));
-    CHECK(generalizedTypes->contains(selfTy));
-    CHECK(generalizedTypes->contains(builtinTypes.numberType));
-}
-
 TEST_CASE_FIXTURE(GeneralizationFixture, "union_type_traversal_doesnt_crash")
 {
     // t1 where t1 = ('h <: (t1 <: 'i)) | ('j <: (t1 <: 'i))
@@ -222,13 +165,11 @@ TEST_CASE_FIXTURE(GeneralizationFixture, "('a) -> 'a")
 
     generalize(fnTy);
 
-    CHECK("<a>(a) -> a" == toString(fnTy));
+    CHECK("<T>(T) -> T" == toString(fnTy));
 }
 
 TEST_CASE_FIXTURE(GeneralizationFixture, "(t1, (t1 <: 'b)) -> () where t1 = ('a <: (t1 <: 'b) & {number} & {number})")
 {
-    ScopedFastFlag sff{FFlag::LuauEagerGeneralization4, true};
-
     TableType tt;
     tt.indexer = TableIndexer{builtinTypes.numberType, builtinTypes.numberType};
     TypeId numberArray = arena.addType(TableType{tt});
@@ -243,7 +184,7 @@ TEST_CASE_FIXTURE(GeneralizationFixture, "(t1, (t1 <: 'b)) -> () where t1 = ('a 
 
     generalize(functionTy);
 
-    CHECK("(unknown & {number}, unknown) -> ()" == toString(functionTy));
+    CHECK("({number}, unknown) -> ()" == toString(functionTy));
 }
 
 TEST_CASE_FIXTURE(GeneralizationFixture, "(('a <: number | string)) -> string?")
@@ -261,8 +202,6 @@ TEST_CASE_FIXTURE(GeneralizationFixture, "(('a <: number | string)) -> string?")
 
 TEST_CASE_FIXTURE(GeneralizationFixture, "(('a <: {'b})) -> ()")
 {
-    ScopedFastFlag sff{FFlag::LuauEagerGeneralization4, true};
-
     auto [aTy, aFree] = freshType();
     auto [bTy, bFree] = freshType();
 
@@ -277,7 +216,7 @@ TEST_CASE_FIXTURE(GeneralizationFixture, "(('a <: {'b})) -> ()")
 
     // The free type 'b is not replace with unknown because it appears in an
     // invariant context.
-    CHECK("<a>({a}) -> ()" == toString(functionTy));
+    CHECK("<T>({T}) -> ()" == toString(functionTy));
 }
 
 TEST_CASE_FIXTURE(GeneralizationFixture, "(('b <: {t1}), ('a <: t1)) -> t1 where t1 = (('a <: t1) <: 'c)")
@@ -298,7 +237,7 @@ TEST_CASE_FIXTURE(GeneralizationFixture, "(('b <: {t1}), ('a <: t1)) -> t1 where
 
     generalize(functionTy);
 
-    CHECK("<a>({a}, a) -> a" == toString(functionTy));
+    CHECK("<T>({T}, T) -> T" == toString(functionTy));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generalization_traversal_should_re_traverse_unions_if_they_change_type")
@@ -376,10 +315,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "generalization_should_not_leak_free_type")
 
 TEST_CASE_FIXTURE(Fixture, "generics_dont_leak_into_callback")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauAvoidGenericsLeakingDuringFunctionCallCheck, true},
-    };
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     LUAU_REQUIRE_NO_ERRORS(check(R"(
         local func: <T>(T, (T) -> ()) -> () = nil :: any
@@ -398,41 +334,39 @@ TEST_CASE_FIXTURE(Fixture, "generics_dont_leak_into_callback")
 
 TEST_CASE_FIXTURE(Fixture, "generics_dont_leak_into_callback_2")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauAvoidGenericsLeakingDuringFunctionCallCheck, true},
-    };
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
-    // FIXME: CLI-156389: this is clearly wrong, but also predates this PR.
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
-        local func: <T>(T, (T) -> ()) -> () = nil :: any
-        local foobar: (number) -> () = nil :: any
-        func({}, function(obj)
-            foobar(obj)
-        end)
-    )"));
+    CheckResult result = check(R"(
+local func: <T>(T, (T) -> ()) -> () = nil :: any
+local foobar: (number) -> () = nil :: any
+func({}, function(obj)
+    foobar(obj)
+end)
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    auto err = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(err);
+    CHECK_EQ("number", toString(err->wantedType));
+    CHECK_EQ("{  }", toString(err->givenType));
 }
 
 TEST_CASE_FIXTURE(Fixture, "generic_argument_with_singleton_oss_1808")
 {
-    ScopedFastFlag _{FFlag::LuauAvoidGenericsLeakingDuringFunctionCallCheck, true};
     // All we care about here is that this has no errors, and we correctly
     // infer that the `false` literal should be typed as `false`.
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
+    CheckResult result = check(R"(
         local function test<T>(value: false | (T) -> T)
             return value
         end
         test(false)
-    )"));
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "avoid_cross_module_mutation_in_bidirectional_inference")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauAvoidGenericsLeakingDuringFunctionCallCheck, true},
-        {FFlag::LuauEagerGeneralization4, true},
-    };
-
     fileResolver.source["Module/ListFns"] = R"(
         local mod = {}
         function mod.findWhere(list, predicate): number?
@@ -455,12 +389,158 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "avoid_cross_module_mutation_in_bidirectional
     )";
 
     CheckResult result = getFrontend().check("Module/ListFns");
+
     auto modListFns = getFrontend().moduleResolver.getModule("Module/ListFns");
     freeze(modListFns->interfaceTypes);
-    freeze(modListFns->internalTypes);
+    freeze(*modListFns->internalTypes);
     LUAU_REQUIRE_NO_ERRORS(result);
     CheckResult result2 = getFrontend().check("Module/B");
     LUAU_REQUIRE_NO_ERRORS(result);
 }
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "generalization_fuzzer_crash")
+{
+    LUAU_REQUIRE_ERRORS(check(R"(
+        type function t0<A>(l0,...):""
+        type t0 = any
+        do
+        _()
+        _ = {_=...,}
+        _ = {_=rawget({_=_,l0,},_,- _),}
+        end
+        end
+    )"));
+}
+
+
+TEST_CASE_FIXTURE(GeneralizationFixture, "collapse_two_type_direct_cycle")
+{
+    auto [t1, ft1] = freshType();
+    auto [t2, ft2] = freshType();
+
+    // t1.upper = t2, t2.lower = t1 -- direct 2-cycle
+    ft1->upperBound = t2;
+    ft2->lowerBound = t1;
+
+    TypeId functionTy = arena.addType(FunctionType{arena.addTypePack({t1}), arena.addTypePack({t2})});
+
+    generalize(functionTy);
+
+    // Both should resolve to the same generic
+    CHECK(follow(t1) == follow(t2));
+}
+
+TEST_CASE_FIXTURE(GeneralizationFixture, "collapse_cycle_with_external_bound")
+{
+    auto [t1, ft1] = freshType();
+    auto [t2, ft2] = freshType();
+
+    // t1.upper = t2, t2.lower = t1, t1.lower = number
+    // After cycle collapse, the representative should generalize to number.
+    ft1->upperBound = t2;
+    ft1->lowerBound = builtinTypes.numberType;
+    ft2->lowerBound = t1;
+
+    TypeId functionTy = arena.addType(FunctionType{builtinTypes.emptyTypePack, arena.addTypePack({t1})});
+
+    generalize(functionTy);
+
+    CHECK("number" == toString(follow(t1)));
+    CHECK("number" == toString(follow(t2)));
+}
+
+TEST_CASE_FIXTURE(GeneralizationFixture, "collapse_cycle_with_external_bound_in_union")
+{
+    auto [t1, ft1] = freshType();
+    auto [t2, ft2] = freshType();
+
+    // t1.upper = t2, t2.lower = t1, t1.lower = number | t2
+    // This is the pattern from the table.insert/table.unpack interaction.
+    ft1->upperBound = t2;
+    ft1->lowerBound = arena.addType(UnionType{{builtinTypes.numberType, t2}});
+    ft2->lowerBound = t1;
+    ft2->upperBound = t1;
+
+    TypeId functionTy = arena.addType(FunctionType{builtinTypes.emptyTypePack, arena.addTypePack({t1})});
+
+    generalize(functionTy);
+
+    CHECK("number" == toString(follow(t1)));
+    CHECK("number" == toString(follow(t2)));
+}
+
+TEST_CASE_FIXTURE(GeneralizationFixture, "no_spurious_cycle_through_intersection")
+{
+    TableType tt;
+    tt.indexer = TableIndexer{builtinTypes.numberType, builtinTypes.numberType};
+    TypeId numberArray = arena.addType(TableType{tt});
+
+    auto [t1, ft1] = freshType();
+    auto [t2, ft2] = freshType();
+
+    // t1.upper = t2 & {number} (intersection containing t2 -- NOT a direct bound)
+    // t2.lower = t1 (direct)
+    // These should NOT form a cycle because t1's bound is an intersection, not t2 directly.
+    ft1->upperBound = arena.addType(IntersectionType{{t2, numberArray}});
+    ft2->lowerBound = t1;
+
+    TypeId functionTy = arena.addType(FunctionType{arena.addTypePack({t1, t2}), builtinTypes.emptyTypePack});
+
+    generalize(functionTy);
+
+    // t1 and t2 should remain distinct (not collapsed into one)
+    CHECK(toString(follow(t1)) != toString(follow(t2)));
+}
+
+TEST_CASE_FIXTURE(GeneralizationFixture, "searching_for_free_types_does_not_use_the_native_stack")
+{
+    ScopedFastInt limit{FInt::LuauVisitRecursionLimit, 10};
+
+    std::vector<TypeId> types;
+    types.reserve(100);
+    for (size_t i = 0; i < 100; ++i)
+        types.emplace_back(freshType().first);
+
+    for (size_t i = 1; i < types.size(); ++i)
+        getMutable<FreeType>(types[i - 1])->upperBound = types[i];
+
+    REQUIRE(generalize(types.front()));
+    CHECK(follow(types.front()) == builtinTypes.unknownType);
+}
+
+TEST_CASE_FIXTURE(Fixture, "mixed_polarity_is_recovered")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        local function identity<T>(x: T)
+            return x
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    auto ty = requireType("identity");
+    auto ftv = get<FunctionType>(ty);
+    REQUIRE(ftv);
+    REQUIRE(ftv->generics.size() == 1);
+    auto generic = get<GenericType>(follow(*ftv->generics.begin()));
+    REQUIRE(generic);
+    CHECK(generic->polarity == Polarity::Mixed);
+}
+
+TEST_CASE_FIXTURE(Fixture, "respect_useless_user_authored_generics")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        local function getitem<T>(tbl: { read item: T })
+            local _ = tbl.item
+        end
+    )"));
+
+    CHECK_EQ("<T>({ read item: T }) -> ()", toString(requireType("getitem")));
+}
+
 
 TEST_SUITE_END();

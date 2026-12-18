@@ -4,6 +4,7 @@
 
 #include "lua.h"
 #include "lcommon.h"
+#include "lbytecode.h"
 
 /*
 ** Union of all collectible objects
@@ -49,6 +50,18 @@ typedef struct lua_TValue
     int tt;
 } TValue;
 
+#if LUA_VECTOR_SIZE == 4
+#define condvector4(vec4expr, vec3expr) vec4expr
+#else
+#define condvector4(vec4expr, vec3expr) vec3expr
+#endif
+
+#if LUA_VECTOR_DOUBLE == 1
+#define condvectordouble(vecdoubleexpr, vecfloatexpr) vecdoubleexpr
+#else
+#define condvectordouble(vecdoubleexpr, vecfloatexpr) vecfloatexpr
+#endif
+
 // Macros to test type
 #define ttisnil(o) (ttype(o) == LUA_TNIL)
 #define ttisnumber(o) (ttype(o) == LUA_TNUMBER)
@@ -62,13 +75,15 @@ typedef struct lua_TValue
 #define ttislightuserdata(o) (ttype(o) == LUA_TLIGHTUSERDATA)
 #define ttisvector(o) (ttype(o) == LUA_TVECTOR)
 #define ttisupval(o) (ttype(o) == LUA_TUPVAL)
+#define ttisclass(o) (ttype(o) == LUA_TCLASS)
+#define ttisobject(o) (ttype(o) == LUA_TOBJECT)
 
 // Macros to access values
 #define ttype(o) ((o)->tt)
 #define gcvalue(o) check_exp(iscollectable(o), (o)->value.gc)
 #define pvalue(o) check_exp(ttislightuserdata(o), (o)->value.p)
 #define nvalue(o) check_exp(ttisnumber(o), (o)->value.n)
-#define vvalue(o) check_exp(ttisvector(o), (o)->value.v)
+#define vvalue(o) check_exp(ttisvector(o), condvectordouble((o)->value.gc->vec.v, (o)->value.v))
 #define tsvalue(o) check_exp(ttisstring(o), &(o)->value.gc->ts)
 #define uvalue(o) check_exp(ttisuserdata(o), &(o)->value.gc->u)
 #define clvalue(o) check_exp(ttisfunction(o), &(o)->value.gc->cl)
@@ -77,6 +92,8 @@ typedef struct lua_TValue
 #define thvalue(o) check_exp(ttisthread(o), &(o)->value.gc->th)
 #define bufvalue(o) check_exp(ttisbuffer(o), &(o)->value.gc->buf)
 #define upvalue(o) check_exp(ttisupval(o), &(o)->value.gc->uv)
+#define classvalue(o) check_exp(ttisclass(o), &(o)->value.gc->lclass)
+#define objectvalue(o) check_exp(ttisobject(o), &(o)->value.gc->lobject)
 
 #define l_isfalse(o) (ttisnil(o) || (ttisboolean(o) && bvalue(o) == 0))
 
@@ -102,25 +119,24 @@ typedef struct lua_TValue
         i_o->tt = LUA_TNUMBER; \
     }
 
-#if LUA_VECTOR_SIZE == 4
-#define setvvalue(obj, x, y, z, w) \
+#if LUA_VECTOR_DOUBLE == 1
+#define setvvalue(L, obj, x, y, z, w) \
     { \
         TValue* i_o = (obj); \
-        float* i_v = i_o->value.v; \
-        i_v[0] = (x); \
-        i_v[1] = (y); \
-        i_v[2] = (z); \
-        i_v[3] = (w); \
+        LuauVector* i_vec = luaM_newvector((L), double(x), double(y), double(z), condvector4(double(w), 0)); \
+        i_o->value.gc = cast_to(GCObject*, i_vec); \
         i_o->tt = LUA_TVECTOR; \
+        checkliveness((L)->global, i_o); \
     }
 #else
-#define setvvalue(obj, x, y, z, w) \
+#define setvvalue(L, obj, x, y, z, w) \
     { \
         TValue* i_o = (obj); \
         float* i_v = i_o->value.v; \
-        i_v[0] = (x); \
-        i_v[1] = (y); \
-        i_v[2] = (z); \
+        i_v[0] = float(x); \
+        i_v[1] = float(y); \
+        i_v[2] = float(z); \
+        condvector4(i_v[3] = float(w), (void)(w)); \
         i_o->tt = LUA_TVECTOR; \
     }
 #endif
@@ -212,6 +228,23 @@ typedef struct lua_TValue
         checkliveness(L->global, o1); \
     }
 
+#define setclassvalue(L, obj, x) \
+    { \
+        TValue* i_o = (obj); \
+        i_o->value.gc = cast_to(GCObject*, (x)); \
+        i_o->tt = LUA_TCLASS; \
+        checkliveness(L->global, i_o); \
+    }
+
+
+#define setobjectvalue(L, obj, x) \
+    { \
+        TValue* i_o = (obj); \
+        i_o->value.gc = cast_to(GCObject*, (x)); \
+        i_o->tt = LUA_TOBJECT; \
+        checkliveness(L->global, i_o); \
+    }
+
 /*
 ** different types of sets, according to destination
 */
@@ -224,10 +257,19 @@ typedef struct lua_TValue
 #define setobj2t setobj
 // to new object (no barrier)
 #define setobj2n setobj
+// to class instance or static member (needs barrier)
+#define setobj2class setobj
 
 #define setttype(obj, tt) (ttype(obj) = (tt))
 
 #define iscollectable(o) (ttype(o) >= LUA_TSTRING)
+
+// wrapper for returning userdata properties directly
+struct DirectFieldResult
+{
+    lua_State* L;
+    TValue* slot;
+};
 
 typedef TValue* StkId; // index to stack elements
 
@@ -250,7 +292,6 @@ typedef struct TString
 
     char data[1]; // string data is allocated right after the header
 } TString;
-
 
 #define getstr(ts) (ts)->data
 #define svalue(o) getstr(tsvalue(o))
@@ -279,6 +320,55 @@ typedef struct LuauBuffer
     alignas(8) char data[1];
 } Buffer;
 
+typedef struct LuauVector
+{
+    CommonHeader;
+    // 1 byte padding
+
+    LUA_VECTOR_TYPE v[LUA_VECTOR_SIZE];
+} LuauVector;
+
+enum FeedbackVectorSlotKind
+{
+    CALL_TARGET,
+    CONSTRUCT,
+};
+
+enum LuauClassConstructMatch
+{
+    LCM_MISMATCH,
+    LCM_MATCH,
+    LCM_MATCH_ZEROED,
+};
+
+struct FeedbackVectorSlot
+{
+    FeedbackVectorSlotKind kind;
+
+    union
+    {
+        struct
+        {
+            uint32_t pc;
+            uint32_t proto;
+            uint32_t hits;
+        } call_target;
+
+        struct
+        {
+            uint32_t shape;
+            uint32_t classid;
+            LuauClassConstructMatch match;
+        } construct;
+    };
+};
+
+enum ProtoExecFlag
+{
+    PEF_EXECLOCKED = 1 << 0,  // function will no longer be examined by custom execution
+    PEF_DEBUGLOCKED = 1 << 1, // bytecode can have breakpoints in it
+};
+
 /*
 ** Function Prototypes
 */
@@ -287,13 +377,11 @@ typedef struct Proto
 {
     CommonHeader;
 
-
     uint8_t nups; // number of upvalues
     uint8_t numparams;
     uint8_t is_vararg;
     uint8_t maxstacksize;
     uint8_t flags;
-
 
     TValue* k;              // constants used by the function
     Instruction* code;      // function bytecode
@@ -303,6 +391,8 @@ typedef struct Proto
     void* execdata;
     uintptr_t exectarget;
 
+    uint32_t execcount;
+    uint8_t execflags;
 
     uint8_t* lineinfo;      // for each instruction, line number as a delta from baseline
     int* abslineinfo;       // baseline line info, one entry for each 1<<linegaplog2 instructions; allocated after lineinfo
@@ -319,7 +409,6 @@ typedef struct Proto
 
     GCObject* gclist;
 
-
     int sizecode;
     int sizep;
     int sizelocvars;
@@ -330,8 +419,44 @@ typedef struct Proto
     int linedefined;
     int bytecodeid;
     int sizetypeinfo;
+
+    FeedbackVectorSlot* feedbackvec;
+    uint32_t feedbackvecsize;
+    uint32_t funid;
+    Proto* optimized;
+    Proto* deoptimized;
+    uint64_t cost;
+
+    // Set while the proto is a lazy-load stub (luau_loadlazy)
+    struct LuauLazyChunk* lazychunk;
 } Proto;
 // clang-format on
+
+static const uint32_t userdataTypeLimit = LBC_TYPE_TAGGED_USERDATA_END - LBC_TYPE_TAGGED_USERDATA_BASE;
+
+// The bytecode of a luau_loadlazy chunk, shared by all of its stubs
+typedef struct LuauLazyChunk
+{
+    const char* data;
+    size_t size;
+    void* owner;
+    void (*release)(void* owner);
+
+    uint32_t refs; // the load, every stub and every build in progress
+
+    struct LuaTable* envt;
+    struct LuaTable* importenv;
+
+    uint8_t memcat;
+    uint8_t version;
+    uint8_t typesversion;
+    uint8_t userdataRemapping[userdataTypeLimit];
+
+    uint32_t* stringOffsets; // offset of each string's length
+    uint32_t stringCount;
+    uint32_t* protoOffsets; // offset of each function's maxstacksize byte
+    uint32_t protoCount;
+} LuauLazyChunk;
 
 typedef struct LocVar
 {
@@ -392,7 +517,7 @@ typedef struct Closure
         {
             lua_CFunction f;
             lua_Continuation cont;
-            const char* debugname;
+            TString* debugname;
             TValue upvals[1];
         } c;
 
@@ -452,12 +577,11 @@ typedef struct LuaTable
 {
     CommonHeader;
 
-
     uint8_t tmcache;    // 1<<p means tagmethod(p) is not present
-    uint8_t readonly;   // sandboxing feature to prohibit writes to table
+    uint8_t readonly;   // bit 0 - prohibit writes to table, bit 1 - array contains a metamethod cache
     uint8_t safeenv;    // environment doesn't share globals with other scripts
     uint8_t lsizenode;  // log2 of size of `node' array
-    uint8_t nodemask8; // (1<<lsizenode)-1, truncated to 8 bits
+    uint8_t nodemask8;  // (1<<lsizenode)-1, truncated to 8 bits
 
     int sizearray; // size of `array' array
     union
@@ -466,7 +590,6 @@ typedef struct LuaTable
         int aboundary; // negated 'boundary' of `array' array; iff aboundary < 0
     };
 
-
     struct LuaTable* metatable;
     TValue* array;  // array part
     LuaNode* node;
@@ -474,19 +597,101 @@ typedef struct LuaTable
 } LuaTable;
 // clang-format on
 
+typedef struct LuauClass
+{
+    CommonHeader;
+
+    GCObject* gclist;
+
+    TString* name;
+
+    // Used to match feedback vector construction slots
+    uint32_t id;
+
+    // The superclass of this class. NULL if this class doesn't inherit.
+    LuauClass* super;
+
+    // Mapping from offset to static members (only methods for now). Private members at the end.
+    TValue* staticmembers;
+    // We store a pointer to the private static members separately as an optimization to avoid computing an overall offset into static members.
+    TValue* privatestaticmembers;
+
+    // Mapping from public member name to offset.
+    // For static members, subtracting numberofinstancemembers from the offset gives the actual index into staticmembers.
+    LuaTable* memberstooffset;
+
+    // Mapping from offset to member name. Instance member offsets are stored before static member offsets. Offsets corresponding to private
+    // fields are NULL, and there are no entries for private static members.
+    TString** offsettomember;
+
+    // Metatable for this *class object*. At time of writing this only contains __call
+    LuaTable* metatable;
+
+    // Metatable for instances of this class. NULL until the first metamethod
+    // is added via luaR_addclassmember.
+    LuaTable* instancemetatable;
+
+    // Number of public and private instance members that we expect instances of this class object to have.
+    uint32_t numberofinstancemembers;
+
+    // Total number of members that we expect this class object to have between instance and static members.
+    //
+    // We store this number as an optimization. It's pretty rare that we need
+    // to reference the specific number of static members, but it's very common
+    // to reference the total number of members (for validating hot paths in
+    // the interpreter) and the number of instance members (branching on
+    // instance or static members, creating class instances).
+    uint32_t numberofmembers;
+
+    uint32_t numberofprivatefields;
+    // If this class inherits, its ancestors' private fields come before this class's, so we track where its own private fields start.
+    uint32_t ownprivatefieldsstart;
+
+    uint8_t numberofprivatestaticmembers;
+
+    // Can this class be extended?
+    bool isopen;
+
+    // True if this class or any of its ancestors defines an __init method.
+    // If a class's ancestors define an __init method, it must itself also define an __init method.
+    // We cannot determine this statically, so we track it here to error at runtime if the invariant is violated.
+    // The default constructor errors if this is true, which works because the default constructor is overridden if a class defines an __init method.
+    bool hasuserinitinchain;
+} LuauClass;
+
+typedef struct LuauObject
+{
+    CommonHeader;
+
+    GCObject* gclist;
+
+    // The class object that this value is an instance of.
+    LuauClass* lclass;
+
+    // The number of members that this instance contains. We need these in order to free ourselves if we get swept in the same GC cycle as our class
+    // pointer.
+    uint32_t numberofmembers;
+
+    // The fields of this instance. Members are ordered according to inheritance chain, with base classes coming first. For each class, public members
+    // come first, then privates.
+    TValue* members;
+} LuauObject;
+
 /*
 ** `module' operation for hashing (size is always a power of 2)
 */
-#define lmod(s, size) (check_exp((size & (size - 1)) == 0, (cast_to(int, (s) & ((size)-1)))))
+#define lmod(s, size) (check_exp((size & (size - 1)) == 0, (cast_to(int, (s) & ((size) - 1)))))
 
 #define twoto(x) ((int)(1 << (x)))
 #define sizenode(t) (twoto((t)->lsizenode))
+#define hasmetacache(t) (((t)->readonly & 2) != 0)
+#define getmetacache(t, event) ((t)->array - (1 + (event)))
 
 #define luaO_nilobject (&luaO_nilobject_)
 
 LUAI_DATA const TValue luaO_nilobject_;
 
-#define ceillog2(x) (luaO_log2((x)-1) + 1)
+#define ceillog2(x) (luaO_log2((x) - 1) + 1)
 
 LUAI_FUNC int luaO_log2(unsigned int x);
 LUAI_FUNC int luaO_rawequalObj(const TValue* t1, const TValue* t2);

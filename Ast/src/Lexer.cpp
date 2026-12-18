@@ -147,6 +147,9 @@ std::string Lexeme::toString() const
     case Attribute:
         return name ? format("'%s'", name) : "attribute";
 
+    case AttributeOpen:
+        return "'@['";
+
     case BrokenString:
         return "malformed string";
 
@@ -199,7 +202,7 @@ size_t AstNameTable::EntryHash::operator()(const Entry& e) const
 }
 
 AstNameTable::AstNameTable(Allocator& allocator)
-    : data({AstName(""), 0, Lexeme::Eof}, 128)
+    : data(128)
     , allocator(allocator)
 {
     static_assert(sizeof(kReserved) / sizeof(kReserved[0]) == Lexeme::Reserved_END - Lexeme::Reserved_BEGIN);
@@ -246,6 +249,11 @@ std::pair<AstName, Lexeme::Type> AstNameTable::getWithType(const char* name, siz
         return std::make_pair(entry->value, entry->type);
     }
     return std::make_pair(AstName(), Lexeme::Name);
+}
+
+AstName AstNameTable::getOrAdd(const char* name, size_t len)
+{
+    return getOrAddWithType(name, len).first;
 }
 
 AstName AstNameTable::getOrAdd(const char* name)
@@ -981,8 +989,28 @@ Lexeme Lexer::readNext()
     }
     case '@':
     {
-        std::pair<AstName, Lexeme::Type> attribute = readName();
-        return Lexeme(Location(start, position()), Lexeme::Attribute, attribute.first.value);
+        if (peekch(1) == '[')
+        {
+            consume();
+            consume();
+
+            return Lexeme(Location(start, 2), Lexeme::AttributeOpen);
+        }
+        else
+        {
+            // consume @ first
+            consume();
+
+            if (isAlpha(peekch()) || peekch() == '_')
+            {
+                std::pair<AstName, Lexeme::Type> attribute = readName();
+                return Lexeme(Location(start, position()), Lexeme::Attribute, attribute.first.value);
+            }
+            else
+            {
+                return Lexeme(Location(start, position()), Lexeme::Attribute, "");
+            }
+        }
     }
     default:
         if (isDigit(peekch()))
@@ -1007,6 +1035,14 @@ Lexeme Lexer::readNext()
             return Lexeme(Location(start, 1), ch);
         }
     }
+}
+
+std::optional<Lexer::BraceType> Lexer::peekBraceStackTop()
+{
+    if (braceStack.empty())
+        return std::nullopt;
+    else
+        return {braceStack.back()};
 }
 
 LUAU_NOINLINE Lexeme Lexer::readUtf8Error()

@@ -4,17 +4,15 @@
 #include "Luau/Type.h"
 
 #include "Fixture.h"
+#include "ScopedFlags.h"
 
 #include "doctest.h"
 
 using namespace Luau;
 
-LUAU_FASTFLAG(LuauSolverV2)
+LUAU_FASTFLAG(DebugLuauForceOldSolver)
 
 LUAU_FASTFLAG(LuauInstantiateInSubtyping)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
-LUAU_FASTFLAG(LuauTableLiteralSubtypeSpecificCheck2)
-LUAU_FASTFLAG(LuauFixEmptyTypePackStringification)
 
 TEST_SUITE_BEGIN("TypePackTests");
 
@@ -25,7 +23,6 @@ TEST_CASE_FIXTURE(Fixture, "infer_multi_return")
             return 2, 2
         end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 
     const FunctionType* takeTwoType = get<FunctionType>(requireType("take_two"));
@@ -56,7 +53,6 @@ TEST_CASE_FIXTURE(Fixture, "self_and_varargs_should_work")
         function t:f(...) end
         t:f(1)
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -71,7 +67,6 @@ TEST_CASE_FIXTURE(Fixture, "last_element_of_return_statement_can_itself_be_a_pac
             return 1, take_two()
         end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
     dumpErrors(result);
 
@@ -95,13 +90,12 @@ TEST_CASE_FIXTURE(Fixture, "higher_order_function")
             return f(g(x))
         end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauEagerGeneralization4)
-        CHECK_EQ("<a, b..., c...>((c...) -> (b...), (a) -> (c...), a) -> (b...)", toString(requireType("apply")));
+    if (!FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ("<T, U..., V...>((V...) -> (U...), (T) -> (V...), T) -> (U...)", toString(requireType("apply")));
     else
-        CHECK_EQ("<a, b..., c...>((b...) -> (c...), (a) -> (b...), a) -> (c...)", toString(requireType("apply")));
+        CHECK_EQ("<T, U..., V...>((U...) -> (V...), (T) -> (U...), T) -> (V...)", toString(requireType("apply")));
 }
 
 TEST_CASE_FIXTURE(Fixture, "return_type_should_be_empty_if_nothing_is_returned")
@@ -128,8 +122,7 @@ TEST_CASE_FIXTURE(Fixture, "no_return_size_should_be_zero")
 
         g(h())
         f(g(),h())
-    )");
-    LUAU_REQUIRE_NO_ERRORS(result);
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
 
     const FunctionType* fTy = get<FunctionType>(requireType("f"));
     REQUIRE(fTy != nullptr);
@@ -156,7 +149,6 @@ TEST_CASE_FIXTURE(Fixture, "varargs_inference_through_multiple_scopes")
 
         f("foo")
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -173,7 +165,6 @@ TEST_CASE_FIXTURE(Fixture, "multiple_varargs_inference_are_not_confused")
 
         f("foo", "bar")(1, 2)
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -187,7 +178,6 @@ TEST_CASE_FIXTURE(Fixture, "parenthesized_varargs_returns_any")
             value = ...
         end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
     CHECK_EQ("any", toString(requireType("value")));
 }
@@ -260,7 +250,6 @@ TEST_CASE_FIXTURE(Fixture, "variadic_pack_syntax")
     CHECK_EQ(toString(requireType("foo")), "(...number) -> ()");
 }
 
-#if 0
 TEST_CASE_FIXTURE(Fixture, "type_pack_hidden_free_tail_infinite_growth")
 {
     CheckResult result = check(R"(
@@ -277,7 +266,6 @@ end
 
     LUAU_REQUIRE_ERRORS(result);
 }
-#endif
 
 TEST_CASE_FIXTURE(Fixture, "variadic_argument_tail")
 {
@@ -323,33 +311,23 @@ local c: Packed<string, number, boolean>
     tf = lookupType("Packed");
     REQUIRE(tf);
     CHECK_EQ(toString(*tf), "Packed<T, U...>");
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(*tf, {true}), "{ f: (T, U...) -> (T, U...) }");
-    else
-        CHECK_EQ(toString(*tf, {true}), "{| f: (T, U...) -> (T, U...) |}");
+    CHECK_EQ(toString(*tf, {true}), "{ f: (T, U...) -> (T, U...) }");
 
     auto ttvA = get<TableType>(requireType("a"));
     REQUIRE(ttvA);
     CHECK_EQ(toString(requireType("a")), "Packed<number>");
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(requireType("a"), {true}), "{ f: (number) -> number }");
-    else
-        CHECK_EQ(toString(requireType("a"), {true}), "{| f: (number) -> number |}");
+    CHECK_EQ(toString(requireType("a"), {true}), "{ f: (number) -> number }");
+
     REQUIRE(ttvA->instantiatedTypeParams.size() == 1);
     REQUIRE(ttvA->instantiatedTypePackParams.size() == 1);
     CHECK_EQ(toString(ttvA->instantiatedTypeParams[0], {true}), "number");
-    if (FFlag::LuauFixEmptyTypePackStringification)
-        CHECK_EQ(toString(ttvA->instantiatedTypePackParams[0], {true}), "()");
-    else
-        CHECK_EQ(toString(ttvA->instantiatedTypePackParams[0], {true}), "");
+    CHECK_EQ(toString(ttvA->instantiatedTypePackParams[0], {true}), "()");
 
     auto ttvB = get<TableType>(requireType("b"));
     REQUIRE(ttvB);
     CHECK_EQ(toString(requireType("b")), "Packed<string, number>");
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(requireType("b"), {true}), "{ f: (string, number) -> (string, number) }");
-    else
-        CHECK_EQ(toString(requireType("b"), {true}), "{| f: (string, number) -> (string, number) |}");
+    CHECK_EQ(toString(requireType("b"), {true}), "{ f: (string, number) -> (string, number) }");
+
     REQUIRE(ttvB->instantiatedTypeParams.size() == 1);
     REQUIRE(ttvB->instantiatedTypePackParams.size() == 1);
     CHECK_EQ(toString(ttvB->instantiatedTypeParams[0], {true}), "string");
@@ -358,10 +336,8 @@ local c: Packed<string, number, boolean>
     auto ttvC = get<TableType>(requireType("c"));
     REQUIRE(ttvC);
     CHECK_EQ(toString(requireType("c")), "Packed<string, number, boolean>");
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(requireType("c"), {true}), "{ f: (string, number, boolean) -> (string, number, boolean) }");
-    else
-        CHECK_EQ(toString(requireType("c"), {true}), "{| f: (string, number, boolean) -> (string, number, boolean) |}");
+    CHECK_EQ(toString(requireType("c"), {true}), "{ f: (string, number, boolean) -> (string, number, boolean) }");
+
     REQUIRE(ttvC->instantiatedTypeParams.size() == 1);
     REQUIRE(ttvC->instantiatedTypePackParams.size() == 1);
     CHECK_EQ(toString(ttvC->instantiatedTypeParams[0], {true}), "string");
@@ -391,24 +367,12 @@ local d: { a: typeof(c) }
     REQUIRE(tf);
     CHECK_EQ(toString(*tf), "Packed<T, U...>");
 
-    if (FFlag::LuauSolverV2)
-    {
-        CHECK_EQ(toString(*tf, {true}), "{ a: T, b: (U...) -> () }");
+    CHECK_EQ(toString(*tf, {true}), "{ a: T, b: (U...) -> () }");
 
-        CHECK_EQ(toString(requireType("a"), {true}), "{ a: number, b: () -> () }");
-        CHECK_EQ(toString(requireType("b"), {true}), "{ a: string, b: (number) -> () }");
-        CHECK_EQ(toString(requireType("c"), {true}), "{ a: string, b: (number, boolean) -> () }");
-        CHECK_EQ(toString(requireType("d")), "{ a: Packed<string, number, boolean> }");
-    }
-    else
-    {
-        CHECK_EQ(toString(*tf, {true}), "{| a: T, b: (U...) -> () |}");
-
-        CHECK_EQ(toString(requireType("a"), {true}), "{| a: number, b: () -> () |}");
-        CHECK_EQ(toString(requireType("b"), {true}), "{| a: string, b: (number) -> () |}");
-        CHECK_EQ(toString(requireType("c"), {true}), "{| a: string, b: (number, boolean) -> () |}");
-        CHECK_EQ(toString(requireType("d")), "{| a: Packed<string, number, boolean> |}");
-    }
+    CHECK_EQ(toString(requireType("a"), {true}), "{ a: number, b: () -> () }");
+    CHECK_EQ(toString(requireType("b"), {true}), "{ a: string, b: (number) -> () }");
+    CHECK_EQ(toString(requireType("c"), {true}), "{ a: string, b: (number, boolean) -> () }");
+    CHECK_EQ(toString(requireType("d")), "{ a: Packed<string, number, boolean> }");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "type_pack_type_parameters")
@@ -431,31 +395,19 @@ type C<X...> = Import.Packed<string, (number, X...)>
     auto tf = lookupType("Alias");
     REQUIRE(tf);
     CHECK_EQ(toString(*tf), "Alias<S, T, R...>");
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(*tf, {true}), "{ a: S, b: (T, R...) -> () }");
-    else
-        CHECK_EQ(toString(*tf, {true}), "{| a: S, b: (T, R...) -> () |}");
+    CHECK_EQ(toString(*tf, {true}), "{ a: S, b: (T, R...) -> () }");
 
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(requireType("a"), {true}), "{ a: string, b: (number, boolean) -> () }");
-    else
-        CHECK_EQ(toString(requireType("a"), {true}), "{| a: string, b: (number, boolean) -> () |}");
+    CHECK_EQ(toString(requireType("a"), {true}), "{ a: string, b: (number, boolean) -> () }");
 
     tf = lookupType("B");
     REQUIRE(tf);
     CHECK_EQ(toString(*tf), "B<X...>");
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(*tf, {true}), "{ a: string, b: (X...) -> () }");
-    else
-        CHECK_EQ(toString(*tf, {true}), "{| a: string, b: (X...) -> () |}");
+    CHECK_EQ(toString(*tf, {true}), "{ a: string, b: (X...) -> () }");
 
     tf = lookupType("C");
     REQUIRE(tf);
     CHECK_EQ(toString(*tf), "C<X...>");
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(*tf, {true}), "{ a: string, b: (number, X...) -> () }");
-    else
-        CHECK_EQ(toString(*tf, {true}), "{| a: string, b: (number, X...) -> () |}");
+    CHECK_EQ(toString(*tf, {true}), "{ a: string, b: (number, X...) -> () }");
 }
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_type_packs_nested")
@@ -635,14 +587,6 @@ type Other<S...> = Packed<number, S...>
     CHECK_EQ(toString(result.errors[0]), "Generic type 'Packed<T, U>' expects 2 type arguments, but only 1 is specified");
 
     result = check(R"(
-type Packed<T...> = (T...) -> T...
-local a: Packed
-    )");
-
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(toString(result.errors[0]), "Type parameter list is required");
-
-    result = check(R"(
 type Packed<T..., U...> = (T...) -> (U...)
 type Other = Packed<>
     )");
@@ -657,6 +601,20 @@ type Other = Packed<number, string>
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
     CHECK_EQ(toString(result.errors[0]), "Generic type 'Packed<T..., U...>' expects 2 type pack arguments, but only 1 is specified");
+}
+
+TEST_CASE_FIXTURE(Fixture, "type_alias_instantiated_but_missing_parameter_list")
+{
+    CheckResult result = check(R"(
+type Packed<T...> = (T...) -> T...
+local a: Packed
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    if (!FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ(toString(result.errors[0]), "Generic type 'Packed<T...>' expects 1 type pack argument, but none are specified");
+    else
+        CHECK_EQ(toString(result.errors[0]), "Type parameter list is required");
 }
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_explicit")
@@ -797,52 +755,58 @@ local d: Y<number, string, ...boolean, ...() -> ()>
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_errors")
 {
-    DOES_NOT_PASS_NEW_SOLVER_GUARD();
+    for (Mode mode : {Mode::Strict, Mode::Nonstrict})
+    {
+        CheckResult result = check(mode, R"(
+            type Y<T = T> = { a: T }
+            local a: Y = { a = 2 }
+        )");
 
-    CheckResult result = check(R"(
-        type Y<T = T> = { a: T }
-        local a: Y = { a = 2 }
-    )");
-
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(toString(result.errors[0]), "Unknown type 'T'");
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+        CHECK_EQ(toString(result.errors[0]), "Unknown type 'T'");
+    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_errors2")
 {
-    CheckResult result = check(R"(
-        type Y<T... = T...> = { a: (T...) -> () }
-        local a: Y<>
-    )");
+    for (Mode mode : {Mode::Strict, Mode::Nonstrict})
+    {
+        CheckResult result = check(mode, R"(
+            type Y<T... = T...> = { a: (T...) -> () }
+            local a: Y<>
+        )");
 
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(toString(result.errors[0]), "Unknown type 'T'");
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+        CHECK_EQ(toString(result.errors[0]), "Unknown type 'T'");
+    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_errors3")
 {
-    DOES_NOT_PASS_NEW_SOLVER_GUARD();
-
     CheckResult result = check(R"(
         type Y<T = string, U... = ...string> = { a: (T) -> U... }
         local a: Y<...number>
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(toString(result.errors[0]), "Generic type 'Y<T, U...>' expects at least 1 type argument, but none are specified");
+    if (!FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ(toString(result.errors[0]), "Type parameters must come before type pack parameters");
+    else
+        CHECK_EQ(toString(result.errors[0]), "Generic type 'Y<T, U...>' expects at least 1 type argument, but none are specified");
 }
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_errors4")
 {
-    DOES_NOT_PASS_NEW_SOLVER_GUARD();
-
     CheckResult result = check(R"(
         type Packed<T> = (T) -> T
         local a: Packed
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(toString(result.errors[0]), "Type parameter list is required");
+    if (!FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ(toString(result.errors[0]), "Generic type 'Packed<T>' expects 1 type argument, but none are specified");
+    else
+        CHECK_EQ(toString(result.errors[0]), "Type parameter list is required");
 }
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_errors5")
@@ -945,10 +909,7 @@ type R = { m: F<R> }
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ(toString(*lookupType("R"), {true}), "t1 where t1 = { m: (t1) -> (t1) -> () }");
-    else
-        CHECK_EQ(toString(*lookupType("R"), {true}), "t1 where t1 = {| m: (t1) -> (t1) -> () |}");
+    CHECK_EQ(toString(*lookupType("R"), {true}), "t1 where t1 = { m: (t1) -> (t1) -> () }");
 }
 
 TEST_CASE_FIXTURE(Fixture, "pack_tail_unification_check")
@@ -961,26 +922,102 @@ a = b
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
-
-        const std::string expected = "Type\n\t"
+        const std::string expected = "Expected this to be\n\t"
+                                     "'() -> (number, ...string)'"
+                                     "\nbut got\n\t"
                                      "'() -> (number, ...boolean)'"
-                                     "\ncould not be converted into\n\t"
-                                     "'() -> (number, ...string)'; \n"
-                                     "this is because it returns a tail of the variadic `boolean` in the former type and `string` in the latter "
-                                     "type, and `boolean` is not a subtype of `string`";
+                                     "; \n"
+                                     "Expected the variadic return value to be `string`, but got `boolean`";
 
         CHECK(expected == toString(result.errors[0]));
     }
     else
     {
-        const std::string expected = R"(Type
-	'() -> (number, ...boolean)'
-could not be converted into
+        const std::string expected = R"(Expected this to be
 	'() -> (number, ...string)'
+but got
+	'() -> (number, ...boolean)'
 caused by:
-  Type 'boolean' could not be converted into 'string')";
+  Expected this to be 'string', but got 'boolean')";
+        CHECK_EQ(expected, toString(result.errors[0]));
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "function_return_count_mismatch_reports_expected_return_pack")
+{
+    CheckResult result = check(R"(
+local x: () -> number
+local y: () -> (string, boolean) = x
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
+        const std::string expected = "Expected this to be\n\t"
+                                     "'() -> (string, boolean)'"
+                                     "\nbut got\n\t"
+                                     "'() -> number'"
+                                     "; \n"
+                                     "Expected to return `(string, boolean)`, but got `number`";
+
+        CHECK_EQ(expected, toString(result.errors[0]));
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "function_return_count_mismatch_through_union_reports_expected_return_pack")
+{
+    ScopedFastFlag forceNewSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+local x: ((number) -> number) | ((number) -> string)
+local y: ((number) -> (boolean, boolean)) | ((number) -> (boolean, string)) = x
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+
+    const std::string message = toString(result.errors[0]);
+    CHECK(message.find("Expected to return") == std::string::npos);
+    CHECK(message.find("is not a subtype of") != std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "function_return_count_mismatch_through_intersection_reports_expected_return_pack")
+{
+    ScopedFastFlag forceNewSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+local x: ((number) -> number) & ((number) -> string)
+local y: ((number) -> (boolean, boolean)) & ((number) -> (boolean, string)) = x
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+
+    const std::string message = toString(result.errors[0]);
+    CHECK(message.find("Expected to return") != std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "nested_function_return_count_mismatch_preserves_the_function_context")
+{
+    CheckResult result = check(R"(
+local x: () -> (() -> number)
+local y: () -> (() -> (string, boolean)) = x
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
+        const std::string expected =
+            "Expected this to be\n\t"
+            "'() -> () -> (string, boolean)'"
+            "\nbut got\n\t"
+            "'() -> () -> number'"
+            "; \n"
+            "Expected the 1st return value of the function returned by this function to be `string`, but the return type of the function "
+            "returned by this function is `number`";
+
         CHECK_EQ(expected, toString(result.errors[0]));
     }
 }
@@ -1068,7 +1105,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "detect_cyclic_typepacks2")
             _(_,_,_)
         end
     )");
-
     LUAU_REQUIRE_ERROR_COUNT(2, result);
 
     CHECK("Unknown type 't0'" == toString(result.errors[0]));
@@ -1090,13 +1126,11 @@ TEST_CASE_FIXTURE(Fixture, "unify_variadic_tails_in_arguments")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(toString(result.errors[0]), "Type 'number' could not be converted into 'string'");
+    CHECK_EQ(toString(result.errors[0]), "Expected this to be 'string', but got 'number'");
 }
 
 TEST_CASE_FIXTURE(Fixture, "unify_variadic_tails_in_arguments_free")
 {
-    ScopedFastFlag _{FFlag::LuauTableLiteralSubtypeSpecificCheck2, true};
-
     CheckResult result = check(R"(
         function foo<T...>(...: T...): T...
             return ...
@@ -1108,19 +1142,21 @@ TEST_CASE_FIXTURE(Fixture, "unify_variadic_tails_in_arguments_free")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
         CHECK(
-            toString(result.errors.at(0)) == "Type pack '...number' could not be converted into 'boolean'; \nthis is because it has a tail of "
-                                             "`...number`, which is not a subtype of `boolean`"
+            toString(result.errors.at(0)) == "Expected this to be 'boolean', but got '...number'; \n"
+                                             "the type pack's tail is `...number`, which is not a subtype of `boolean`"
         );
+    }
     else
-        CHECK_EQ(toString(result.errors[0]), "Type 'number' could not be converted into 'boolean'");
+        CHECK_EQ(toString(result.errors[0]), "Expected this to be 'boolean', but got 'number'");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "type_packs_with_tails_in_vararg_adjustment")
 {
     std::optional<ScopedFastFlag> sff;
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         sff = {FFlag::LuauInstantiateInSubtyping, true};
 
     CheckResult result = check(R"(
@@ -1141,7 +1177,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_packs_with_tails_in_vararg_adjustment")
 TEST_CASE_FIXTURE(BuiltinsFixture, "generalize_expectedTypes_with_proper_scope")
 {
     ScopedFastFlag sff[] = {
-        {FFlag::LuauSolverV2, true},
+        {FFlag::DebugLuauForceOldSolver, false},
         {FFlag::LuauInstantiateInSubtyping, true},
     };
 
@@ -1172,7 +1208,6 @@ function test(name, searchTerm)
     local found = string.find(name:lower(), searchTerm:lower())
 end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 

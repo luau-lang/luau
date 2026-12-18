@@ -10,9 +10,6 @@
 #include <unordered_map>
 #include <unordered_set>
 
-LUAU_FASTFLAG(LuauSolverV2)
-LUAU_FASTFLAG(LuauRemoveTypeCallsForReadWriteProps)
-
 namespace Luau
 {
 
@@ -38,7 +35,7 @@ struct StateDot
     bool canDuplicatePrimitive(TypeId ty);
 
     void visitChildren(TypeId ty, int index);
-    void visitChildren(TypePackId ty, int index);
+    void visitChildren(TypePackId tp, int index);
 
     void visitChild(TypeId ty, int parentIndex, const char* linkName = nullptr);
     void visitChild(TypePackId tp, int parentIndex, const char* linkName = nullptr);
@@ -190,27 +187,22 @@ void StateDot::visitChildren(TypeId ty, int index)
 
             for (const auto& [name, prop] : t.props)
             {
-                if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
+                if (prop.isShared())
+                    visitChild(*prop.readTy, index, name.c_str());
+                else
                 {
-                    if (prop.isShared())
-                        visitChild(*prop.readTy, index, name.c_str());
-                    else
+                    if (prop.readTy)
                     {
-                        if (prop.readTy)
-                        {
-                            std::string readName = "read " + name;
-                            visitChild(*prop.readTy, index, readName.c_str());
-                        }
+                        std::string readName = "read " + name;
+                        visitChild(*prop.readTy, index, readName.c_str());
+                    }
 
-                        if (prop.writeTy)
-                        {
-                            std::string writeName = "write " + name;
-                            visitChild(*prop.writeTy, index, writeName.c_str());
-                        }
+                    if (prop.writeTy)
+                    {
+                        std::string writeName = "write " + name;
+                        visitChild(*prop.writeTy, index, writeName.c_str());
                     }
                 }
-                else
-                    visitChild(prop.type_DEPRECATED(), index, name.c_str());
             }
             if (t.indexer)
             {
@@ -277,14 +269,11 @@ void StateDot::visitChildren(TypeId ty, int index)
             finishNodeLabel(ty);
             finishNode();
 
-            if (FFlag::LuauSolverV2)
-            {
-                if (!get<NeverType>(t.lowerBound))
-                    visitChild(t.lowerBound, index, "[lowerBound]");
+            if (t.lowerBound && !get<NeverType>(t.lowerBound))
+                visitChild(t.lowerBound, index, "[lowerBound]");
 
-                if (!get<UnknownType>(t.upperBound))
-                    visitChild(t.upperBound, index, "[upperBound]");
-            }
+            if (t.upperBound && !get<UnknownType>(t.upperBound))
+                visitChild(t.upperBound, index, "[upperBound]");
         }
         else if constexpr (std::is_same_v<T, AnyType>)
         {
@@ -330,27 +319,22 @@ void StateDot::visitChildren(TypeId ty, int index)
 
             for (const auto& [name, prop] : t.props)
             {
-                if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
+                if (prop.isShared())
+                    visitChild(*prop.readTy, index, name.c_str());
+                else
                 {
-                    if (prop.isShared())
-                        visitChild(*prop.readTy, index, name.c_str());
-                    else
+                    if (prop.readTy)
                     {
-                        if (prop.readTy)
-                        {
-                            std::string readName = "read " + name;
-                            visitChild(*prop.readTy, index, readName.c_str());
-                        }
+                        std::string readName = "read " + name;
+                        visitChild(*prop.readTy, index, readName.c_str());
+                    }
 
-                        if (prop.writeTy)
-                        {
-                            std::string writeName = "write " + name;
-                            visitChild(*prop.writeTy, index, writeName.c_str());
-                        }
+                    if (prop.writeTy)
+                    {
+                        std::string writeName = "write " + name;
+                        visitChild(*prop.writeTy, index, writeName.c_str());
                     }
                 }
-                else
-                    visitChild(prop.type_DEPRECATED(), index, name.c_str());
             }
 
             if (t.parent)
@@ -450,7 +434,7 @@ void StateDot::visitChildren(TypePackId tp, int index)
 
         visitChild(vtp->ty, index);
     }
-    else if (const FreeTypePack* ftp = get<FreeTypePack>(tp))
+    else if (get<FreeTypePack>(tp))
     {
         formatAppend(result, "FreeTypePack %d", index);
         finishNodeLabel(tp);

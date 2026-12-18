@@ -2,11 +2,11 @@
 
 #include "Luau/Simplify.h"
 
+#include "Luau/BuiltinDefinitions.h"
 #include "Luau/Clone.h"
 #include "Luau/Common.h"
 #include "Luau/DenseHash.h"
 #include "Luau/RecursionCounter.h"
-#include "Luau/Set.h"
 #include "Luau/Type.h"
 #include "Luau/TypeArena.h"
 #include "Luau/TypeIds.h"
@@ -15,33 +15,26 @@
 
 #include <algorithm>
 
-LUAU_FASTINT(LuauTypeReductionRecursionLimit)
-LUAU_FASTFLAG(LuauSolverV2)
 LUAU_DYNAMIC_FASTINTVARIABLE(LuauSimplificationComplexityLimit, 8)
-LUAU_FASTFLAGVARIABLE(LuauSimplificationTableExternType)
-LUAU_FASTFLAG(LuauRemoveTypeCallsForReadWriteProps)
-LUAU_FASTFLAGVARIABLE(LuauRelateTablesAreNeverDisjoint)
-LUAU_FASTFLAG(LuauRefineTablesWithReadType)
-LUAU_FASTFLAGVARIABLE(LuauMissingSeenSetRelate)
-LUAU_FASTFLAGVARIABLE(LuauSimplifyAnyAndUnion)
+LUAU_DYNAMIC_FASTINTVARIABLE(LuauTypeSimplificationIterationLimit, 128)
 
 namespace Luau
 {
 
-using SimplifierSeenSet = Set<std::pair<TypeId, TypeId>, TypePairHash>;
+using SimplifierSeenSet = DenseHashSet<std::pair<TypeId, TypeId>, TypePairHash>;
 
 struct TypeSimplifier
 {
     NotNull<BuiltinTypes> builtinTypes;
     NotNull<TypeArena> arena;
 
-    DenseHashSet<TypeId> blockedTypes{nullptr};
+    DenseHashSet<TypeId> blockedTypes;
 
     int recursionDepth = 0;
 
     TypeId mkNegation(TypeId ty) const;
 
-    TypeId intersectFromParts(std::set<TypeId> parts);
+    TypeId intersectFromParts(TypeIds parts);
 
     TypeId intersectUnionWithType(TypeId left, TypeId right);
 
@@ -151,92 +144,6 @@ Relation flip(Relation rel)
     }
 }
 
-// FIXME: I'm not completely certain that this function is theoretically reasonable.
-Relation combine(Relation a, Relation b)
-{
-    switch (a)
-    {
-    case Relation::Disjoint:
-        switch (b)
-        {
-        case Relation::Disjoint:
-            return Relation::Disjoint;
-        case Relation::Coincident:
-            return Relation::Superset;
-        case Relation::Intersects:
-            return Relation::Intersects;
-        case Relation::Subset:
-            return Relation::Intersects;
-        case Relation::Superset:
-            return Relation::Intersects;
-        }
-        break;
-    case Relation::Coincident:
-        switch (b)
-        {
-        case Relation::Disjoint:
-            return Relation::Coincident;
-        case Relation::Coincident:
-            return Relation::Coincident;
-        case Relation::Intersects:
-            return Relation::Superset;
-        case Relation::Subset:
-            return Relation::Coincident;
-        case Relation::Superset:
-            return Relation::Intersects;
-        }
-        break;
-    case Relation::Superset:
-        switch (b)
-        {
-        case Relation::Disjoint:
-            return Relation::Superset;
-        case Relation::Coincident:
-            return Relation::Superset;
-        case Relation::Intersects:
-            return Relation::Intersects;
-        case Relation::Subset:
-            return Relation::Intersects;
-        case Relation::Superset:
-            return Relation::Superset;
-        }
-        break;
-    case Relation::Subset:
-        switch (b)
-        {
-        case Relation::Disjoint:
-            return Relation::Subset;
-        case Relation::Coincident:
-            return Relation::Coincident;
-        case Relation::Intersects:
-            return Relation::Intersects;
-        case Relation::Subset:
-            return Relation::Subset;
-        case Relation::Superset:
-            return Relation::Intersects;
-        }
-        break;
-    case Relation::Intersects:
-        switch (b)
-        {
-        case Relation::Disjoint:
-            return Relation::Intersects;
-        case Relation::Coincident:
-            return Relation::Superset;
-        case Relation::Intersects:
-            return Relation::Intersects;
-        case Relation::Subset:
-            return Relation::Intersects;
-        case Relation::Superset:
-            return Relation::Intersects;
-        }
-        break;
-    }
-
-    LUAU_UNREACHABLE();
-    return Relation::Intersects;
-}
-
 // Given A & B, what is A & ~B?
 Relation invert(Relation r)
 {
@@ -254,7 +161,7 @@ Relation invert(Relation r)
         return Relation::Intersects;
     }
 
-    LUAU_UNREACHABLE();
+    LUAU_ASSERT(false);
     return Relation::Intersects;
 }
 
@@ -265,60 +172,235 @@ static bool isTypeVariable(TypeId ty)
 
 Relation relate(TypeId left, TypeId right, SimplifierSeenSet& seen);
 
-Relation relateTables(TypeId left, TypeId right, SimplifierSeenSet& seen)
+Relation relateTableToExternType(const TableType* table, const ExternType* cls, SimplifierSeenSet& seen)
 {
-    NotNull<const TableType> leftTable{get<TableType>(left)};
-    NotNull<const TableType> rightTable{get<TableType>(right)};
-    LUAU_ASSERT(1 == rightTable->props.size());
-    // Disjoint props have nothing in common
-    // t1 with props p1's cannot appear in t2 and t2 with props p2's cannot appear in t1
-    bool foundPropFromLeftInRight = std::any_of(
-        begin(leftTable->props),
-        end(leftTable->props),
-        [&](auto prop)
-        {
-            return rightTable->props.count(prop.first) > 0;
-        }
-    );
-    bool foundPropFromRightInLeft = std::any_of(
-        begin(rightTable->props),
-        end(rightTable->props),
-        [&](auto prop)
-        {
-            return leftTable->props.count(prop.first) > 0;
-        }
-    );
-
-    if (!foundPropFromLeftInRight && !foundPropFromRightInLeft && leftTable->props.size() >= 1 && rightTable->props.size() >= 1)
-        return FFlag::LuauRelateTablesAreNeverDisjoint ? Relation::Intersects : Relation::Disjoint;
-
-    const auto [propName, rightProp] = *begin(rightTable->props);
-
-    auto it = leftTable->props.find(propName);
-    if (it == leftTable->props.end())
-    {
-        // Every table lacking a property is a supertype of a table having that
-        // property but the reverse is not true.
-        return Relation::Superset;
-    }
-
-    const Property leftProp = it->second;
-
-    if (!leftProp.isShared() || !rightProp.isShared())
+    // If either the table or the extern type have an indexer, just bail.
+    // There's rapidly diminishing returns on doing something smart for
+    // indexers compared to refining exact members.
+    if (table->indexer || cls->indexer)
         return Relation::Intersects;
 
-    Relation r;
-    if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
-        r = relate(*leftProp.readTy, *rightProp.readTy, seen);
-    else
-        r = relate(leftProp.type_DEPRECATED(), rightProp.type_DEPRECATED(), seen);
-    if (r == Relation::Coincident && 1 != leftTable->props.size())
+    for (auto& [name, prop] : table->props)
     {
-        // eg {tag: "cat", prop: string} & {tag: "cat"}
-        return Relation::Subset;
+        if (auto propInExternType = lookupExternTypeProp(cls, name))
+        {
+            // If either of these properties are disjoint read-write or write-only, bail.
+            if (!(prop.isReadOnly() || prop.isShared()) || !(propInExternType->isReadOnly() || propInExternType->isShared()))
+                return Relation::Intersects;
+            // For all examples, consider:
+            //
+            //  declare extern type Foobar with
+            //      prop: string | number
+            //  end
+            //
+            switch (relate(*prop.readTy, *propInExternType->readTy, seen))
+            {
+            case Relation::Disjoint:
+                // Consider `{ read prop: boolean }` and `Foobar`, these types are
+                // disjoint as `_.prop` would be `never.
+                return Relation::Disjoint;
+            case Relation::Coincident:
+                // Consider `{ read prop: string | number }` and `Foobar`, we don't really
+                // learn anything about these types.
+                break;
+            case Relation::Intersects:
+                // Consider `{ read prop: string | boolean }` and `Foobar`, these types
+                // intersect (imagine a `Foobar` initialized with `prop = "foo"`).
+                return Relation::Intersects;
+            case Relation::Subset:
+                // Consider `{ read prop: string }` and `Foobar`: we should _roughly_
+                // consider this the same as intersecting.
+                return Relation::Intersects;
+            case Relation::Superset:
+                // This is the only mildly interesting case, consider
+                // `{ read prop: string | number | boolean }` and `Foobar`.
+                // We can _probably_ consider `Foobar` the subset here.
+                break;
+            }
+        }
     }
-    else
-        return r;
+
+    // If all the properties of the table were either coincident or
+    // supersets of the extern property, then we claim that the table
+    // is a superset.
+    return Relation::Superset;
+}
+
+/**
+ * @return The relationship between the single property on the right and its corresponding property
+ * in the left table.
+ */
+Relation relateTableToProp(const TableType* leftTable, const std::string& propName, const Property& rightProp, SimplifierSeenSet& seen)
+{
+    // If the left table does not have the property at all,
+    // assume an intersection.
+    auto leftProp = leftTable->props.find(propName);
+    if (leftProp == leftTable->props.end())
+        return Relation::Intersects;
+
+    if (leftProp->second.isShared() && rightProp.isShared())
+    {
+        switch (relate(*leftProp->second.readTy, *rightProp.readTy, seen))
+        {
+        case Relation::Disjoint:
+            // The two read properties are disjoint, so the tables are disjoint, e.g.:
+            //
+            //  { y: string, x: number? } & { read x: string }
+            //
+            return Relation::Disjoint;
+        case Relation::Coincident:
+            return Relation::Coincident;
+        // For _all_ other cases, two shared properties indicate a non-empty intersection.
+        case Relation::Subset:
+            // If the left property is a subset, intersection implies a widening of
+            // write type of the left property, as in:
+            //
+            //  { y: string, x: number } & { x: number? }
+            //
+            return Relation::Intersects;
+        case Relation::Superset:
+            // If the left property is a superset, intersection implies a narrowing
+            // of the read type of the left property, as in:
+            //
+            //  { y: string, x: number? } & { x: number }
+            //
+            return Relation::Intersects;
+        case Relation::Intersects:
+            // Intersection applies both of the above cases: a widened write type and
+            // a narrowed read type:
+            //
+            //  { y: string, x: number? } & { x: string? }
+            //
+            return Relation::Intersects;
+        default:
+            // And for good measure, default to intersection.
+            return Relation::Intersects;
+        }
+    }
+
+    // Otherwise we want to hard match on the case of:
+    //
+    //  { ..., x: T } & { read x: U }
+    //
+    // ... or ...
+    //
+    //  { ..., read x: T } & { read x: U }
+    //
+    // We will use the relation between T and U here.
+    if (!leftProp->second.readTy || !rightProp.isReadOnly())
+        return Relation::Intersects;
+
+    switch (relate(*leftProp->second.readTy, *rightProp.readTy, seen))
+    {
+    case Relation::Disjoint:
+        // The two read properties are disjoint, so the tables are disjoint, e.g.:
+        //
+        //  { y: string, x: number? } & { read x: string }
+        //
+        return Relation::Disjoint;
+    case Relation::Coincident:
+        // If the two read types are coincident, then the left property is a
+        // subset if it also has a write part.
+        return leftProp->second.writeTy ? Relation::Subset : Relation::Coincident;
+    case Relation::Subset:
+        // If the left table's property is a subset of the right property, then
+        // the left table is a subset, as in:
+        //
+        //  { y: string, x: number } & { read x: number? } => these tables intersect
+        return Relation::Subset;
+    case Relation::Superset:
+        // If the left table's property is a superset of the right property, then
+        // the two tables intersect, as in:
+        //
+        //  { y: string, x: number? } & { read x: number }
+        //
+        return Relation::Intersects;
+    case Relation::Intersects:
+        // If the left table's property intersects with the right property, then
+        // the two tables intersect, as in:
+        //
+        //  { y: string, x: number? } & { read x: string? } => these tables intersect
+        return Relation::Intersects;
+    default:
+        // And for good measure, default to intersection.
+        return Relation::Intersects;
+    }
+}
+
+Relation relateTables(const TableType* leftTable, const TableType* rightTable, SimplifierSeenSet& seen)
+{
+    // FIXME CLI-189216: As noted in the body this is not complete.
+    if (leftTable->state != TableState::Sealed || rightTable->state != TableState::Sealed)
+        return Relation::Intersects;
+
+    if (rightTable->props.size() == 1 && !rightTable->indexer)
+    {
+        auto it = rightTable->props.begin();
+        auto res = relateTableToProp(leftTable, it->first, it->second, seen);
+        // If the single property is coincident with the member in the left table, then
+        // by width subtyping the left table is a subset.
+        if (res == Relation::Coincident)
+            return Relation::Subset;
+        return res;
+    }
+
+    if (leftTable->props.size() == 1 && !leftTable->indexer)
+    {
+        auto it = leftTable->props.begin();
+        auto res = flip(relateTableToProp(rightTable, it->first, it->second, seen));
+        // If the single property is coincident with the member in the right table, then
+        // by width subtyping the right table is a subset (so we return superset).
+        if (res == Relation::Coincident)
+            return Relation::Superset;
+        return res;
+    }
+
+    // This can potentially not account for something like
+    //
+    //  { x: number, y: number } & { x: number, y: number, z: number }
+    //
+    // ... where we _ought_ to say superset.
+    if (leftTable->props.size() != rightTable->props.size() || leftTable->indexer.has_value() != rightTable->indexer.has_value())
+        return Relation::Intersects;
+
+    bool hasSubset = false;
+
+    for (const auto& [rightName, rightProp] : rightTable->props)
+    {
+        switch (relateTableToProp(leftTable, rightName, rightProp, seen))
+        {
+        case Relation::Disjoint:
+            return Relation::Disjoint;
+        case Relation::Superset:
+        case Relation::Intersects:
+            // We're being _very_ conservative here. We could update this in the future to
+            // account for a case like:
+            //
+            //  (T & { x: number }) & (T & { read x: number? })
+            //
+            // ... by running this loop twice.
+            return Relation::Intersects;
+        case Relation::Subset:
+            hasSubset = true;
+            break;
+        case Relation::Coincident:
+            break;
+        }
+    }
+
+    if (!leftTable->indexer)
+    {
+        LUAU_ASSERT(!rightTable->indexer);
+        return hasSubset ? Relation::Subset : Relation::Coincident;
+    }
+
+    if (relate(leftTable->indexer->indexType, rightTable->indexer->indexType, seen) != Relation::Coincident)
+        return Relation::Intersects;
+
+    if (relate(leftTable->indexer->indexResultType, rightTable->indexer->indexResultType, seen) != Relation::Coincident)
+        return Relation::Intersects;
+
+    return hasSubset ? Relation::Subset : Relation::Coincident;
 }
 
 // A cheap and approximate subtype test
@@ -333,7 +415,7 @@ Relation relate(TypeId left, TypeId right, SimplifierSeenSet& seen)
         return Relation::Coincident;
 
     std::pair<TypeId, TypeId> typePair{left, right};
-    if (!seen.insert(typePair))
+    if (!seen.try_insert(typePair))
     {
         // TODO: is this right at all?
         // The thinking here is that this is a cycle if we get here, and therefore its coincident.
@@ -394,12 +476,9 @@ Relation relate(TypeId left, TypeId right, SimplifierSeenSet& seen)
     if (isTypeVariable(left) || isTypeVariable(right))
         return Relation::Intersects;
 
-    if (FFlag::LuauSimplificationTableExternType)
-    {
-        // if either type is a type function, we cannot know if they'll be related.
-        if (get<TypeFunctionInstanceType>(left) || get<TypeFunctionInstanceType>(right))
-            return Relation::Intersects;
-    }
+    // if either type is a type function, we cannot know if they'll be related.
+    if (get<TypeFunctionInstanceType>(left) || get<TypeFunctionInstanceType>(right))
+        return Relation::Intersects;
 
     if (get<ErrorType>(left))
     {
@@ -423,16 +502,23 @@ Relation relate(TypeId left, TypeId right, SimplifierSeenSet& seen)
     else if (get<NeverType>(right))
         return flip(relate(right, left, seen));
 
-    if (auto ut = get<IntersectionType>(left))
+    if (get<IntersectionType>(left))
         return Relation::Intersects;
-    else if (auto ut = get<IntersectionType>(right))
+    else if (get<IntersectionType>(right))
         return Relation::Intersects;
 
     if (auto ut = get<UnionType>(left))
+    {
+        for (TypeId part : ut)
+        {
+            Relation r = relate(part, right, seen);
+            if (r == Relation::Superset || r == Relation::Coincident)
+                return Relation::Superset;
+        }
         return Relation::Intersects;
+    }
     else if (auto ut = get<UnionType>(right))
     {
-        std::vector<Relation> opts;
         for (TypeId part : ut)
         {
             Relation r = relate(left, part, seen);
@@ -560,71 +646,11 @@ Relation relate(TypeId left, TypeId right, SimplifierSeenSet& seen)
 
         if (auto rt = get<TableType>(right))
         {
-            // TODO PROBABLY indexers and metatables.
-            if (1 == rt->props.size())
-            {
-                Relation r = relateTables(left, right, seen);
-                /*
-                 * A reduction of these intersections is certainly possible, but
-                 * it would require minting new table types. Also, I don't think
-                 * it's super likely for this to arise from a refinement.
-                 *
-                 * Time will tell!
-                 *
-                 * ex we simplify this
-                 *     {tag: string} & {tag: "cat"}
-                 * but not this
-                 *     {tag: string, prop: number} & {tag: "cat"}
-                 */
-                if (lt->props.size() > 1 && r == Relation::Superset)
-                    return Relation::Intersects;
-
-                return r;
-            }
-
-            if (1 == lt->props.size())
-                return flip(relate(right, left, seen));
-
-            return Relation::Intersects;
+            return relateTables(lt, rt, seen);
         }
 
-        if (FFlag::LuauSimplificationTableExternType)
-        {
-            if (auto re = get<ExternType>(right))
-            {
-                Relation overall = Relation::Coincident;
-
-                for (auto& [name, prop] : lt->props)
-                {
-                    if (auto propInExternType = re->props.find(name); propInExternType != re->props.end())
-                    {
-                        Relation propRel;
-                        if (FFlag::LuauMissingSeenSetRelate)
-                        {
-                            LUAU_ASSERT(prop.readTy && propInExternType->second.readTy);
-                            propRel = relate(*prop.readTy, *propInExternType->second.readTy, seen);
-                        }
-                        else if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
-                        {
-                            LUAU_ASSERT(prop.readTy && propInExternType->second.readTy);
-                            propRel = relate(*prop.readTy, *propInExternType->second.readTy);
-                        }
-                        else
-                            propRel = relate(prop.type_DEPRECATED(), propInExternType->second.type_DEPRECATED());
-
-                        if (propRel == Relation::Disjoint)
-                            return Relation::Disjoint;
-
-                        if (propRel == Relation::Coincident)
-                            continue;
-
-                        overall = Relation::Intersects;
-                    }
-                }
-
-                return overall;
-            }
-        }
+        if (auto re = get<ExternType>(right))
+            return relateTableToExternType(lt, re, seen);
 
         // TODO metatables
 
@@ -644,14 +670,8 @@ Relation relate(TypeId left, TypeId right, SimplifierSeenSet& seen)
             return Relation::Disjoint;
         }
 
-        if (FFlag::LuauRefineTablesWithReadType && is<TableType>(right))
-        {
-            // FIXME: This could be better in that we can say a table only
-            // intersects with an extern type if they share a property, but
-            // for now it is within the contract of the function to claim
-            // the two intersect.
-            return Relation::Intersects;
-        }
+        if (auto tbl = get<TableType>(right))
+            return flip(relateTableToExternType(tbl, ct, seen));
 
         return Relation::Disjoint;
     }
@@ -662,7 +682,7 @@ Relation relate(TypeId left, TypeId right, SimplifierSeenSet& seen)
 // A cheap and approximate subtype test
 Relation relate(TypeId left, TypeId right)
 {
-    SimplifierSeenSet seen{{}};
+    SimplifierSeenSet seen;
     return relate(left, right, seen);
 }
 
@@ -682,114 +702,128 @@ TypeId TypeSimplifier::mkNegation(TypeId ty) const
     return result;
 }
 
-TypeId TypeSimplifier::intersectFromParts(std::set<TypeId> parts)
+namespace
 {
-    if (0 == parts.size())
-        return builtinTypes->neverType;
-    else if (1 == parts.size())
-        return *begin(parts);
 
+enum class Inhabited
+{
+    Yes,
+    No
+};
+
+Inhabited intersectOneWithIntersection(TypeSimplifier& simplifier, TypeIds& source, TypeIds& dest, TypeId candidate)
+{
+    if (dest.count(candidate) > 0)
+        return Inhabited::Yes;
+
+    if (auto itv = get<IntersectionType>(candidate))
     {
-        auto it = begin(parts);
-        while (it != end(parts))
+        for (auto subPart : itv)
         {
-            TypeId t = follow(*it);
+            if (intersectOneWithIntersection(simplifier, source, dest, subPart) == Inhabited::No)
+                return Inhabited::No;
+        }
 
-            auto copy = it;
-            ++it;
+        return Inhabited::Yes;
+    }
 
-            if (auto ut = get<IntersectionType>(t))
+    if (source.empty())
+    {
+        dest.insert(candidate);
+        return Inhabited::Yes;
+    }
+
+    for (TypeId ty : source)
+    {
+        // All examples are presented in `candidate & ty` format.
+        switch (relate(candidate, ty))
+        {
+        case Relation::Disjoint:
+            // If the candidate and a member of the intersection are
+            // disjoint, then the entire intersection is uninhabited, for
+            // example:
+            //
+            //  boolean & string
+            return Inhabited::No;
+        case Relation::Subset:
+            // If the candidate is a _subset_ of the member of the
+            // intersection, then replace this entry if we don't already
+            // have the candidate in the set, e.g.:
+            //
+            //  true & boolean
+            dest.insert(candidate);
+            break;
+        case Relation::Coincident:
+        case Relation::Superset:
+            // If the candidate and a member of the intersection are
+            // coincident, or the incoming part is a superset, then do
+            // nothing, e.g.:
+            //
+            //  boolean & true
+            //  boolean & boolean
+            dest.insert(ty);
+            break;
+        case Relation::Intersects:
+        {
+            // If the candidate and a member of the intersection may
+            // intersect, then attempt to replace the member with
+            // a simpler type, e.g.:
+            //
+            //  boolean & ~(false?)
+            if (std::optional<TypeId> simplified = simplifier.basicIntersect(candidate, ty))
+                dest.insert(*simplified);
+            else
             {
-                for (TypeId part : ut)
-                    parts.insert(part);
-                parts.erase(copy);
+                dest.insert(candidate);
+                dest.insert(ty);
             }
+            break;
+        }
         }
     }
 
-    std::set<TypeId> newParts;
+    return Inhabited::Yes;
+}
+} // namespace
 
-    /*
-     * It is possible that the parts of the passed intersection are themselves
-     * reducable.
-     *
-     * eg false & boolean
-     *
-     * We do a comparison between each pair of types and look for things that we
-     * can elide.
-     */
+TypeId TypeSimplifier::intersectFromParts(TypeIds parts)
+{
+    if (parts.size() == 0)
+        return builtinTypes->unknownType;
+
+    if (parts.size() == 1)
+        return *parts.begin();
+
+    TypeIds source;
+    TypeIds dest;
+
+    source.reserve(parts.size());
+    dest.reserve(parts.size());
+
     for (TypeId part : parts)
     {
-        if (newParts.empty())
-        {
-            newParts.insert(part);
-            continue;
-        }
+        // We use the candidate, part, to construct a new intersection by
+        // intersecting every element in source against part, and then
+        // inserting it into dest.
+        if (intersectOneWithIntersection(*this, source, dest, part) == Inhabited::No)
+            return builtinTypes->neverType;
 
-        auto it = begin(newParts);
-        while (it != end(newParts))
-        {
-            TypeId p = *it;
+        // At this point, source will contain some intersection, and dest will contain
+        // the intersection we want to retain for the next iteration.
 
-            switch (relate(part, p))
-            {
-            case Relation::Disjoint:
-                // eg boolean & string
-                return builtinTypes->neverType;
-            case Relation::Subset:
-            {
-                /* part is a subset of p.  Remove p from the set and replace it
-                 * with part.
-                 *
-                 * eg boolean & true
-                 */
-                auto saveIt = it;
-                ++it;
-                newParts.erase(saveIt);
-                continue;
-            }
-            case Relation::Coincident:
-            case Relation::Superset:
-            {
-                /* part is coincident or a superset of p.  We do not need to
-                 * include part in the final intersection.
-                 *
-                 * ex true & boolean
-                 */
-                ++it;
-                continue;
-            }
-            case Relation::Intersects:
-            {
-                /* It's complicated!  A simplification may still be possible,
-                 * but we have to pull the types apart to figure it out.
-                 *
-                 * ex boolean & ~false
-                 */
-                std::optional<TypeId> simplified = basicIntersect(part, p);
+        // We swap the two, so that we can use `source` as the basis for the next iteration.
+        std::swap(source, dest);
 
-                auto saveIt = it;
-                ++it;
-
-                if (simplified)
-                {
-                    newParts.erase(saveIt);
-                    newParts.insert(*simplified);
-                }
-                else
-                    newParts.insert(part);
-                continue;
-            }
-            }
-        }
+        // Then clear the `dest` without reallocating the underlying hashtable, to avoid
+        // allocating.
+        dest.clearWithoutRealloc();
     }
 
-    if (0 == newParts.size())
-        return builtinTypes->neverType;
-    else if (1 == newParts.size())
-        return *begin(newParts);
-    else
-        return arena->addType(IntersectionType{std::vector<TypeId>{begin(newParts), end(newParts)}});
+    IntersectionBuilder ib(arena, builtinTypes);
+    for (auto ty : source)
+        ib.add(ty);
+
+    return ib.build();
 }
 
 TypeId TypeSimplifier::intersectUnionWithType(TypeId left, TypeId right)
@@ -798,12 +832,13 @@ TypeId TypeSimplifier::intersectUnionWithType(TypeId left, TypeId right)
     LUAU_ASSERT(leftUnion);
 
     bool changed = false;
-    std::set<TypeId> newParts;
-
     size_t maxSize = DFInt::LuauSimplificationComplexityLimit;
 
     if (leftUnion->options.size() > maxSize)
-        return arena->addType(IntersectionType{{left, right}});
+        return addIntersection(arena, builtinTypes, {left, right});
+
+    UnionBuilder ub(arena, builtinTypes);
+    ub.reserve(leftUnion->options.size());
 
     for (TypeId part : leftUnion)
     {
@@ -816,21 +851,17 @@ TypeId TypeSimplifier::intersectUnionWithType(TypeId left, TypeId right)
             continue;
         }
 
-        newParts.insert(simplified);
+        ub.add(simplified);
 
         // Initial combination size check could not predict nested union iteration
-        if (newParts.size() > maxSize)
-            return arena->addType(IntersectionType{{left, right}});
+        if (ub.size() > maxSize)
+            return addIntersection(arena, builtinTypes, {left, right});
     }
 
     if (!changed)
         return left;
-    else if (newParts.empty())
-        return builtinTypes->neverType;
-    else if (newParts.size() == 1)
-        return *begin(newParts);
-    else
-        return arena->addType(UnionType{std::vector<TypeId>(begin(newParts), end(newParts))});
+
+    return ub.build();
 }
 
 TypeId TypeSimplifier::intersectUnions(TypeId left, TypeId right)
@@ -852,28 +883,22 @@ TypeId TypeSimplifier::intersectUnions(TypeId left, TypeId right)
     if (optionSize > maxSize)
         return arena->addType(IntersectionType{{left, right}});
 
+    UnionBuilder ub{arena, builtinTypes};
     for (TypeId leftPart : leftUnion)
     {
         for (TypeId rightPart : rightUnion)
         {
             TypeId simplified = intersect(leftPart, rightPart);
-            if (get<NeverType>(simplified))
-                continue;
 
-            newParts.insert(simplified);
+            ub.add(simplified);
 
             // Initial combination size check could not predict nested union iteration
-            if (newParts.size() > maxSize)
-                return arena->addType(IntersectionType{{left, right}});
+            if (ub.size() > maxSize)
+                return addIntersection(arena, builtinTypes, {left, right});
         }
     }
 
-    if (newParts.empty())
-        return builtinTypes->neverType;
-    else if (newParts.size() == 1)
-        return *begin(newParts);
-    else
-        return arena->addType(UnionType{std::vector<TypeId>(begin(newParts), end(newParts))});
+    return ub.build();
 }
 
 TypeId TypeSimplifier::intersectNegatedUnion(TypeId left, TypeId right)
@@ -890,7 +915,7 @@ TypeId TypeSimplifier::intersectNegatedUnion(TypeId left, TypeId right)
     LUAU_ASSERT(negatedUnion);
 
     bool changed = false;
-    std::set<TypeId> newParts;
+    TypeIds newParts;
 
     for (TypeId part : negatedUnion)
     {
@@ -939,22 +964,19 @@ TypeId TypeSimplifier::intersectNegatedUnion(TypeId left, TypeId right)
 
     if (!changed)
         return right;
-    else
-        return intersectFromParts(std::move(newParts));
+
+    return intersectFromParts(std::move(newParts));
 }
 
 std::optional<TypeId> TypeSimplifier::basicIntersectWithTruthy(TypeId target) const
 {
     target = follow(target);
 
-    if (FFlag::LuauRefineTablesWithReadType)
-    {
-        if (isApproximatelyTruthyType(target))
-            return target;
+    if (isApproximatelyTruthyType(target))
+        return target;
 
-        if (isApproximatelyFalsyType(target))
-            return builtinTypes->neverType;
-    }
+    if (isApproximatelyFalsyType(target))
+        return builtinTypes->neverType;
 
     if (is<UnknownType>(target))
         return builtinTypes->truthyType;
@@ -992,14 +1014,11 @@ std::optional<TypeId> TypeSimplifier::basicIntersectWithFalsy(TypeId target) con
 {
     target = follow(target);
 
-    if (FFlag::LuauRefineTablesWithReadType)
-    {
-        if (isApproximatelyTruthyType(target))
-            return builtinTypes->neverType;
+    if (isApproximatelyTruthyType(target))
+        return builtinTypes->neverType;
 
-        if (isApproximatelyFalsyType(target))
-            return target;
-    }
+    if (isApproximatelyFalsyType(target))
+        return target;
 
     if (is<NeverType, ErrorType>(target))
         return target;
@@ -1047,9 +1066,8 @@ TypeId TypeSimplifier::intersectTypeWithNegation(TypeId left, TypeId right)
     {
         // ~(A | B) & C
         // (~A & C) & (~B & C)
-
         bool changed = false;
-        std::set<TypeId> newParts;
+        TypeIds newParts;
 
         for (TypeId part : ut)
         {
@@ -1088,8 +1106,8 @@ TypeId TypeSimplifier::intersectTypeWithNegation(TypeId left, TypeId right)
 
         if (!changed)
             return right;
-        else
-            return intersectFromParts(std::move(newParts));
+
+        return intersectFromParts(std::move(newParts));
     }
 
     if (auto rightUnion = get<UnionType>(right))
@@ -1210,10 +1228,10 @@ TypeId TypeSimplifier::intersectIntersectionWithType(TypeId left, TypeId right)
     LUAU_ASSERT(leftIntersection);
 
     if (leftIntersection->parts.size() > (size_t)DFInt::LuauSimplificationComplexityLimit)
-        return arena->addType(IntersectionType{{left, right}});
+        return addIntersection(arena, builtinTypes, {left, right});
 
     bool changed = false;
-    std::set<TypeId> newParts;
+    TypeIds newParts;
 
     for (TypeId part : leftIntersection)
     {
@@ -1254,6 +1272,7 @@ TypeId TypeSimplifier::intersectIntersectionWithType(TypeId left, TypeId right)
 
     if (!changed)
         return left;
+
     return intersectFromParts(std::move(newParts));
 }
 
@@ -1312,18 +1331,15 @@ std::optional<TypeId> TypeSimplifier::basicIntersect(TypeId left, TypeId right)
 
     if (const auto [lt, rt] = get2<TableType, TableType>(left, right); lt && rt)
     {
-        if (1 == lt->props.size())
+        if (1 == lt->props.size() && lt->state == TableState::Sealed)
         {
             const auto [propName, leftProp] = *begin(lt->props);
+            const bool leftPropIsRefinable = leftProp.isShared() || leftProp.isReadOnly();
 
             auto it = rt->props.find(propName);
-            if (it != rt->props.end() && leftProp.isShared() && it->second.isShared())
+            if (it != rt->props.end() && leftPropIsRefinable && it->second.isShared())
             {
-                Relation r;
-                if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
-                    r = relate(*leftProp.readTy, *it->second.readTy);
-                else
-                    r = relate(leftProp.type_DEPRECATED(), it->second.type_DEPRECATED());
+                Relation r = relate(*leftProp.readTy, *it->second.readTy);
 
                 switch (r)
                 {
@@ -1333,15 +1349,23 @@ std::optional<TypeId> TypeSimplifier::basicIntersect(TypeId left, TypeId right)
                 case Relation::Coincident:
                     return right;
                 case Relation::Subset:
-                    if (1 == rt->props.size())
+                {
+                    // If T <: U, L = { x: T, ... }, R = { read x: U, ... }
+                    //
+                    // Then L & R == L
+                    //
+                    // This also holds if L is exact.
+                    const bool rightIsSimple = 1 == rt->props.size() && !rt->indexer.has_value();
+                    if (rightIsSimple && leftProp.isShared())
                         return left;
                     break;
+                }
                 default:
                     break;
                 }
             }
         }
-        else if (1 == rt->props.size())
+        else if (1 == rt->props.size() && rt->state == TableState::Sealed)
             return basicIntersect(right, left);
 
         // If two tables have disjoint properties and indexers, we can combine them.
@@ -1362,53 +1386,34 @@ std::optional<TypeId> TypeSimplifier::basicIntersect(TypeId left, TypeId right)
 
             if (areDisjoint)
             {
-                TableType::Props mergedProps = lt->props;
-                for (const auto& [name, rightProp] : rt->props)
-                    mergedProps[name] = rightProp;
+                TableType merged{TableState::Sealed, TypeLevel{}, lt->scope};
+                merged.props = lt->props;
 
-                return arena->addType(TableType{mergedProps, std::nullopt, TypeLevel{}, lt->scope, TableState::Sealed});
+                for (const auto& [name, rightProp] : rt->props)
+                    merged.props[name] = rightProp;
+
+                return arena->addType(std::move(merged));
             }
         }
 
         return std::nullopt;
     }
 
-    if (FFlag::LuauRefineTablesWithReadType)
-    {
-        if (isApproximatelyTruthyType(left))
-            if (auto res = basicIntersectWithTruthy(right))
-                return res;
+    if (isApproximatelyTruthyType(left))
+        if (auto res = basicIntersectWithTruthy(right))
+            return res;
 
-        if (isApproximatelyTruthyType(right))
-            if (auto res = basicIntersectWithTruthy(left))
-                return res;
+    if (isApproximatelyTruthyType(right))
+        if (auto res = basicIntersectWithTruthy(left))
+            return res;
 
-        if (isApproximatelyFalsyType(left))
-            if (auto res = basicIntersectWithFalsy(right))
-                return res;
+    if (isApproximatelyFalsyType(left))
+        if (auto res = basicIntersectWithFalsy(right))
+            return res;
 
-        if (isApproximatelyFalsyType(right))
-            if (auto res = basicIntersectWithFalsy(left))
-                return res;
-    }
-    else
-    {
-        if (isTruthyType_DEPRECATED(left))
-            if (auto res = basicIntersectWithTruthy(right))
-                return res;
-
-        if (isTruthyType_DEPRECATED(right))
-            if (auto res = basicIntersectWithTruthy(left))
-                return res;
-
-        if (isFalsyType_DEPRECATED(left))
-            if (auto res = basicIntersectWithFalsy(right))
-                return res;
-
-        if (isFalsyType_DEPRECATED(right))
-            if (auto res = basicIntersectWithFalsy(left))
-                return res;
-    }
+    if (isApproximatelyFalsyType(right))
+        if (auto res = basicIntersectWithFalsy(left))
+            return res;
 
 
     Relation relation = relate(left, right);
@@ -1443,9 +1448,9 @@ TypeId TypeSimplifier::intersect(TypeId left, TypeId right)
         return right;
     if (get<UnknownType>(right) && !get<ErrorType>(left))
         return left;
-    if (FFlag::LuauSimplifyAnyAndUnion && get<AnyType>(left) && get<UnionType>(right))
+    if (get<AnyType>(left) && get<UnionType>(right))
         return union_(builtinTypes->errorType, right);
-    if (FFlag::LuauSimplifyAnyAndUnion && get<UnionType>(left) && get<AnyType>(right))
+    if (get<UnionType>(left) && get<AnyType>(right))
         return union_(builtinTypes->errorType, left);
     if (get<AnyType>(left))
         return arena->addType(UnionType{{right, builtinTypes->errorType}});
@@ -1476,28 +1481,28 @@ TypeId TypeSimplifier::intersect(TypeId left, TypeId right)
     if (isTypeVariable(left))
     {
         blockedTypes.insert(left);
-        return arena->addType(IntersectionType{{left, right}});
+        return addIntersection(arena, builtinTypes, {left, right});
     }
 
     if (isTypeVariable(right))
     {
         blockedTypes.insert(right);
-        return arena->addType(IntersectionType{{left, right}});
+        return addIntersection(arena, builtinTypes, {left, right});
     }
 
-    if (auto ut = get<UnionType>(left))
+    if (get<UnionType>(left))
     {
         if (get<UnionType>(right))
             return intersectUnions(left, right);
         else
             return intersectUnionWithType(left, right);
     }
-    else if (auto ut = get<UnionType>(right))
+    else if (get<UnionType>(right))
         return intersectUnionWithType(right, left);
 
-    if (auto it = get<IntersectionType>(left))
+    if (get<IntersectionType>(left))
         return intersectIntersectionWithType(left, right);
-    else if (auto it = get<IntersectionType>(right))
+    else if (get<IntersectionType>(right))
         return intersectIntersectionWithType(right, left);
 
     if (get<NegationType>(left))
@@ -1532,7 +1537,9 @@ TypeId TypeSimplifier::union_(TypeId left, TypeId right)
     if (auto leftUnion = get<UnionType>(left))
     {
         bool changed = false;
-        std::set<TypeId> newParts;
+
+        UnionBuilder ub(arena, builtinTypes);
+        ub.reserve(leftUnion->options.size());
         for (TypeId part : leftUnion)
         {
             if (get<NeverType>(part))
@@ -1548,12 +1555,12 @@ TypeId TypeSimplifier::union_(TypeId left, TypeId right)
             case Relation::Superset:
                 return left;
             case Relation::Subset:
-                newParts.insert(right);
+                ub.add(right);
                 changed = true;
                 break;
             default:
-                newParts.insert(part);
-                newParts.insert(right);
+                ub.add(part);
+                ub.add(right);
                 changed = true;
                 break;
             }
@@ -1561,15 +1568,12 @@ TypeId TypeSimplifier::union_(TypeId left, TypeId right)
 
         if (!changed)
             return left;
-        if (0 == newParts.size())
-        {
-            // If the left-side is changed but has no parts, then the left-side union is uninhabited.
+
+        // If the left-side is changed but has no parts, then the left-side union is uninhabited.
+        if (ub.size() == 0)
             return right;
-        }
-        else if (1 == newParts.size())
-            return *begin(newParts);
-        else
-            return arena->addType(UnionType{std::vector<TypeId>{begin(newParts), end(newParts)}});
+
+        return ub.build();
     }
     else if (get<UnionType>(right))
         return union_(right, left);
@@ -1596,12 +1600,75 @@ TypeId TypeSimplifier::union_(TypeId left, TypeId right)
         }
     }
 
+    if (const auto [lt, rt] = get2<TableType, TableType>(left, right); lt && rt)
+    {
+        if (1 == lt->props.size() && 1 == rt->props.size())
+        {
+            const auto [propName, leftProp] = *begin(lt->props);
+            const auto [rightPropName, rightProp] = *begin(rt->props);
+
+            if (rightPropName != propName)
+                return arena->addType(UnionType{{left, right}});
+
+            // Consider:
+            //
+            //  { prop: number? } | { prop: string? }
+            //
+            // Even though these two tables share a property, we cannot
+            // simplify this type any further, otherwise we can, say,
+            // launder a `{ prop: number? }` into a `{ prop: string? }`
+            // and then write a string to it.
+            //
+            // We also elect to not simplify unsealed tables.
+            if (!leftProp.isReadOnly() || !rightProp.isReadOnly() || lt->state != TableState::Sealed || rt->state != TableState::Sealed)
+                return arena->addType(UnionType{{left, right}});
+
+            // At this point, we have two read-only singleton tables, e.g.:
+            //
+            //  { read prop: number? } | { read prop: string? }
+            //
+            // We can relate these two properties and produce a simplified
+            // version, with some special cases.
+
+            switch (relate(*leftProp.readTy, *rightProp.readTy))
+            {
+            case Relation::Coincident:
+            case Relation::Superset:
+                // The left property is a superset (or coincident) of the
+                // right, for example:
+                //
+                //  { read prop: number? } | { read prop: number }
+                //
+                return left;
+            case Relation::Subset:
+                // The left property is a subset of the right, for example:
+                //
+                //  { read prop: nil } | { read prop: false? }
+                //
+                return right;
+            case Relation::Disjoint:
+            case Relation::Intersects:
+                // If we are disjoint *or* there's some overlap, then
+                // we can create a new read-only singleton table with
+                // a single property.
+                //
+                // We probably could do something quicker here for disjoint,
+                // given that the union should just mint a new union type
+                // anyhow.
+                TableType result;
+                result.state = TableState::Sealed;
+                result.props[propName] = Property::readonly(union_(*leftProp.readTy, *rightProp.readTy));
+                return arena->addType(std::move(result));
+            }
+        }
+    }
+
     return arena->addType(UnionType{{left, right}});
 }
 
 TypeId TypeSimplifier::simplify(TypeId ty)
 {
-    DenseHashSet<TypeId> seen{nullptr};
+    DenseHashSet<TypeId> seen;
     return simplify(ty, seen);
 }
 
@@ -1680,7 +1747,7 @@ bool isSimpleDiscriminant(TypeId ty, DenseHashSet<TypeId>& seen)
  */
 bool isSimpleDiscriminant(TypeId ty)
 {
-    DenseHashSet<TypeId> seenSet{nullptr};
+    DenseHashSet<TypeId> seenSet;
     return isSimpleDiscriminant(ty, seenSet);
 }
 
@@ -1903,6 +1970,9 @@ std::optional<TypeId> TypeSimplifier::intersectWithSimpleDiscriminant(TypeId tar
     if (is<AnyType>(target))
         return arena->addType(UnionType{{builtinTypes->errorType, discriminant}});
 
+    if (is<ErrorType>(target))
+        return builtinTypes->errorType;
+
     if (auto nty = get<NegationType>(discriminant))
         return subtractOne(target, nty->ty);
 
@@ -1911,7 +1981,7 @@ std::optional<TypeId> TypeSimplifier::intersectWithSimpleDiscriminant(TypeId tar
 
 std::optional<TypeId> TypeSimplifier::intersectWithSimpleDiscriminant(TypeId target, TypeId discriminant) const
 {
-    DenseHashSet<TypeId> seenSet{nullptr};
+    DenseHashSet<TypeId> seenSet;
     return intersectWithSimpleDiscriminant(target, discriminant, seenSet);
 }
 
@@ -1928,7 +1998,7 @@ SimplifyResult simplifyIntersection(NotNull<BuiltinTypes> builtinTypes, NotNull<
     return SimplifyResult{res, std::move(s.blockedTypes)};
 }
 
-SimplifyResult simplifyIntersection(NotNull<BuiltinTypes> builtinTypes, NotNull<TypeArena> arena, std::set<TypeId> parts)
+SimplifyResult simplifyIntersection(NotNull<BuiltinTypes> builtinTypes, NotNull<TypeArena> arena, TypeIds parts)
 {
     TypeSimplifier s{builtinTypes, arena};
 
@@ -1966,6 +2036,15 @@ std::optional<TypeId> intersectWithSimpleDiscriminant(
     TypeSimplifier s{builtinTypes, arena};
 
     return s.intersectWithSimpleDiscriminant(target, discriminant);
+}
+
+SimplifyResult simplifyWithUnionOfNegation(NotNull<BuiltinTypes> builtinTypes, NotNull<TypeArena> arena, TypeId target, TypeId toBeNegated)
+{
+    TypeSimplifier s{builtinTypes, arena};
+
+    TypeId res = s.union_(target, s.mkNegation(follow(toBeNegated)));
+
+    return SimplifyResult{res, std::move(s.blockedTypes)};
 }
 
 

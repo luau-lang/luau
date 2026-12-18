@@ -2,10 +2,13 @@
 #include "Luau/Common.h"
 #include "Luau/ExperimentalFlags.h"
 
+#include <string>
 #include <string_view>
 
 #include <stdio.h>
 #include <string.h>
+
+LUAU_FASTFLAGVARIABLE(DebugLuauAnalyzeDumpsCFG)
 
 static void setLuauFlag(std::string_view name, bool state)
 {
@@ -15,6 +18,14 @@ static void setLuauFlag(std::string_view name, bool state)
         {
             flag->value = state;
             return;
+        }
+        if (flag->version != 0)
+        {
+            if (name == std::string(flag->name) + std::to_string(flag->version))
+            {
+                flag->value = state;
+                return;
+            }
         }
     }
 

@@ -8,6 +8,8 @@
 #include <endian.h>
 #endif
 
+LUAU_FASTFLAGVARIABLE(LuauBufferVectorLibrary)
+
 #include <string.h>
 
 // while C API returns 'size_t' for binary compatibility in case of future extensions,
@@ -152,6 +154,71 @@ static int buffer_writefp(lua_State* L)
     memcpy((char*)buf + offset, &tmp, sizeof(tmp));
 #else
     memcpy((char*)buf + offset, &val, sizeof(T));
+#endif
+
+    return 0;
+}
+
+// Vector components are always serialized as 'N' contiguous little-endian 32-bit floats, independent of the VM's
+// in-memory 'vector' representation (see the 'f32' suffix on the exposed names). LUA_VECTOR_DOUBLE builds narrow to f32.
+template<int N>
+static int buffer_readvector(lua_State* L)
+{
+    size_t len = 0;
+    void* buf = luaL_checkbuffer(L, 1, &len);
+    int offset = luaL_checkinteger(L, 2);
+
+    if (isoutofbounds(offset, len, N * sizeof(float)))
+        luaL_error(L, "buffer access out of bounds");
+
+    float components[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#if defined(LUAU_BIG_ENDIAN)
+    for (int i = 0; i < N; i++)
+    {
+        uint32_t raw;
+        memcpy(&raw, (char*)buf + offset + i * sizeof(float), sizeof(raw));
+        raw = buffer_swapbe(raw);
+        memcpy(&components[i], &raw, sizeof(raw));
+    }
+#else
+    memcpy(components, (char*)buf + offset, N * sizeof(float));
+#endif
+
+#if LUA_VECTOR_SIZE == 4
+    lua_pushvector(L, components[0], components[1], components[2], components[3]);
+#else
+    lua_pushvector(L, components[0], components[1], components[2]);
+#endif
+
+    return 1;
+}
+
+template<int N>
+static int buffer_writevector(lua_State* L)
+{
+    size_t len = 0;
+    void* buf = luaL_checkbuffer(L, 1, &len);
+    int offset = luaL_checkinteger(L, 2);
+    const LUA_VECTOR_TYPE* vec = luaL_checkvector(L, 3);
+
+    if (isoutofbounds(offset, len, N * sizeof(float)))
+        luaL_error(L, "buffer access out of bounds");
+
+    float components[4];
+    for (int i = 0; i < N; i++)
+        components[i] = float(vec[i]);
+
+#if defined(LUAU_BIG_ENDIAN)
+    for (int i = 0; i < N; i++)
+    {
+        uint32_t raw;
+        memcpy(&raw, &components[i], sizeof(raw));
+        raw = buffer_swapbe(raw);
+        memcpy((char*)buf + offset + i * sizeof(float), &raw, sizeof(raw));
+    }
+#else
+    memcpy((char*)buf + offset, components, N * sizeof(float));
 #endif
 
     return 0;
@@ -358,9 +425,25 @@ static const luaL_Reg bufferlib[] = {
     {NULL, NULL},
 };
 
+static const luaL_Reg buffervectorlib[] = {
+    {"readvectorf32x2", buffer_readvector<2>},
+    {"readvectorf32x3", buffer_readvector<3>},
+    {"writevectorf32x2", buffer_writevector<2>},
+    {"writevectorf32x3", buffer_writevector<3>},
+#if LUA_VECTOR_SIZE == 4
+    {"readvectorf32x4", buffer_readvector<4>},
+    {"writevectorf32x4", buffer_writevector<4>},
+#endif
+    {NULL, NULL},
+};
+
 int luaopen_buffer(lua_State* L)
 {
     luaL_register(L, LUA_BUFFERLIBNAME, bufferlib);
+
+    // register into the buffer table left on the stack by the call above
+    if (FFlag::LuauBufferVectorLibrary)
+        luaL_register(L, NULL, buffervectorlib);
 
     return 1;
 }

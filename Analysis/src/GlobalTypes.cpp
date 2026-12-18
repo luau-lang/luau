@@ -2,6 +2,8 @@
 
 #include "Luau/GlobalTypes.h"
 
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+
 namespace Luau
 {
 
@@ -21,6 +23,11 @@ GlobalTypes::GlobalTypes(NotNull<BuiltinTypes> builtinTypes, SolverMode mode)
     globalScope->addBuiltinTypeBinding("buffer", TypeFun{{}, builtinTypes->bufferType});
     globalScope->addBuiltinTypeBinding("unknown", TypeFun{{}, builtinTypes->unknownType});
     globalScope->addBuiltinTypeBinding("never", TypeFun{{}, builtinTypes->neverType});
+    if (FFlag::DebugLuauUserDefinedClasses)
+    {
+        globalScope->addBuiltinTypeBinding("object", TypeFun{{}, builtinTypes->objectType});
+        globalScope->addBuiltinTypeBinding("class", TypeFun{{}, builtinTypes->classType});
+    }
 
     unfreeze(*builtinTypes->arena);
     TypeId stringMetatableTy = makeStringMetatable(builtinTypes, mode);

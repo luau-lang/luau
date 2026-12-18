@@ -7,14 +7,15 @@
 #include "Luau/DenseHash.h"
 #include "Luau/Normalize.h"
 #include "Luau/NotNull.h"
-#include "Luau/OverloadResolution.h"
+#include "Luau/OverloadResolver.h"
+#include "Luau/SmallVector.h"
 #include "Luau/Subtyping.h"
 #include "Luau/ToString.h"
 #include "Luau/TxnLog.h"
+#include "Luau/BuiltinTypeFunctions.h"
 #include "Luau/Type.h"
 #include "Luau/TypeChecker2.h"
 #include "Luau/TypeFunctionReductionGuesser.h"
-#include "Luau/TypeFwd.h"
 #include "Luau/TypeUtils.h"
 #include "Luau/Unifier2.h"
 #include "Luau/VecDeque.h"
@@ -31,19 +32,7 @@ LUAU_DYNAMIC_FASTINTVARIABLE(LuauTypeFamilyApplicationCartesianProductLimit, 5'0
 // when this value is set to a negative value, guessing will be totally disabled.
 LUAU_DYNAMIC_FASTINTVARIABLE(LuauTypeFamilyUseGuesserDepth, -1);
 
-LUAU_FASTFLAG(DebugLuauEqSatSimplification)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
-
 LUAU_FASTFLAGVARIABLE(DebugLuauLogTypeFamilies)
-LUAU_FASTFLAGVARIABLE(LuauNotAllBinaryTypeFunsHaveDefaults)
-LUAU_FASTFLAG(LuauUpdateGetMetatableTypeSignature)
-LUAU_FASTFLAG(LuauRemoveTypeCallsForReadWriteProps)
-LUAU_FASTFLAGVARIABLE(LuauOccursCheckForRefinement)
-LUAU_FASTFLAGVARIABLE(LuauStuckTypeFunctionsStillDispatch)
-LUAU_FASTFLAG(LuauRefineTablesWithReadType)
-LUAU_FASTFLAGVARIABLE(LuauEmptyStringInKeyOf)
-LUAU_FASTFLAGVARIABLE(LuauAvoidExcessiveTypeCopying)
 
 namespace Luau
 {
@@ -52,18 +41,47 @@ using TypeOrTypePackIdSet = DenseHashSet<const void*>;
 
 struct InstanceCollector : TypeOnceVisitor
 {
-    DenseHashSet<TypeId> recordedTys{nullptr};
+    DenseHashSet<TypeId> recordedTys;
     VecDeque<TypeId> tys;
-    DenseHashSet<TypePackId> recordedTps{nullptr};
+    DenseHashSet<TypePackId> recordedTps;
     VecDeque<TypePackId> tps;
-    TypeOrTypePackIdSet shouldGuess{nullptr};
+    TypeOrTypePackIdSet shouldGuess;
     std::vector<const void*> typeFunctionInstanceStack;
     std::vector<TypeId> cyclicInstance;
+    TypeFunctionAbsenceCache* cache = nullptr;
+    SmallVector<TypeId, 16> visitedTys;
+    SmallVector<TypePackId, 16> visitedTps;
 
-
-    InstanceCollector()
-        : TypeOnceVisitor("InstanceCollector")
+    explicit InstanceCollector(TypeFunctionAbsenceCache* cache)
+        : TypeOnceVisitor("InstanceCollector", /* skipBoundTypes */ true)
+        , cache(cache)
     {
+    }
+
+    bool visit(TypeId ty) override
+    {
+        if (cache)
+        {
+            if (cache->types.contains(ty))
+                return false;
+
+            visitedTys.push_back(ty);
+        }
+
+        return true;
+    }
+
+    bool visit(TypePackId tp) override
+    {
+        if (cache)
+        {
+            if (cache->typePacks.contains(tp))
+                return false;
+
+            visitedTps.push_back(tp);
+        }
+
+        return true;
     }
 
     bool visit(TypeId ty, const TypeFunctionInstanceType& tfit) override
@@ -153,7 +171,7 @@ struct UnscopedGenericFinder : TypeOnceVisitor
     bool foundUnscoped = false;
 
     UnscopedGenericFinder()
-        : TypeOnceVisitor("UnscopedGenericFinder")
+        : TypeOnceVisitor("UnscopedGenericFinder", /* skipBoundTypes */ true)
     {
     }
 
@@ -216,7 +234,7 @@ struct TypeFunctionReducer
     VecDeque<TypePackId> queuedTps;
     TypeOrTypePackIdSet shouldGuess;
     std::vector<TypeId> cyclicTypeFunctions;
-    TypeOrTypePackIdSet irreducible{nullptr};
+    TypeOrTypePackIdSet irreducible;
     FunctionGraphReductionResult result;
     bool force = false;
 
@@ -267,41 +285,10 @@ struct TypeFunctionReducer
         Okay,
     };
 
-    SkipTestResult DEPRECATED_testForSkippability(TypeId ty)
-    {
-        ty = follow(ty);
-
-        if (is<TypeFunctionInstanceType>(ty))
-        {
-            for (auto t : cyclicTypeFunctions)
-            {
-                if (ty == t)
-                    return SkipTestResult::CyclicTypeFunction;
-            }
-
-            if (!irreducible.contains(ty))
-                return SkipTestResult::Defer;
-
-            return SkipTestResult::Irreducible;
-        }
-        else if (is<GenericType>(ty))
-        {
-            if (FFlag::LuauEagerGeneralization4)
-                return SkipTestResult::Generic;
-            else
-                return SkipTestResult::Irreducible;
-        }
-
-        return SkipTestResult::Okay;
-    }
-
     SkipTestResult testForSkippability(TypeId ty)
     {
-        if (!FFlag::LuauEagerGeneralization4)
-            return DEPRECATED_testForSkippability(ty);
-
         VecDeque<TypeId> queue;
-        DenseHashSet<TypeId> seen{nullptr};
+        DenseHashSet<TypeId> seen;
 
         queue.push_back(follow(ty));
 
@@ -315,13 +302,11 @@ struct TypeFunctionReducer
 
             if (auto tfit = get<TypeFunctionInstanceType>(t))
             {
-                if (FFlag::LuauStuckTypeFunctionsStillDispatch)
-                {
-                    if (tfit->state == TypeFunctionInstanceState::Stuck)
-                        return SkipTestResult::Stuck;
-                    else if (tfit->state == TypeFunctionInstanceState::Solved)
-                        return SkipTestResult::Generic;
-                }
+                if (tfit->state == TypeFunctionInstanceState::Stuck)
+                    return SkipTestResult::Stuck;
+                else if (tfit->state == TypeFunctionInstanceState::Solved)
+                    return SkipTestResult::Generic;
+
                 for (auto cyclicTy : cyclicTypeFunctions)
                 {
                     if (t == cyclicTy)
@@ -360,10 +345,7 @@ struct TypeFunctionReducer
         }
         else if (is<GenericTypePack>(ty))
         {
-            if (FFlag::LuauEagerGeneralization4)
-                return SkipTestResult::Generic;
-            else
-                return SkipTestResult::Irreducible;
+            return SkipTestResult::Generic;
         }
 
         return SkipTestResult::Okay;
@@ -372,6 +354,8 @@ struct TypeFunctionReducer
     template<typename T>
     void replace(T subject, T replacement)
     {
+        static_assert(std::is_same_v<T, TypeId> || std::is_same_v<T, TypePackId>, "Can only replace types or type packs");
+
         if (subject->owningArena != ctx->arena.get())
         {
             result.errors.emplace_back(location, InternalError{"Attempting to modify a type function instance from another arena"});
@@ -425,7 +409,15 @@ struct TypeFunctionReducer
             result.messages.emplace_back(location, UserDefinedTypeFunctionError{std::move(message)});
 
         if (reduction.result)
+        {
             replace(subject, *reduction.result);
+            for (auto ty : ctx->freshInstances)
+            {
+                queuedTys.push_back(ty);
+                if (ctx->solver)
+                    ctx->pushConstraint(ReduceConstraint{ty});
+            }
+        }
         else
         {
             irreducible.insert(subject);
@@ -438,26 +430,29 @@ struct TypeFunctionReducer
                 if (FFlag::DebugLuauLogTypeFamilies)
                     printf("%s is uninhabited\n", toString(subject, {true}).c_str());
 
-                if (FFlag::LuauStuckTypeFunctionsStillDispatch)
+                if (getState(subject) == TypeFunctionInstanceState::Unsolved)
                 {
-                    if (getState(subject) == TypeFunctionInstanceState::Unsolved)
+                    if (reduction.reductionStatus == Reduction::Erroneous)
+                        setState(subject, TypeFunctionInstanceState::Stuck);
+                    else if (reduction.reductionStatus == Reduction::Irreducible)
+                        setState(subject, TypeFunctionInstanceState::Solved);
+                    else if (reduction.reductionStatus == Reduction::MaybeOk)
                     {
-                        if (reduction.reductionStatus == Reduction::Erroneous)
-                            setState(subject, TypeFunctionInstanceState::Stuck);
-                        else if (reduction.reductionStatus == Reduction::Irreducible)
-                            setState(subject, TypeFunctionInstanceState::Solved);
-                        else if (reduction.reductionStatus == Reduction::MaybeOk)
-                        {
-                            // We cannot make progress because something is unsolved, but we're also forcing.
-                            setState(subject, TypeFunctionInstanceState::Stuck);
-                        }
-                        else
-                            ctx->ice->ice("Unexpected TypeFunctionInstanceState");
+                        // We cannot make progress because something is unsolved, but we're also forcing.
+                        setState(subject, TypeFunctionInstanceState::Stuck);
                     }
+                    else
+                        ctx->ice->ice("Unexpected TypeFunctionInstanceState");
                 }
 
                 if constexpr (std::is_same_v<T, TypeId>)
-                    result.errors.emplace_back(location, UninhabitedTypeFunction{subject});
+                {
+                    if (const TypeFunctionInstanceType* tf = get<TypeFunctionInstanceType>(subject))
+                    {
+                        if (tf->function != &ctx->builtins->typeFunctions->userFunc)
+                            result.errors.emplace_back(location, UninhabitedTypeFunction{subject});
+                    }
+                }
                 else if constexpr (std::is_same_v<T, TypePackId>)
                     result.errors.emplace_back(location, UninhabitedTypePackFunction{subject});
             }
@@ -483,6 +478,8 @@ struct TypeFunctionReducer
             else
                 LUAU_ASSERT(!"Unreachable");
         }
+
+        ctx->freshInstances.clear();
     }
 
     bool done() const
@@ -500,7 +497,6 @@ struct TypeFunctionReducer
             if (skip == SkipTestResult::Stuck)
             {
                 // SkipTestResult::Stuck cannot happen when this flag is unset.
-                LUAU_ASSERT(FFlag::LuauStuckTypeFunctionsStillDispatch);
                 if (FFlag::DebugLuauLogTypeFamilies)
                     printf("%s is stuck!\n", toString(subject, {true}).c_str());
 
@@ -622,6 +618,9 @@ struct TypeFunctionReducer
                     // Let the caller know this type will not become reducible
                     result.irreducibleTypes.insert(subject);
 
+                    if (getState(subject) == TypeFunctionInstanceState::Unsolved)
+                        setState(subject, TypeFunctionInstanceState::Solved);
+
                     if (FFlag::DebugLuauLogTypeFamilies)
                         printf("Irreducible due to an unscoped generic type\n");
 
@@ -707,7 +706,7 @@ static FunctionGraphReductionResult reduceFunctionsInternal(
     if (ctx->normalizer->sharedState->reentrantTypeReduction)
         return {};
 
-    TypeReductionRentrancyGuard _{ctx->normalizer->sharedState};
+    TypeReductionReentrancyGuard _{ctx->normalizer->sharedState};
     while (!reducer.done())
     {
         reducer.step();
@@ -723,9 +722,18 @@ static FunctionGraphReductionResult reduceFunctionsInternal(
     return std::move(reducer.result);
 }
 
-FunctionGraphReductionResult reduceTypeFunctions(TypeId entrypoint, Location location, NotNull<TypeFunctionContext> ctx, bool force)
+FunctionGraphReductionResult reduceTypeFunctions(
+    TypeId entrypoint,
+    Location location,
+    NotNull<TypeFunctionContext> ctx,
+    bool force,
+    TypeFunctionAbsenceCache* cache
+)
 {
-    InstanceCollector collector;
+    if (cache && cache->types.contains(entrypoint))
+        return {};
+
+    InstanceCollector collector{cache};
 
     try
     {
@@ -737,7 +745,17 @@ FunctionGraphReductionResult reduceTypeFunctions(TypeId entrypoint, Location loc
     }
 
     if (collector.tys.empty() && collector.tps.empty())
+    {
+        if (cache)
+        {
+            for (TypeId t : collector.visitedTys)
+                cache->types.insert(t);
+            for (TypePackId t : collector.visitedTps)
+                cache->typePacks.insert(t);
+        }
+
         return {};
+    }
 
     return reduceFunctionsInternal(
         std::move(collector.tys),
@@ -750,9 +768,18 @@ FunctionGraphReductionResult reduceTypeFunctions(TypeId entrypoint, Location loc
     );
 }
 
-FunctionGraphReductionResult reduceTypeFunctions(TypePackId entrypoint, Location location, NotNull<TypeFunctionContext> ctx, bool force)
+FunctionGraphReductionResult reduceTypeFunctions(
+    TypePackId entrypoint,
+    Location location,
+    NotNull<TypeFunctionContext> ctx,
+    bool force,
+    TypeFunctionAbsenceCache* cache
+)
 {
-    InstanceCollector collector;
+    if (cache && cache->typePacks.contains(entrypoint))
+        return {};
+
+    InstanceCollector collector{cache};
 
     try
     {
@@ -764,7 +791,17 @@ FunctionGraphReductionResult reduceTypeFunctions(TypePackId entrypoint, Location
     }
 
     if (collector.tys.empty() && collector.tps.empty())
+    {
+        if (cache)
+        {
+            for (TypeId t : collector.visitedTys)
+                cache->types.insert(t);
+            for (TypePackId t : collector.visitedTps)
+                cache->typePacks.insert(t);
+        }
+
         return {};
+    }
 
     return reduceFunctionsInternal(
         std::move(collector.tys),
@@ -779,14 +816,9 @@ FunctionGraphReductionResult reduceTypeFunctions(TypePackId entrypoint, Location
 
 bool isPending(TypeId ty, ConstraintSolver* solver)
 {
-    if (FFlag::LuauStuckTypeFunctionsStillDispatch)
-    {
-        if (auto tfit = get<TypeFunctionInstanceType>(ty); tfit && tfit->state == TypeFunctionInstanceState::Unsolved)
-            return true;
-        return is<BlockedType, PendingExpansionType>(ty) || (solver && solver->hasUnresolvedConstraints(ty));
-    }
-    else
-        return is<BlockedType, PendingExpansionType, TypeFunctionInstanceType>(ty) || (solver && solver->hasUnresolvedConstraints(ty));
+    if (auto tfit = get<TypeFunctionInstanceType>(ty); tfit && tfit->state == TypeFunctionInstanceState::Unsolved)
+        return true;
+    return is<BlockedType, PendingExpansionType>(ty) || (solver && solver->hasUnresolvedConstraints(ty));
 }
 
 } // namespace Luau

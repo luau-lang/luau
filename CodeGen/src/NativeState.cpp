@@ -1,11 +1,10 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "NativeState.h"
 
-#include "Luau/UnwindBuilder.h"
-
 #include "CodeGenUtils.h"
 
 #include "lbuiltins.h"
+#include "lclass.h"
 #include "lgc.h"
 #include "ltable.h"
 #include "lfunc.h"
@@ -13,6 +12,8 @@
 
 #include <math.h>
 #include <string.h>
+
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 namespace Luau
 {
@@ -40,7 +41,6 @@ void initFunctions(NativeContext& context)
     context.luaV_dolen = luaV_dolen;
     context.luaV_gettable = luaV_gettable;
     context.luaV_settable = luaV_settable;
-    context.luaV_getimport = luaV_getimport;
     context.luaV_concat = luaV_concat;
 
     context.luaH_getn = luaH_getn;
@@ -60,6 +60,8 @@ void initFunctions(NativeContext& context)
 
     context.luaT_gettm = luaT_gettm;
     context.luaT_objtypenamestr = luaT_objtypenamestr;
+
+    context.luaR_tryconstructobject = luaR_tryconstructobject;
 
     context.libm_exp = exp;
     context.libm_pow = pow;
@@ -86,13 +88,17 @@ void initFunctions(NativeContext& context)
     context.forgLoopTableIter = forgLoopTableIter;
     context.forgLoopNodeIter = forgLoopNodeIter;
     context.forgLoopNonTableFallback = forgLoopNonTableFallback;
+    context.forgLoopNonTableFallback_DEPRECATED = forgLoopNonTableFallback_DEPRECATED;
     context.forgPrepXnextFallback = forgPrepXnextFallback;
     context.callProlog = callProlog;
     context.callEpilogC = callEpilogC;
     context.newUserdata = newUserdata;
+    context.newVector = newVector;
     context.getImport = getImport;
 
     context.callFallback = callFallback;
+    context.callNamecall = callNamecall;
+    context.fastPcallSetup = fastPcallSetup;
 
     context.executeGETGLOBAL = executeGETGLOBAL;
     context.executeSETGLOBAL = executeSETGLOBAL;
@@ -106,6 +112,14 @@ void initFunctions(NativeContext& context)
     context.executeDUPCLOSURE = executeDUPCLOSURE;
     context.executePREPVARARGS = executePREPVARARGS;
     context.executeSETLIST = executeSETLIST;
+
+    if (FFlag::DebugLuauUserDefinedClassesRuntime)
+    {
+        context.executeNEWCLASS = executeNEWCLASS;
+        context.executeNEWCLASSMEMBER = executeNEWCLASSMEMBER;
+        context.executeGETPRIVATEFIELD = executeGETPRIVATEFIELD;
+        context.executeSETPRIVATEFIELD = executeSETPRIVATEFIELD;
+    }
 }
 
 } // namespace CodeGen

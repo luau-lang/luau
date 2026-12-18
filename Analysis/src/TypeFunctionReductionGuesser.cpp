@@ -11,9 +11,7 @@
 #include "Luau/VecDeque.h"
 #include "Luau/VisitType.h"
 
-#include <iostream>
 #include <optional>
-#include <ostream>
 
 namespace Luau
 {
@@ -21,11 +19,11 @@ struct InstanceCollector2 : TypeOnceVisitor
 {
     VecDeque<TypeId> tys;
     VecDeque<TypePackId> tps;
-    DenseHashSet<TypeId> cyclicInstance{nullptr};
-    DenseHashSet<TypeId> instanceArguments{nullptr};
+    DenseHashSet<TypeId> cyclicInstance;
+    DenseHashSet<TypeId> instanceArguments;
 
     InstanceCollector2()
-        : TypeOnceVisitor("InstanceCollector2")
+        : TypeOnceVisitor("InstanceCollector2", /* skipBoundTypes */ true)
     {
     }
 
@@ -169,7 +167,7 @@ TypeFunctionReductionGuessResult TypeFunctionReductionGuesser::guessTypeFunction
         if (get<TypeFunctionInstanceType>(guess))
             continue;
 
-        results.push_back({local->name.value, guess});
+        results.emplace_back(local->name.value, guess);
     }
 
     // Submit a guess for return types
@@ -179,7 +177,7 @@ TypeFunctionReductionGuessResult TypeFunctionReductionGuesser::guessTypeFunction
         recommendedAnnotation = builtins->unknownType;
     else
         recommendedAnnotation = follow(*guessedReturnType);
-    if (auto t = get<TypeFunctionInstanceType>(recommendedAnnotation))
+    if (get<TypeFunctionInstanceType>(recommendedAnnotation))
         recommendedAnnotation = builtins->unknownType;
 
     toInfer.clear();
@@ -265,14 +263,14 @@ std::optional<TypeId> TypeFunctionReductionGuesser::tryAssignOperandType(TypeId 
 {
     // Because we collect innermost instances first, if we see a type function instance as an operand,
     // We try to check if we guessed a type for it
-    if (auto tfit = get<TypeFunctionInstanceType>(ty))
+    if (get<TypeFunctionInstanceType>(ty))
     {
         if (functionReducesTo.contains(ty))
             return {functionReducesTo[ty]};
     }
 
     // If ty is a generic, we need to check if we inferred a substitution
-    if (auto gt = get<GenericType>(ty))
+    if (get<GenericType>(ty))
     {
         if (substitutable.contains(ty))
             return {substitutable[ty]};
@@ -333,12 +331,12 @@ void TypeFunctionReductionGuesser::inferTypeFunctionSubstitutions(TypeId ty, con
         {
             TypeId arg = follow(instance->typeArguments[i]);
             TypeId inference = follow(result.operandInference[i]);
-            if (auto tfit = get<TypeFunctionInstanceType>(arg))
+            if (get<TypeFunctionInstanceType>(arg))
             {
                 if (!functionReducesTo.contains(arg))
                     functionReducesTo.try_insert(arg, inference);
             }
-            else if (auto gt = get<GenericType>(arg))
+            else if (get<GenericType>(arg))
                 substitutable[arg] = inference;
         }
     }

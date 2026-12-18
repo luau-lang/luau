@@ -2,7 +2,6 @@
 #include "Luau/TypeAttach.h"
 
 #include "Luau/Ast.h"
-#include "Luau/Error.h"
 #include "Luau/Module.h"
 #include "Luau/RecursionCounter.h"
 #include "Luau/Scope.h"
@@ -14,23 +13,12 @@
 
 #include <string>
 
-LUAU_FASTFLAG(LuauRemoveTypeCallsForReadWriteProps)
-
 static char* allocateString(Luau::Allocator& allocator, std::string_view contents)
 {
     char* result = (char*)allocator.allocate(contents.size() + 1);
     memcpy(result, contents.data(), contents.size());
     result[contents.size()] = '\0';
 
-    return result;
-}
-
-template<typename... Data>
-static char* allocateString(Luau::Allocator& allocator, const char* format, Data... data)
-{
-    int len = snprintf(nullptr, 0, format, data...);
-    char* result = (char*)allocator.allocate(len + 1);
-    snprintf(result, len + 1, format, data...);
     return result;
 }
 
@@ -45,7 +33,7 @@ static const char* getName(Allocator* allocator, SyntheticNames* syntheticNames,
     char*& n = (*syntheticNames)[&gen];
     if (!n)
     {
-        std::string str = gen.explicitName ? gen.name : generateName(s);
+        std::string str = gen.explicitName ? gen.name : generateName(s, /*isForGeneric*/ true);
         n = static_cast<char*>(allocator->allocate(str.size() + 1));
         strcpy(n, str.c_str());
     }
@@ -59,7 +47,7 @@ static const char* getName(Allocator* allocator, SyntheticNames* syntheticNames,
     char*& n = (*syntheticNames)[&gen];
     if (!n)
     {
-        std::string str = gen.explicitName ? gen.name : generateName(s);
+        std::string str = gen.explicitName ? gen.name : generateName(s, /*isForGeneric*/ true);
         n = static_cast<char*>(allocator->allocate(str.size() + 1));
         strcpy(n, str.c_str());
     }
@@ -197,43 +185,33 @@ public:
 
             char* name = allocateString(*allocator, propName);
 
-            if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
+            if (prop.isShared())
             {
-                if (prop.isShared())
-                {
-                    props.data[idx].name = AstName(name);
-                    props.data[idx].type = Luau::visit(*this, (*prop.readTy)->ty);
-                    props.data[idx].access = AstTableAccess::ReadWrite;
-                    props.data[idx].location = Location();
-                    idx++;
-                }
-                else
-                {
-                    if (prop.readTy)
-                    {
-                        props.data[idx].name = AstName(name);
-                        props.data[idx].type = Luau::visit(*this, (*prop.readTy)->ty);
-                        props.data[idx].access = AstTableAccess::Read;
-                        props.data[idx].location = Location();
-                        idx++;
-                    }
-
-                    if (prop.writeTy)
-                    {
-                        props.data[idx].name = AstName(name);
-                        props.data[idx].type = Luau::visit(*this, (*prop.writeTy)->ty);
-                        props.data[idx].access = AstTableAccess::Write;
-                        props.data[idx].location = Location();
-                        idx++;
-                    }
-                }
+                props.data[idx].name = AstName(name);
+                props.data[idx].type = Luau::visit(*this, (*prop.readTy)->ty);
+                props.data[idx].access = AstTableAccess::ReadWrite;
+                props.data[idx].location = Location();
+                idx++;
             }
             else
             {
-                props.data[idx].name = AstName(name);
-                props.data[idx].type = Luau::visit(*this, prop.type_DEPRECATED()->ty);
-                props.data[idx].location = Location();
-                idx++;
+                if (prop.readTy)
+                {
+                    props.data[idx].name = AstName(name);
+                    props.data[idx].type = Luau::visit(*this, (*prop.readTy)->ty);
+                    props.data[idx].access = AstTableAccess::Read;
+                    props.data[idx].location = Location();
+                    idx++;
+                }
+
+                if (prop.writeTy)
+                {
+                    props.data[idx].name = AstName(name);
+                    props.data[idx].type = Luau::visit(*this, (*prop.writeTy)->ty);
+                    props.data[idx].access = AstTableAccess::Write;
+                    props.data[idx].location = Location();
+                    idx++;
+                }
             }
         }
 
@@ -272,43 +250,33 @@ public:
         {
             char* name = allocateString(*allocator, propName);
 
-            if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
+            if (prop.isShared())
             {
-                if (prop.isShared())
-                {
-                    props.data[idx].name = AstName(name);
-                    props.data[idx].type = Luau::visit(*this, (*prop.readTy)->ty);
-                    props.data[idx].access = AstTableAccess::ReadWrite;
-                    props.data[idx].location = Location();
-                    idx++;
-                }
-                else
-                {
-                    if (prop.readTy)
-                    {
-                        props.data[idx].name = AstName(name);
-                        props.data[idx].type = Luau::visit(*this, (*prop.readTy)->ty);
-                        props.data[idx].access = AstTableAccess::Read;
-                        props.data[idx].location = Location();
-                        idx++;
-                    }
-
-                    if (prop.writeTy)
-                    {
-                        props.data[idx].name = AstName(name);
-                        props.data[idx].type = Luau::visit(*this, (*prop.writeTy)->ty);
-                        props.data[idx].access = AstTableAccess::Write;
-                        props.data[idx].location = Location();
-                        idx++;
-                    }
-                }
+                props.data[idx].name = AstName(name);
+                props.data[idx].type = Luau::visit(*this, (*prop.readTy)->ty);
+                props.data[idx].access = AstTableAccess::ReadWrite;
+                props.data[idx].location = Location();
+                idx++;
             }
             else
             {
-                props.data[idx].name = AstName{name};
-                props.data[idx].type = Luau::visit(*this, prop.type_DEPRECATED()->ty);
-                props.data[idx].location = Location();
-                idx++;
+                if (prop.readTy)
+                {
+                    props.data[idx].name = AstName(name);
+                    props.data[idx].type = Luau::visit(*this, (*prop.readTy)->ty);
+                    props.data[idx].access = AstTableAccess::Read;
+                    props.data[idx].location = Location();
+                    idx++;
+                }
+
+                if (prop.writeTy)
+                {
+                    props.data[idx].name = AstName(name);
+                    props.data[idx].type = Luau::visit(*this, (*prop.writeTy)->ty);
+                    props.data[idx].access = AstTableAccess::Write;
+                    props.data[idx].location = Location();
+                    idx++;
+                }
             }
         }
 
@@ -338,7 +306,7 @@ public:
         size_t numGenerics = 0;
         for (auto it = ftv.generics.begin(); it != ftv.generics.end(); ++it)
         {
-            if (auto gtv = get<GenericType>(*it))
+            if (auto gtv = get<GenericType>(follow(*it)))
                 generics.data[numGenerics++] = allocator->alloc<AstGenericType>(Location(), AstName(gtv->name.c_str()), nullptr);
         }
 
@@ -348,7 +316,7 @@ public:
         size_t numGenericPacks = 0;
         for (auto it = ftv.genericPacks.begin(); it != ftv.genericPacks.end(); ++it)
         {
-            if (auto gtv = get<GenericTypePack>(*it))
+            if (auto gtv = get<GenericTypePack>(follow(*it)))
                 genericPacks.data[numGenericPacks++] = allocator->alloc<AstGenericTypePack>(Location(), AstName(gtv->name.c_str()), nullptr);
         }
 
@@ -460,7 +428,7 @@ public:
     {
         AstArray<AstTypeOrPack> params;
         params.size = 1;
-        params.data = static_cast<AstTypeOrPack*>(allocator->allocate(sizeof(AstType*)));
+        params.data = static_cast<AstTypeOrPack*>(allocator->allocate(sizeof(AstTypeOrPack)));
         params.data[0] = AstTypeOrPack{Luau::visit(*this, ntv.ty->ty), nullptr};
 
         return allocator->alloc<AstTypeReference>(Location(), std::nullopt, AstName("negate"), std::nullopt, Location(), true, params);
@@ -604,7 +572,7 @@ public:
         return result;
     }
 
-    virtual bool visit(AstStatLocal* al) override
+    bool visit(AstStatLocal* al) override
     {
         for (size_t i = 0; i < al->vars.size; ++i)
         {
@@ -627,25 +595,25 @@ public:
         return true;
     }
 
-    virtual bool visit(AstExprLocal* al) override
+    bool visit(AstExprLocal* al) override
     {
         return visitLocal(al->local);
     }
 
-    virtual bool visit(AstStatFor* stat) override
+    bool visit(AstStatFor* stat) override
     {
         visitLocal(stat->var);
         return true;
     }
 
-    virtual bool visit(AstStatForIn* stat) override
+    bool visit(AstStatForIn* stat) override
     {
         for (size_t i = 0; i < stat->vars.size; ++i)
             visitLocal(stat->vars.data[i]);
         return true;
     }
 
-    virtual bool visit(AstExprFunction* fn) override
+    bool visit(AstExprFunction* fn) override
     {
         // TODO: add generics if the inferred type of the function is generic CLI-39908
         for (size_t i = 0; i < fn->args.size; ++i)

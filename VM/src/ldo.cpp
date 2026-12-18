@@ -6,6 +6,7 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "lmem.h"
+#include "ltable.h"
 #include "lvm.h"
 
 #if LUA_USE_LONGJMP
@@ -17,7 +18,7 @@
 
 #include <string.h>
 
-LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauErrorYield, false)
+LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
 
 // keep max stack allocation request under 1GB
 #define MAX_STACK_SIZE (int(1024 / sizeof(TValue)) * 1024 * 1024)
@@ -251,7 +252,9 @@ void luaD_checkCstack(lua_State* L)
         luaD_throw(L, LUA_ERRERR); // error while handling stack error
 }
 
-static void performcall(lua_State* L, StkId func, int nresults)
+static void resume_continue(lua_State* L, ptrdiff_t basecioffset);
+
+static void performcall(lua_State* L, StkId func, int nresults, bool preparereentry)
 {
     if (luau_precall(L, func, nresults) == PCRLUA)
     {                                        // is a Lua function?
@@ -261,11 +264,48 @@ static void performcall(lua_State* L, StkId func, int nresults)
         L->isactive = true;
         luaC_threadbarrier(L);
 
-        luau_execute(L); // call it
+        if (preparereentry)
+        {
+            L->status = SCHEDULED_REENTRY;
+        }
+        else
+        {
+            ptrdiff_t basecioffset = saveci(L, L->ci - 1);
+
+            luau_execute(L);
+
+            // process continuations up to the caller frame
+            // this is needed because even when 'preparereentry' is false, current thread might be yieldable
+            // in that case, luau_execute might exit with unfinished C continuation frames (e.g. pcall)
+            resume_continue(L, basecioffset);
+        }
 
         if (!oldactive)
             L->isactive = false;
     }
+}
+
+// Used to perform yieldable calls from non-call opcodes like FORGLOOP
+bool luaD_performcally(lua_State* L, StkId func, int nresults)
+{
+    if (++L->nCcalls >= LUAI_MAXCCALLS)
+        luaD_checkCstack(L);
+
+    L->baseCcalls++; // Allow yielding across this C call
+
+    L->ci->flags |= LUA_CALLINFO_OPYIELD;
+
+    performcall(L, func, nresults, /* preparereentry */ false);
+
+    if (L->status != LUA_OK)
+        return true;
+
+    L->ci->flags &= ~LUA_CALLINFO_OPYIELD;
+
+    L->baseCcalls--;
+    L->nCcalls--;
+    luaC_checkGC(L);
+    return false;
 }
 
 /*
@@ -274,7 +314,7 @@ static void performcall(lua_State* L, StkId func, int nresults)
 ** When returns, all the results are on the stack, starting at the original
 ** function position.
 */
-void luaD_call(lua_State* L, StkId func, int nresults)
+void luaD_callint(lua_State* L, StkId func, int nresults, bool preparereentry)
 {
     if (++L->nCcalls >= LUAI_MAXCCALLS)
         luaD_checkCstack(L);
@@ -296,28 +336,9 @@ void luaD_call(lua_State* L, StkId func, int nresults)
     ptrdiff_t funcoffset = savestack(L, func);
     ptrdiff_t cioffset = saveci(L, L->ci);
 
-    if (DFFlag::LuauErrorYield)
-    {
-        performcall(L, func, nresults);
-    }
-    else
-    {
-        if (luau_precall(L, func, nresults) == PCRLUA)
-        {                                        // is a Lua function?
-            L->ci->flags |= LUA_CALLINFO_RETURN; // luau_execute will stop after returning from the stack frame
+    performcall(L, func, nresults, preparereentry);
 
-            bool oldactive = L->isactive;
-            L->isactive = true;
-            luaC_threadbarrier(L);
-
-            luau_execute(L); // call it
-
-            if (!oldactive)
-                L->isactive = false;
-        }
-    }
-
-    bool yielded = L->status == LUA_YIELD || L->status == LUA_BREAK;
+    bool yielded = isyielded(L);
 
     if (fromyieldableccall)
     {
@@ -340,6 +361,11 @@ void luaD_call(lua_State* L, StkId func, int nresults)
     luaC_checkGC(L);
 }
 
+void luaD_call(lua_State* L, StkId func, int nresults)
+{
+    luaD_callint(L, func, nresults, /* preparereentry */ false);
+}
+
 // Non-yieldable version of luaD_call, used primarily to call an error handler which cannot yield
 void luaD_callny(lua_State* L, StkId func, int nresults)
 {
@@ -350,9 +376,9 @@ void luaD_callny(lua_State* L, StkId func, int nresults)
 
     ptrdiff_t funcoffset = savestack(L, func);
 
-    performcall(L, func, nresults);
+    performcall(L, func, nresults, /* preparereentry */ false);
 
-    LUAU_ASSERT(L->status != LUA_YIELD && L->status != LUA_BREAK);
+    LUAU_ASSERT(!isyielded(L));
 
     if (nresults != LUA_MULTRET)
         L->top = restorestack(L, funcoffset) + nresults;
@@ -361,7 +387,7 @@ void luaD_callny(lua_State* L, StkId func, int nresults)
     luaC_checkGC(L);
 }
 
-static void seterrorobj(lua_State* L, int errcode, StkId oldtop)
+void luaD_seterrorobj(lua_State* L, int errcode, StkId oldtop)
 {
     switch (errcode)
     {
@@ -385,18 +411,99 @@ static void seterrorobj(lua_State* L, int errcode, StkId oldtop)
     L->top = oldtop + 1;
 }
 
-static void resume_continue(lua_State* L)
+void luaD_preparefinalizestate(lua_State* L, lua_State* co, FinallyResult finresult)
 {
-    // unroll Lua/C combined stack, processing continuations
-    while (L->status == 0 && L->ci > L->base_ci)
+    LUAU_ASSERT(co->finalizers);
+
+    sethvalue(L, L->top, co->finalizers);
+    L->top++;
+    setnvalue(L->top, double(luaH_getn(co->finalizers)));
+    L->top++;
+    setnvalue(L->top, double(finresult));
+    L->top++;
+
+    co->finalizers = nullptr; // we have taken the list for processing
+}
+
+void luaD_preparefinalize(lua_State* L, lua_State* co, FinallyResult finresult)
+{
+    int nres = finresult == FinallyResult::Finished ? cast_int(co->top - co->base) : 1;
+
+    if (!lua_checkstack(L, nres + 3))
+        luaG_runerror(L, "too many results to invoke finalizer");
+
+    luaD_preparefinalizestate(L, co, finresult);
+    lua_xmove(co, L, nres);
+}
+
+int luaD_runfinalizers(lua_State* L, bool returnstatus)
+{
+    int results = lua_gettop(L) - 4;
+    int position = lua_tointeger(L, 3);
+    int status = lua_tointeger(L, 4);
+
+    if (position != 0)
+    {
+        if (!lua_checkstack(L, results + 2))
+        {
+            lua_pushstring(L, "too many results to invoke finalizer");
+            lua_error(L);
+        }
+
+        // decrement the position
+        lua_pushinteger(L, position - 1);
+        lua_replace(L, 3);
+
+        // take the finalizer from the end of the table
+        lua_rawgeti(L, 2, position);
+
+        // push status string
+        lua_pushstring(L, status == FinallyResult::Cancelled ? "cancelled" : (status == FinallyResult::Finished ? "finished" : "error"));
+
+        // copy results over
+        for (int i = 0; i < results; i++)
+            lua_pushvalue(L, 5 + i);
+
+        // pcall with no errfunc makes ourselves the handler for any errors
+        return lua_pcallyieldable(L, results + 1, 0, 0);
+    }
+
+    if (returnstatus)
+    {
+        setbvalue(L->base + (4 - 1), status != FinallyResult::Error); // Replace numerical status with a boolean
+        return results + 1;
+    }
+
+    if (status == FinallyResult::Error)
+        lua_error(L);
+
+    return results;
+}
+
+static void resume_continue(lua_State* L, ptrdiff_t basecioffset)
+{
+    // unroll Luau/C combined stack, processing continuations
+    while ((L->status == LUA_OK || L->status == SCHEDULED_REENTRY) && L->ci > restoreci(L, basecioffset))
     {
         LUAU_ASSERT(L->baseCcalls == L->nCcalls);
+
+        L->status = LUA_OK;
 
         Closure* cl = curr_func(L);
 
         if (cl->isC)
         {
             LUAU_ASSERT(cl->c.cont);
+
+            // fast continuation path for the synthetic pcall/xpcall frame
+            if ((L->ci->flags & LUA_CALLINFO_PCALL) != 0)
+            {
+                luau_pospcallsuccess(L);
+                continue;
+            }
+
+            // continuation can use non-protected calls again
+            L->ci->flags &= ~LUA_CALLINFO_HANDLE;
 
             // C continuation; we expect this to be followed by Lua continuations
             int n = cl->c.cont(L, 0);
@@ -405,11 +512,17 @@ static void resume_continue(lua_State* L)
             if (L->status == LUA_BREAK || L->status == LUA_YIELD)
                 break;
 
+            if (L->status == SCHEDULED_REENTRY)
+                continue;
+
             luau_poscall(L, L->top - n);
         }
         else
         {
-            // Lua continuation; it terminates at the end of the stack or at another C continuation
+            if (L->ci->flags & LUA_CALLINFO_OPYIELD)
+                luau_finishop(L);
+
+            // Luau continuation; it terminates at the end of the stack or at another C continuation
             luau_execute(L);
         }
     }
@@ -419,24 +532,38 @@ static void resume(lua_State* L, void* ud)
 {
     StkId firstArg = cast_to(StkId, ud);
 
-    if (L->status == 0)
+    if (L->status == LUA_OK)
     {
         // start coroutine
         LUAU_ASSERT(L->ci == L->base_ci && firstArg >= L->base);
         if (firstArg == L->base)
             luaG_runerror(L, "cannot resume dead coroutine");
 
-        if (luau_precall(L, firstArg - 1, LUA_MULTRET) != PCRLUA)
-            return;
+        int precallresult = luau_precall(L, firstArg - 1, LUA_MULTRET);
 
-        L->ci->flags |= LUA_CALLINFO_RETURN;
+        // on scheduled reentry, we will continue into the yield-continue block below
+        if (L->status == SCHEDULED_REENTRY)
+        {
+            firstArg = L->base;
+        }
+        else
+        {
+            // C function is either completed or yielded, exit
+            if (precallresult != PCRLUA)
+                return;
+
+            // mark to not return past the current Luau function frame
+            L->ci->flags |= LUA_CALLINFO_RETURN;
+        }
     }
-    else
+
+    // restore from yield or reentry
+    if (L->status != LUA_OK)
     {
         // resume from previous yield or break
         LUAU_ASSERT(firstArg >= L->base);
-        LUAU_ASSERT(L->status == LUA_YIELD || L->status == LUA_BREAK);
-        L->status = 0;
+        LUAU_ASSERT(isyielded(L));
+        L->status = LUA_OK;
 
         Closure* cl = curr_func(L);
 
@@ -461,8 +588,8 @@ static void resume(lua_State* L, void* ud)
         }
     }
 
-    // run continuations from the stack; typically resumes Lua code and pcalls
-    resume_continue(L);
+    // run continuations from the stack; typically resumes Luau code and pcalls
+    resume_continue(L, /* basecioffset */ 0);
 }
 
 static CallInfo* resume_findhandler(lua_State* L)
@@ -480,6 +607,32 @@ static CallInfo* resume_findhandler(lua_State* L)
     return NULL;
 }
 
+static void restore_stack_limit(lua_State* L)
+{
+    LUAU_ASSERT(L->stack_last - L->stack == L->stacksize - EXTRA_STACK);
+    if (L->size_ci > LUAI_MAXCALLS)
+    { // there was an overflow?
+        int inuse = cast_int(L->ci - L->base_ci);
+        if (inuse + 1 < LUAI_MAXCALLS) // can `undo' overflow?
+            luaD_reallocCI(L, LUAI_MAXCALLS);
+    }
+    else
+    {
+        condhardstacktests(luaD_reallocCI(L, L->size_ci));
+    }
+}
+
+static void callerrfunc(lua_State* L, void* ud)
+{
+    StkId errfunc = cast_to(StkId, ud);
+
+    setobj2s(L, L->top, L->top - 1);
+    setobj2s(L, L->top - 1, errfunc);
+    incr_top(L);
+
+    luaD_callny(L, L->top - 2, 1);
+}
+
 static void resume_handle(lua_State* L, void* ud)
 {
     CallInfo* ci = (CallInfo*)ud;
@@ -489,41 +642,74 @@ static void resume_handle(lua_State* L, void* ud)
     LUAU_ASSERT(cl->isC && cl->c.cont);
     LUAU_ASSERT(L->status != 0);
 
-    // restore nCcalls back to base since this might not have happened during error handling
-    L->nCcalls = L->baseCcalls;
-
     // make sure we don't run the handler the second time
     ci->flags &= ~LUA_CALLINFO_HANDLE;
 
-    // restore thread status to 0 since we're handling the error
+    // restore thread status to LUA_OK since we're handling the error
     int status = L->status;
-    L->status = 0;
+
+    L->status = LUA_OK;
 
     // push error object to stack top if it's not already there
     if (status != LUA_ERRRUN)
-        seterrorobj(L, status, L->top);
+        luaD_seterrorobj(L, status, L->top);
+
+    // call user-defined error function
+    if (ci->errfunc != 0)
+    {
+        // save ci pointer - it will be invalidated by callerrfunc call
+        ptrdiff_t old_ci = saveci(L, ci);
+
+        // if errfunc fails, we fail with "error in error handling" or "not enough memory"
+        int err = luaD_rawrunprotected(L, callerrfunc, ci->base + (ci->errfunc - 1));
+
+        // in general we preserve the status, except for cases when the error handler fails
+        // out of memory is treated specially because it's common for it to be cascading, in which case we preserve the code
+        if (err == 0)
+            status = LUA_ERRRUN;
+        else if (status == LUA_ERRMEM && err == LUA_ERRMEM)
+            status = LUA_ERRMEM;
+        else
+            status = LUA_ERRERR;
+
+        luaD_seterrorobj(L, status, L->top - 1);
+
+        ci = restoreci(L, old_ci);
+        ci->errfunc = 0;
+    }
+
+    // restore nCcalls to base for the continuation
+    L->nCcalls = L->baseCcalls;
+
+    // restore the stack frame to the frame with continuation
+    L->ci = ci;
+
+    // close eventual pending closures; this means it's now safe to restore stack
+    luaF_close(L, L->ci->base);
 
     // adjust the stack frame for ci to prepare for cont call
     L->base = ci->base;
     ci->top = L->top;
 
-    // save ci pointer - it will be invalidated by cont call!
-    ptrdiff_t old_ci = saveci(L, ci);
+    restore_stack_limit(L);
 
-    // handle the error in continuation; note that this executes on top of original stack!
     int n = cl->c.cont(L, status);
 
-    // restore the stack frame to the frame with continuation
-    L->ci = restoreci(L, old_ci);
+    if (L->status == SCHEDULED_REENTRY)
+    {
+        // continuation scheduled a reentry into a nested call
+        resume_continue(L, /* basecioffset */ 0);
+        return;
+    }
 
-    // close eventual pending closures; this means it's now safe to restore stack
-    luaF_close(L, L->ci->base);
+    if (L->status != LUA_OK)
+        return;
 
     // finish cont call and restore stack to previous ci top
     luau_poscall(L, L->top - n);
 
     // run remaining continuations from the stack; typically resumes pcalls
-    resume_continue(L);
+    resume_continue(L, /* basecioffset */ 0);
 }
 
 static int resume_error(lua_State* L, const char* msg, int narg)
@@ -534,28 +720,11 @@ static int resume_error(lua_State* L, const char* msg, int narg)
     return LUA_ERRRUN;
 }
 
-static void resume_finish(lua_State* L, int status)
+static int resume_start(lua_State* L, lua_State* from, int nargs)
 {
-    L->nCcalls = L->baseCcalls;
-    L->isactive = false;
-
-    if (status != 0)
-    {                                  // error?
-        L->status = cast_byte(status); // mark thread as `dead'
-        seterrorobj(L, status, L->top);
-        L->ci->top = L->top;
-    }
-    else if (L->status == 0)
-    {
-        expandstacklimit(L, L->top);
-    }
-}
-
-int lua_resume(lua_State* L, lua_State* from, int nargs)
-{
+    api_check(L, nargs >= 0);
     api_check(L, L->top - L->base >= nargs);
 
-    int status;
     if (L->status != LUA_YIELD && L->status != LUA_BREAK && (L->status != 0 || L->ci != L->base_ci))
         return resume_error(L, "cannot resume non-suspended coroutine", nargs);
 
@@ -568,53 +737,111 @@ int lua_resume(lua_State* L, lua_State* from, int nargs)
 
     luaC_threadbarrier(L);
 
-    status = luaD_rawrunprotected(L, resume, L->top - nargs);
+    return LUA_OK;
+}
 
+static int resume_finish(lua_State* L, int status, int oldnCcalls)
+{
     CallInfo* ch = NULL;
-    while (status != 0 && (ch = resume_findhandler(L)) != NULL)
+    while (status != LUA_OK && (ch = resume_findhandler(L)) != NULL)
     {
+        if (lua_isyieldable(L) != 0 && L->global->cb.debugprotectederror)
+        {
+            L->global->cb.debugprotectederror(L);
+
+            // debug hook is only allowed to break
+            if (L->status == LUA_BREAK)
+            {
+                status = LUA_OK;
+                break;
+            }
+        }
+
+        // restore the baseline we established in resume_start
+        L->baseCcalls = oldnCcalls;
+
         L->status = cast_byte(status);
         status = luaD_rawrunprotected(L, resume_handle, ch);
     }
 
-    resume_finish(L, status);
-    --L->nCcalls;
+    // C call count base was set to an incremented value of C call count in resume, so we decrement here
+    L->nCcalls = oldnCcalls - 1;
+
+    // make execution context non-yieldable as we are leaving the resume
+    L->baseCcalls = L->nCcalls;
+
+    L->isactive = false;
+
+    if (status != LUA_OK)
+    {
+        L->status = cast_byte(status);
+        luaD_seterrorobj(L, status, L->top);
+        L->ci->top = L->top;
+    }
+    else if (L->status == LUA_OK)
+    {
+        expandstacklimit(L, L->top);
+    }
+
     return L->status;
+}
+
+// Some profilers can use preresume/postresume to push one Luau execution frame
+// covering the entire resume and pop it on exit. lua_resume never longjmps past its own
+// frame: the resume body runs under luaD_rawrunprotected (which catches and returns a
+// status) and resume_finish only runs continuations under luaD_rawrunprotected, so the
+// pop always executes.
+int lua_resume(lua_State* L, lua_State* from, int nargs)
+{
+    if (int starterror = resume_start(L, from, nargs))
+        return starterror;
+
+    if (LUAU_UNLIKELY(!!L->global->cb.preresume))
+        L->global->cb.preresume(L);
+
+    int oldnCcalls = L->nCcalls;
+
+    int status = luaD_rawrunprotected(L, resume, L->top - nargs);
+
+    int result = resume_finish(L, status, oldnCcalls);
+
+    if (LUAU_UNLIKELY(!!L->global->cb.postresume))
+        L->global->cb.postresume(L);
+
+    return result;
 }
 
 int lua_resumeerror(lua_State* L, lua_State* from)
 {
-    api_check(L, L->top - L->base >= 1);
+    if (int starterror = resume_start(L, from, 1))
+        return starterror;
 
-    int status;
-    if (L->status != LUA_YIELD && L->status != LUA_BREAK && (L->status != 0 || L->ci != L->base_ci))
-        return resume_error(L, "cannot resume non-suspended coroutine", 1);
+    if (LUAU_UNLIKELY(!!L->global->cb.preresume))
+        L->global->cb.preresume(L);
 
-    L->nCcalls = from ? from->nCcalls : 0;
-    if (L->nCcalls >= LUAI_MAXCCALLS)
-        return resume_error(L, "C stack overflow", 1);
+    int oldnCcalls = L->nCcalls;
 
-    L->baseCcalls = ++L->nCcalls;
-    L->isactive = true;
+    int status = LUA_ERRRUN;
 
-    luaC_threadbarrier(L);
-
-    status = LUA_ERRRUN;
-
-    CallInfo* ch = NULL;
-    while (status != 0 && (ch = resume_findhandler(L)) != NULL)
+    if (CallInfo* ci = resume_findhandler(L))
     {
         L->status = cast_byte(status);
-        status = luaD_rawrunprotected(L, resume_handle, ch);
+        status = luaD_rawrunprotected(L, resume_handle, ci);
     }
 
-    resume_finish(L, status);
-    --L->nCcalls;
-    return L->status;
+    int result = resume_finish(L, status, oldnCcalls);
+
+    if (LUAU_UNLIKELY(!!L->global->cb.postresume))
+        L->global->cb.postresume(L);
+
+    return result;
 }
 
 int lua_yield(lua_State* L, int nresults)
 {
+    api_check(L, nresults >= 0);
+    api_check(L, nresults <= L->top - L->base);
+
     if (L->nCcalls > L->baseCcalls)
         luaG_runerror(L, "attempt to yield across metamethod/C-call boundary");
     L->base = L->top - nresults; // protect stack slots below
@@ -632,32 +859,11 @@ int lua_break(lua_State* L)
 
 int lua_isyieldable(lua_State* L)
 {
-    return (L->nCcalls <= L->baseCcalls);
-}
+    if (!FFlag::LuauIsYieldableSimplify)
+        return L->nCcalls <= L->baseCcalls;
 
-static void callerrfunc(lua_State* L, void* ud)
-{
-    StkId errfunc = cast_to(StkId, ud);
-
-    setobj2s(L, L->top, L->top - 1);
-    setobj2s(L, L->top - 1, errfunc);
-    incr_top(L);
-
-    if (DFFlag::LuauErrorYield)
-        luaD_callny(L, L->top - 2, 1);
-    else
-        luaD_call(L, L->top - 2, 1);
-}
-
-static void restore_stack_limit(lua_State* L)
-{
-    LUAU_ASSERT(L->stack_last - L->stack == L->stacksize - EXTRA_STACK);
-    if (L->size_ci > LUAI_MAXCALLS)
-    { // there was an overflow?
-        int inuse = cast_int(L->ci - L->base_ci);
-        if (inuse + 1 < LUAI_MAXCALLS) // can `undo' overflow?
-            luaD_reallocCI(L, LUAI_MAXCALLS);
-    }
+    LUAU_ASSERT(L->nCcalls >= L->baseCcalls);
+    return L->nCcalls == L->baseCcalls;
 }
 
 int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t ef)
@@ -676,7 +882,7 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
         {
             // push error object to stack top if it's not already there
             if (status != LUA_ERRRUN)
-                seterrorobj(L, status, L->top);
+                luaD_seterrorobj(L, status, L->top);
 
             // if errfunc fails, we fail with "error in error handling" or "not enough memory"
             int err = luaD_rawrunprotected(L, callerrfunc, restorestack(L, ef));
@@ -695,7 +901,7 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
         if (!oldactive)
             L->isactive = false;
 
-        bool yieldable = L->nCcalls <= L->baseCcalls; // Inlined logic from 'lua_isyieldable' to avoid potential for an out of line call.
+        bool yieldable = FFlag::LuauIsYieldableSimplify ? lua_isyieldable(L) : (L->nCcalls <= L->baseCcalls);
 
         // restore nCcalls and baseCcalls before calling the debugprotectederror callback which may rely on the proper value to have been restored.
         L->nCcalls = oldnCcalls;
@@ -713,7 +919,7 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
 
         StkId oldtop = restorestack(L, old_top);
         luaF_close(L, oldtop); // close eventual pending closures
-        seterrorobj(L, errstatus, oldtop);
+        luaD_seterrorobj(L, errstatus, oldtop);
         L->ci = restoreci(L, old_ci);
         L->base = L->ci->base;
         restore_stack_limit(L);

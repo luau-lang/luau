@@ -5,31 +5,26 @@
 #include "Luau/Common.h"
 #include "Luau/ConstraintSolver.h"
 #include "Luau/Instantiation.h"
-#include "Luau/OverloadResolution.h"
+#include "Luau/OverloadResolver.h"
 #include "Luau/Scope.h"
 #include "Luau/Simplify.h"
 #include "Luau/Subtyping.h"
 #include "Luau/Type.h"
 #include "Luau/TypeArena.h"
-#include "Luau/TypeFunctionRuntimeBuilder.h"
 #include "Luau/TypeUtils.h"
+#include "Luau/Instantiation2.h"
 #include "Luau/Unifier2.h"
 #include "Luau/UserDefinedTypeFunction.h"
 #include "Luau/VisitType.h"
+#include <algorithm>
+#include <string_view>
 
-LUAU_FASTFLAG(LuauNotAllBinaryTypeFunsHaveDefaults)
-LUAU_FASTFLAG(LuauEmptyStringInKeyOf)
-LUAU_FASTFLAG(LuauRemoveTypeCallsForReadWriteProps)
-LUAU_FASTFLAG(LuauUpdateGetMetatableTypeSignature)
-LUAU_FASTFLAG(LuauRefineTablesWithReadType)
-LUAU_FASTFLAG(LuauAvoidExcessiveTypeCopying)
-LUAU_FASTFLAG(LuauOccursCheckForRefinement)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
-LUAU_FASTFLAG(DebugLuauEqSatSimplification)
-LUAU_FASTFLAG(LuauStuckTypeFunctionsStillDispatch)
 LUAU_DYNAMIC_FASTINT(LuauTypeFamilyApplicationCartesianProductLimit)
+LUAU_DYNAMIC_FASTINTVARIABLE(LuauStepRefineRecursionLimit, 64)
 
-LUAU_FASTFLAGVARIABLE(LuauRefineNoRefineAlways)
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
+LUAU_FASTFLAG(LuauTraverseScopeToFunction)
 
 namespace Luau
 {
@@ -109,22 +104,89 @@ std::optional<TypeFunctionReductionResult<TypeId>> tryDistributeTypeFunctionApp(
         if (results.size() == 1)
             return {{results[0], Reduction::MaybeOk, {}, {}}};
 
-        TypeId resultTy = ctx->arena->addType(TypeFunctionInstanceType{
-            NotNull{&builtinTypeFunctions().unionFunc},
-            std::move(results),
-            {},
-        });
+        TypeId resultTy = ctx->arena->addType(
+            TypeFunctionInstanceType{
+                NotNull{&ctx->builtins->typeFunctions->unionFunc},
+                std::move(results),
+                {},
+            }
+        );
 
-        if (ctx->solver)
-            ctx->pushConstraint(ReduceConstraint{resultTy});
-
-        return {{resultTy, Reduction::MaybeOk, {}, {}}};
+        ctx->freshInstances.emplace_back(resultTy);
+        return {{resultTy, Reduction::MaybeOk}};
     }
 
     return std::nullopt;
 }
 
 } // namespace
+
+static std::optional<TypePackId> solveFunctionCall(NotNull<TypeFunctionContext> ctx, const Location& location, TypeId fnTy, TypePackId argsPack)
+{
+    auto resolver = std::make_unique<OverloadResolver>(
+        ctx->builtins, ctx->arena, ctx->normalizer, ctx->typeFunctionRuntime, ctx->scope, ctx->ice, ctx->limits, location
+    );
+
+    OverloadResolution resolution = resolver->resolveOverload(fnTy, argsPack, location, /* useFreeTypeBounds */ false);
+
+    if (resolution.ok.empty() && resolution.potentialOverloads.empty())
+        return std::nullopt;
+
+    SelectedOverload selected = resolution.getUnambiguousOverload();
+
+    if (!selected.overload.has_value())
+        return std::nullopt;
+
+    TypePackId retPack = ctx->arena->freshTypePack(ctx->scope, Polarity::Positive);
+    TypeId prospectiveFunction = ctx->arena->addType(FunctionType{argsPack, retPack});
+
+    // FIXME: It's too bad that we have to bust out the Unifier here.  We should
+    // be able to know the set of implied constraints and generic substitutions
+    // that are implied by that overload.
+    //
+    // Given that, we should be able to compute the return pack directly.
+
+    Unifier2 unifier{ctx->arena, ctx->builtins, ctx->scope, ctx->ice};
+
+    const UnifyResult unifyResult = unifier.unify(*selected.overload, prospectiveFunction);
+
+    switch (unifyResult)
+    {
+    case Luau::UnifyResult::Ok:
+        break;
+    case Luau::UnifyResult::OccursCheckFailed:
+        return std::nullopt;
+    case Luau::UnifyResult::TooComplex:
+        return std::nullopt;
+    }
+
+    if (!unifier.genericSubstitutions.empty() || !unifier.genericPackSubstitutions.empty())
+    {
+        Subtyping subtyping_DEPRECATED{ctx->builtins, ctx->arena, ctx->normalizer, ctx->typeFunctionRuntime, ctx->ice};
+        auto newRetTp = getApproximateReturnTypeForFunctionCall(*selected.overload).value_or(ctx->builtins->errorTypePack);
+
+        std::optional<TypePackId> subst = instantiate2(
+            ctx->arena, std::move(unifier.genericSubstitutions), std::move(unifier.genericPackSubstitutions), ctx->subtyping, ctx->scope, newRetTp
+        );
+
+        if (!subst)
+            return std::nullopt;
+
+        retPack = *subst;
+    }
+
+    // After we solve for the instantiated function type of this metamethod,
+    // we may have new free types if the metamethod was generic. We capture
+    // these so that they can be generalized later and we don't end up with
+    // free types in type checking.
+    for (const auto& ty : unifier.newFreshTypes)
+        trackInteriorFreeType(ctx->scope, ty);
+
+    for (const auto& tp : unifier.newFreshTypePacks)
+        trackInteriorFreeTypePack(ctx->scope, tp);
+
+    return retPack;
+}
 
 TypeFunctionReductionResult<TypeId> notTypeFunction(
     TypeId instance,
@@ -219,25 +281,8 @@ TypeFunctionReductionResult<TypeId> lenTypeFunction(
     if (isPending(*mmType, ctx->solver))
         return {std::nullopt, Reduction::MaybeOk, {*mmType}, {}};
 
-    const FunctionType* mmFtv = get<FunctionType>(*mmType);
-    if (!mmFtv)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    std::optional<TypeId> instantiatedMmType = instantiate(ctx->builtins, ctx->arena, ctx->limits, ctx->scope, *mmType);
-    if (!instantiatedMmType)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    const FunctionType* instantiatedMmFtv = get<FunctionType>(*instantiatedMmType);
-    if (!instantiatedMmFtv)
-        return {ctx->builtins->errorType, Reduction::MaybeOk, {}, {}};
-
-    TypePackId inferredArgPack = ctx->arena->addTypePack({operandTy});
-    Unifier2 u2{ctx->arena, ctx->builtins, ctx->scope, ctx->ice};
-    if (!u2.unify(inferredArgPack, instantiatedMmFtv->argTypes))
-        return {std::nullopt, Reduction::Erroneous, {}, {}}; // occurs check failed
-
-    Subtyping subtyping{ctx->builtins, ctx->arena, ctx->simplifier, ctx->normalizer, ctx->typeFunctionRuntime, ctx->ice};
-    if (!subtyping.isSubtype(inferredArgPack, instantiatedMmFtv->argTypes, ctx->scope).isSubtype) // TODO: is this the right variance?
+    // We only care that we _can_ solve this function, it doesn't matter what it returns.
+    if (!solveFunctionCall(ctx, ctx->constraint ? ctx->constraint->location : Location{}, *mmType, ctx->arena->addTypePack({operandTy})))
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
     // `len` must return a `number`.
@@ -266,8 +311,7 @@ TypeFunctionReductionResult<TypeId> unmTypeFunction(
     if (isPending(operandTy, ctx->solver))
         return {std::nullopt, Reduction::MaybeOk, {operandTy}, {}};
 
-    if (FFlag::LuauEagerGeneralization4)
-        operandTy = follow(operandTy);
+    operandTy = follow(operandTy);
 
     std::shared_ptr<const NormalizedType> normTy = ctx->normalizer->normalize(operandTy);
 
@@ -302,42 +346,30 @@ TypeFunctionReductionResult<TypeId> unmTypeFunction(
     if (isPending(*mmType, ctx->solver))
         return {std::nullopt, Reduction::MaybeOk, {*mmType}, {}};
 
-    const FunctionType* mmFtv = get<FunctionType>(*mmType);
-    if (!mmFtv)
+    auto result = solveFunctionCall(ctx, ctx->constraint ? ctx->constraint->location : Location{}, *mmType, ctx->arena->addTypePack({operandTy}));
+    if (!result)
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-    std::optional<TypeId> instantiatedMmType = instantiate(ctx->builtins, ctx->arena, ctx->limits, ctx->scope, *mmType);
-    if (!instantiatedMmType)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    const FunctionType* instantiatedMmFtv = get<FunctionType>(*instantiatedMmType);
-    if (!instantiatedMmFtv)
-        return {ctx->builtins->errorType, Reduction::MaybeOk, {}, {}};
-
-    TypePackId inferredArgPack = ctx->arena->addTypePack({operandTy});
-    Unifier2 u2{ctx->arena, ctx->builtins, ctx->scope, ctx->ice};
-    if (!u2.unify(inferredArgPack, instantiatedMmFtv->argTypes))
-        return {std::nullopt, Reduction::Erroneous, {}, {}}; // occurs check failed
-
-    Subtyping subtyping{ctx->builtins, ctx->arena, ctx->simplifier, ctx->normalizer, ctx->typeFunctionRuntime, ctx->ice};
-    if (!subtyping.isSubtype(inferredArgPack, instantiatedMmFtv->argTypes, ctx->scope).isSubtype) // TODO: is this the right variance?
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    if (std::optional<TypeId> ret = first(instantiatedMmFtv->retTypes))
+    if (auto ret = first(*result))
         return {ret, Reduction::MaybeOk, {}, {}};
     else
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 }
 
-TypeFunctionContext::TypeFunctionContext(NotNull<ConstraintSolver> cs, NotNull<Scope> scope, NotNull<const Constraint> constraint)
+TypeFunctionContext::TypeFunctionContext(
+    NotNull<ConstraintSolver> cs,
+    NotNull<Scope> scope,
+    NotNull<const Constraint> constraint,
+    NotNull<Subtyping> subtyping
+)
     : arena(cs->arena)
     , builtins(cs->builtinTypes)
     , scope(scope)
-    , simplifier(cs->simplifier)
     , normalizer(cs->normalizer)
     , typeFunctionRuntime(cs->typeFunctionRuntime)
     , ice(NotNull{&cs->iceReporter})
     , limits(NotNull{&cs->limits})
+    , subtyping(subtyping)
     , solver(cs.get())
     , constraint(constraint.get())
 {
@@ -346,7 +378,11 @@ TypeFunctionContext::TypeFunctionContext(NotNull<ConstraintSolver> cs, NotNull<S
 NotNull<Constraint> TypeFunctionContext::pushConstraint(ConstraintV&& c) const
 {
     LUAU_ASSERT(solver);
-    NotNull<Constraint> newConstraint = solver->pushConstraint(scope, constraint ? constraint->location : Location{}, std::move(c));
+    Location location = constraint ? constraint->location : Location{};
+    NotNull<Constraint> newConstraint =
+        FFlag::LuauCyclicRequireTypeInference
+            ? solver->pushConstraint(scope, location, std::move(c), constraint ? constraint->moduleName : solver->representativeModuleName)
+            : solver->DEPRECATED_pushConstraint(scope, location, std::move(c));
 
     // Every constraint that is blocked on the current constraint must also be
     // blocked on this new one.
@@ -355,6 +391,7 @@ NotNull<Constraint> TypeFunctionContext::pushConstraint(ConstraintV&& c) const
 
     return newConstraint;
 }
+
 
 TypeFunctionReductionResult<TypeId> numericBinopTypeFunction(
     TypeId instance,
@@ -428,45 +465,18 @@ TypeFunctionReductionResult<TypeId> numericBinopTypeFunction(
         return {std::nullopt, Reduction::MaybeOk, {*mmType}, {}};
 
     TypePackId argPack = ctx->arena->addTypePack({lhsTy, rhsTy});
-    SolveResult solveResult;
 
-    if (!reversed)
-        solveResult = solveFunctionCall(
-            ctx->arena,
-            ctx->builtins,
-            ctx->simplifier,
-            ctx->normalizer,
-            ctx->typeFunctionRuntime,
-            ctx->ice,
-            ctx->limits,
-            ctx->scope,
-            location,
-            *mmType,
-            argPack
-        );
-    else
+    if (reversed)
     {
         TypePack* p = getMutable<TypePack>(argPack);
         std::swap(p->head.front(), p->head.back());
-        solveResult = solveFunctionCall(
-            ctx->arena,
-            ctx->builtins,
-            ctx->simplifier,
-            ctx->normalizer,
-            ctx->typeFunctionRuntime,
-            ctx->ice,
-            ctx->limits,
-            ctx->scope,
-            location,
-            *mmType,
-            argPack
-        );
     }
 
-    if (!solveResult.typePackId.has_value())
+    std::optional<TypePackId> retPack = solveFunctionCall(ctx, location, *mmType, argPack);
+    if (!retPack.has_value())
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-    TypePack extracted = extendTypePack(*ctx->arena, ctx->builtins, *solveResult.typePackId, 1);
+    TypePack extracted = extendTypePack(*ctx->arena, ctx->builtins, *retPack, 1);
     if (extracted.head.empty())
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
@@ -652,35 +662,33 @@ TypeFunctionReductionResult<TypeId> concatTypeFunction(
     if (isPending(*mmType, ctx->solver))
         return {std::nullopt, Reduction::MaybeOk, {*mmType}, {}};
 
-    const FunctionType* mmFtv = get<FunctionType>(*mmType);
-    if (!mmFtv)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    std::optional<TypeId> instantiatedMmType = instantiate(ctx->builtins, ctx->arena, ctx->limits, ctx->scope, *mmType);
-    if (!instantiatedMmType)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    const FunctionType* instantiatedMmFtv = get<FunctionType>(*instantiatedMmType);
-    if (!instantiatedMmFtv)
-        return {ctx->builtins->errorType, Reduction::MaybeOk, {}, {}};
-
     std::vector<TypeId> inferredArgs;
     if (!reversed)
         inferredArgs = {lhsTy, rhsTy};
     else
         inferredArgs = {rhsTy, lhsTy};
 
-    TypePackId inferredArgPack = ctx->arena->addTypePack(std::move(inferredArgs));
-    Unifier2 u2{ctx->arena, ctx->builtins, ctx->scope, ctx->ice};
-    if (!u2.unify(inferredArgPack, instantiatedMmFtv->argTypes))
-        return {std::nullopt, Reduction::Erroneous, {}, {}}; // occurs check failed
-
-    Subtyping subtyping{ctx->builtins, ctx->arena, ctx->simplifier, ctx->normalizer, ctx->typeFunctionRuntime, ctx->ice};
-    if (!subtyping.isSubtype(inferredArgPack, instantiatedMmFtv->argTypes, ctx->scope).isSubtype) // TODO: is this the right variance?
+    std::optional<TypePackId> retPack =
+        solveFunctionCall(ctx, ctx->constraint ? ctx->constraint->location : Location{}, *mmType, ctx->arena->addTypePack(std::move(inferredArgs)));
+    if (!retPack)
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-    return {ctx->builtins->stringType, Reduction::MaybeOk, {}, {}};
+    TypePack extracted = extendTypePack(*ctx->arena, ctx->builtins, *retPack, 1);
+    if (extracted.head.empty())
+        return {std::nullopt, Reduction::Erroneous, {}, {}};
+
+    return {extracted.head.front(), Reduction::MaybeOk, {}, {}};
 }
+
+namespace
+{
+bool isBlockedOrUnsolvedType(TypeId ty)
+{
+    if (auto tfit = get<TypeFunctionInstanceType>(ty); tfit && tfit->state == TypeFunctionInstanceState::Unsolved)
+        return true;
+    return is<BlockedType, PendingExpansionType>(ty);
+}
+} // namespace
 
 TypeFunctionReductionResult<TypeId> andTypeFunction(
     TypeId instance,
@@ -711,7 +719,7 @@ TypeFunctionReductionResult<TypeId> andTypeFunction(
     else if (isPending(rhsTy, ctx->solver))
         return {std::nullopt, Reduction::MaybeOk, {rhsTy}, {}};
 
-    // And evalutes to a boolean if the LHS is falsey, and the RHS type if LHS is truthy.
+    // And evaluates to a boolean if the LHS is falsy, and the RHS type if LHS is truthy.
     SimplifyResult filteredLhs = simplifyIntersection(ctx->builtins, ctx->arena, lhsTy, ctx->builtins->falsyType);
     SimplifyResult overallResult = simplifyUnion(ctx->builtins, ctx->arena, rhsTy, filteredLhs.result);
     std::vector<TypeId> blockedTypes{};
@@ -746,22 +754,12 @@ TypeFunctionReductionResult<TypeId> orTypeFunction(
         return {rhsTy, Reduction::MaybeOk, {}, {}};
 
     // check to see if both operand types are resolved enough, and wait to reduce if not
-    if (FFlag::LuauEagerGeneralization4)
-    {
-        if (is<BlockedType, PendingExpansionType, TypeFunctionInstanceType>(lhsTy))
-            return {std::nullopt, Reduction::MaybeOk, {lhsTy}, {}};
-        else if (is<BlockedType, PendingExpansionType, TypeFunctionInstanceType>(rhsTy))
-            return {std::nullopt, Reduction::MaybeOk, {rhsTy}, {}};
-    }
-    else
-    {
-        if (isPending(lhsTy, ctx->solver))
-            return {std::nullopt, Reduction::MaybeOk, {lhsTy}, {}};
-        else if (isPending(rhsTy, ctx->solver))
-            return {std::nullopt, Reduction::MaybeOk, {rhsTy}, {}};
-    }
+    if (isBlockedOrUnsolvedType(lhsTy))
+        return {std::nullopt, Reduction::MaybeOk, {lhsTy}, {}};
+    else if (isBlockedOrUnsolvedType(rhsTy))
+        return {std::nullopt, Reduction::MaybeOk, {rhsTy}, {}};
 
-    // Or evalutes to the LHS type if the LHS is truthy, and the RHS type if LHS is falsy.
+    // Or evaluates to the LHS type if the LHS is truthy, and the RHS type if LHS is falsy.
     SimplifyResult filteredLhs = simplifyIntersection(ctx->builtins, ctx->arena, lhsTy, ctx->builtins->truthyType);
     SimplifyResult overallResult = simplifyUnion(ctx->builtins, ctx->arena, rhsTy, filteredLhs.result);
     std::vector<TypeId> blockedTypes{};
@@ -793,20 +791,10 @@ static TypeFunctionReductionResult<TypeId> comparisonTypeFunction(
     if (lhsTy == instance || rhsTy == instance)
         return {ctx->builtins->neverType, Reduction::MaybeOk, {}, {}};
 
-    if (FFlag::LuauEagerGeneralization4)
-    {
-        if (is<BlockedType, PendingExpansionType, TypeFunctionInstanceType>(lhsTy))
-            return {std::nullopt, Reduction::MaybeOk, {lhsTy}, {}};
-        else if (is<BlockedType, PendingExpansionType, TypeFunctionInstanceType>(rhsTy))
-            return {std::nullopt, Reduction::MaybeOk, {rhsTy}, {}};
-    }
-    else
-    {
-        if (isPending(lhsTy, ctx->solver))
-            return {std::nullopt, Reduction::MaybeOk, {lhsTy}, {}};
-        else if (isPending(rhsTy, ctx->solver))
-            return {std::nullopt, Reduction::MaybeOk, {rhsTy}, {}};
-    }
+    if (isBlockedOrUnsolvedType(lhsTy))
+        return {std::nullopt, Reduction::MaybeOk, {lhsTy}, {}};
+    else if (isBlockedOrUnsolvedType(rhsTy))
+        return {std::nullopt, Reduction::MaybeOk, {rhsTy}, {}};
 
     // Algebra Reduction Rules for comparison type functions
     // Note that comparing to never tells you nothing about the other operand
@@ -877,25 +865,8 @@ static TypeFunctionReductionResult<TypeId> comparisonTypeFunction(
     if (isPending(*mmType, ctx->solver))
         return {std::nullopt, Reduction::MaybeOk, {*mmType}, {}};
 
-    const FunctionType* mmFtv = get<FunctionType>(*mmType);
-    if (!mmFtv)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    std::optional<TypeId> instantiatedMmType = instantiate(ctx->builtins, ctx->arena, ctx->limits, ctx->scope, *mmType);
-    if (!instantiatedMmType)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    const FunctionType* instantiatedMmFtv = get<FunctionType>(*instantiatedMmType);
-    if (!instantiatedMmFtv)
-        return {ctx->builtins->errorType, Reduction::MaybeOk, {}, {}};
-
-    TypePackId inferredArgPack = ctx->arena->addTypePack({lhsTy, rhsTy});
-    Unifier2 u2{ctx->arena, ctx->builtins, ctx->scope, ctx->ice};
-    if (!u2.unify(inferredArgPack, instantiatedMmFtv->argTypes))
-        return {std::nullopt, Reduction::Erroneous, {}, {}}; // occurs check failed
-
-    Subtyping subtyping{ctx->builtins, ctx->arena, ctx->simplifier, ctx->normalizer, ctx->typeFunctionRuntime, ctx->ice};
-    if (!subtyping.isSubtype(inferredArgPack, instantiatedMmFtv->argTypes, ctx->scope).isSubtype) // TODO: is this the right variance?
+    // We only care that we _can_ solve this function, it doesn't matter what it returns.
+    if (!solveFunctionCall(ctx, ctx->constraint ? ctx->constraint->location : Location{}, *mmType, ctx->arena->addTypePack({lhsTy, rhsTy})))
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
     return {ctx->builtins->booleanType, Reduction::MaybeOk, {}, {}};
@@ -1006,25 +977,7 @@ TypeFunctionReductionResult<TypeId> eqTypeFunction(
     if (isPending(*mmType, ctx->solver))
         return {std::nullopt, Reduction::MaybeOk, {*mmType}, {}};
 
-    const FunctionType* mmFtv = get<FunctionType>(*mmType);
-    if (!mmFtv)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    std::optional<TypeId> instantiatedMmType = instantiate(ctx->builtins, ctx->arena, ctx->limits, ctx->scope, *mmType);
-    if (!instantiatedMmType)
-        return {std::nullopt, Reduction::Erroneous, {}, {}};
-
-    const FunctionType* instantiatedMmFtv = get<FunctionType>(*instantiatedMmType);
-    if (!instantiatedMmFtv)
-        return {ctx->builtins->errorType, Reduction::MaybeOk, {}, {}};
-
-    TypePackId inferredArgPack = ctx->arena->addTypePack({lhsTy, rhsTy});
-    Unifier2 u2{ctx->arena, ctx->builtins, ctx->scope, ctx->ice};
-    if (!u2.unify(inferredArgPack, instantiatedMmFtv->argTypes))
-        return {std::nullopt, Reduction::Erroneous, {}, {}}; // occurs check failed
-
-    Subtyping subtyping{ctx->builtins, ctx->arena, ctx->simplifier, ctx->normalizer, ctx->typeFunctionRuntime, ctx->ice};
-    if (!subtyping.isSubtype(inferredArgPack, instantiatedMmFtv->argTypes, ctx->scope).isSubtype) // TODO: is this the right variance?
+    if (!solveFunctionCall(ctx, ctx->constraint ? ctx->constraint->location : Location{}, *mmType, ctx->arena->addTypePack({lhsTy, rhsTy})))
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
     return {ctx->builtins->booleanType, Reduction::MaybeOk, {}, {}};
@@ -1033,10 +986,10 @@ TypeFunctionReductionResult<TypeId> eqTypeFunction(
 // Collect types that prevent us from reducing a particular refinement.
 struct FindRefinementBlockers : TypeOnceVisitor
 {
-    DenseHashSet<TypeId> found{nullptr};
+    DenseHashSet<TypeId> found;
 
     FindRefinementBlockers()
-        : TypeOnceVisitor("FindRefinementBlockers")
+        : TypeOnceVisitor("FindRefinementBlockers", /* skipBoundTypes */ true)
     {
     }
 
@@ -1065,7 +1018,6 @@ struct ContainsRefinableType : TypeOnceVisitor
         : TypeOnceVisitor("ContainsRefinableType", /* skipBoundTypes */ true)
     {
     }
-
 
     bool visit(TypeId ty) override
     {
@@ -1161,7 +1113,7 @@ struct RefineTypeScrubber : public Substitution
                     return true;
             }
         }
-        return false;
+        return ty == needle;
     }
 
     bool ignoreChildren(TypeId ty) override
@@ -1203,7 +1155,10 @@ struct RefineTypeScrubber : public Substitution
             else
                 return ctx->arena->addType(IntersectionType{newParts.take()});
         }
-        return ty;
+        else if (ty == needle)
+            return ctx->builtins->unknownType;
+        else
+            return ty;
     }
 };
 
@@ -1236,7 +1191,7 @@ bool occurs(TypeId haystack, TypeId needle, DenseHashSet<TypeId>& seen)
 
 bool occurs(TypeId haystack, TypeId needle)
 {
-    DenseHashSet<TypeId> seen{nullptr};
+    DenseHashSet<TypeId> seen;
     return occurs(haystack, needle, seen);
 }
 
@@ -1257,53 +1212,51 @@ TypeFunctionReductionResult<TypeId> refineTypeFunction(
 
     TypeId targetTy = follow(typeParams.at(0));
 
-    if (FFlag::LuauOccursCheckForRefinement)
+    // If we end up minting a refine type like:
+    //
+    //  t1 where t1 = refine<T | t1, Y>
+    //
+    // This can create a degenerate set type such as:
+    //
+    //  t1 where t1 = (T | t1) & Y
+    //
+    // Instead, we can clip the recursive part:
+    //
+    //  t1 where t1 = refine<T | t1, Y> => refine<T, Y>
+    if (occurs(targetTy, instance))
     {
-        // If we end up minting a refine type like:
-        //
-        //  t1 where t1 = refine<T | t1, Y>
-        //
-        // This can create a degenerate set type such as:
-        //
-        //  t1 where t1 = (T | t1) & Y
-        //
-        // Instead, we can clip the recursive part:
-        //
-        //  t1 where t1 = refine<T | t1, Y> => refine<T, Y>
-        if (!FFlag::LuauAvoidExcessiveTypeCopying || occurs(targetTy, instance))
-        {
-            RefineTypeScrubber rts{ctx, instance};
-            if (auto result = rts.substitute(targetTy))
-                targetTy = *result;
-        }
+        RefineTypeScrubber rts{ctx, instance};
+        if (auto result = rts.substitute(targetTy))
+            targetTy = *result;
     }
 
     std::vector<TypeId> discriminantTypes;
     for (size_t i = 1; i < typeParams.size(); i++)
-        discriminantTypes.push_back(follow(typeParams.at(i)));
-
-    if (FFlag::LuauRefineNoRefineAlways)
     {
-        bool hasAnyRealRefinements = false;
-        for (auto discriminant : discriminantTypes)
-        {
-            // If the discriminant type is only:
-            // - The `*no-refine*` type or,
-            // - tables, metatables, unions, intersections, functions, or negations _containing_ `*no-refine*`.
-            // There's no point in refining against it.
-            ContainsRefinableType crt;
-            crt.traverse(discriminant);
+        auto discriminant = follow(typeParams[i]);
 
-            hasAnyRealRefinements = hasAnyRealRefinements || crt.found;
-        }
+        // Filter out any top level types that are meaningless to refine
+        // against.
+        if (is<UnknownType, NoRefineType>(discriminant))
+            continue;
 
-        // if we don't have any real refinements, i.e. they're all `*no-refine*`, then we can reduce immediately.
-        if (!hasAnyRealRefinements)
-            return {targetTy, {}};
+        // If the discriminant type is only:
+        // - The `*no-refine*` type (covered above) or;
+        // - tables, metatables, unions, intersections, functions, or
+        //   negations containing `*no-refine*` (covered below).
+        // There's no point in refining against it.
+        ContainsRefinableType crt;
+        crt.traverse(discriminant);
+
+        if (crt.found)
+            discriminantTypes.push_back(discriminant);
     }
 
-    const bool targetIsPending = FFlag::LuauEagerGeneralization4 ? is<BlockedType, PendingExpansionType, TypeFunctionInstanceType>(targetTy)
-                                                                 : isPending(targetTy, ctx->solver);
+    // if we don't have any real refinements, i.e. they're all `*no-refine*`, then we can reduce immediately.
+    if (discriminantTypes.empty())
+        return {targetTy, {}};
+
+    const bool targetIsPending = isBlockedOrUnsolvedType(targetTy);
 
     // check to see if both operand types are resolved enough, and wait to reduce if not
     if (targetIsPending)
@@ -1317,18 +1270,14 @@ TypeFunctionReductionResult<TypeId> refineTypeFunction(
         }
     }
 
-    // If we have a blocked type in the target, we *could* potentially
-    // refine it, but more likely we end up with some type explosion in
-    // normalization.
-    FindRefinementBlockers frb;
-    frb.traverse(targetTy);
-    if (!frb.found.empty())
-        return {std::nullopt, Reduction::MaybeOk, {frb.found.begin(), frb.found.end()}, {}};
+    int stepRefineCount = 0;
 
     // Refine a target type and a discriminant one at a time.
     // Returns result : TypeId, toBlockOn : vector<TypeId>
-    auto stepRefine = [&ctx](TypeId target, TypeId discriminant) -> std::pair<TypeId, std::vector<TypeId>>
+    auto stepRefine = [&stepRefineCount, &ctx](TypeId target, TypeId discriminant) -> std::pair<TypeId, std::vector<TypeId>>
     {
+        RecursionLimiter rl{"BuiltInTypeFunctions::stepRefine", &stepRefineCount, DFInt::LuauStepRefineRecursionLimit};
+
         std::vector<TypeId> toBlock;
         // we need a more complex check for blocking on the discriminant in particular
         FindRefinementBlockers frb;
@@ -1337,105 +1286,95 @@ TypeFunctionReductionResult<TypeId> refineTypeFunction(
         if (!frb.found.empty())
             return {nullptr, {frb.found.begin(), frb.found.end()}};
 
-        if (FFlag::DebugLuauEqSatSimplification)
+        if (auto ty = intersectWithSimpleDiscriminant(ctx->builtins, ctx->arena, target, discriminant))
+            return {*ty, {}};
+
+        // NOTE: This block causes us to refine too early in some cases.
+        if (auto negation = get<NegationType>(discriminant))
         {
-            auto simplifyResult = eqSatSimplify(ctx->simplifier, ctx->arena->addType(IntersectionType{{target, discriminant}}));
-            if (simplifyResult)
-            {
-                if (ctx->solver)
-                {
-                    for (TypeId newTf : simplifyResult->newTypeFunctions)
-                        ctx->pushConstraint(ReduceConstraint{newTf});
-                }
-
-                return {simplifyResult->result, {}};
-            }
-            else
-                return {nullptr, {}};
-        }
-        else
-        {
-            // FFlag::LuauRefineNoRefineAlways moves this check upwards so that it runs even if the thing being refined is pending.
-            if (!FFlag::LuauRefineNoRefineAlways)
-            {
-                // If the discriminant type is only:
-                // - The `*no-refine*` type or,
-                // - tables, metatables, unions, intersections, functions, or negations _containing_ `*no-refine*`.
-                // There's no point in refining against it.
-                ContainsRefinableType crt;
-                crt.traverse(discriminant);
-                if (!crt.found)
-                    return {target, {}};
-            }
-
-            if (FFlag::LuauRefineTablesWithReadType)
-            {
-                if (auto ty = intersectWithSimpleDiscriminant(ctx->builtins, ctx->arena, target, discriminant))
-                    return {*ty, {}};
-            }
-
-            // NOTE: This block causes us to refine too early in some cases.
-            if (auto negation = get<NegationType>(discriminant))
-            {
-                if (auto primitive = get<PrimitiveType>(follow(negation->ty)); primitive && primitive->type == PrimitiveType::NilType)
-                {
-                    SimplifyResult result = simplifyIntersection(ctx->builtins, ctx->arena, target, discriminant);
-                    return {result.result, {}};
-                }
-            }
-
-            // If the target type is a table, then simplification already implements the logic to deal with refinements properly since the
-            // type of the discriminant is guaranteed to only ever be an (arbitrarily-nested) table of a single property type.
-            // We also fire for simple discriminants such as false? and ~(false?): the falsy and truthy types respectively.
-            if (is<TableType>(target) || isTruthyOrFalsyType(discriminant))
+            if (auto primitive = get<PrimitiveType>(follow(negation->ty)); primitive && primitive->type == PrimitiveType::NilType)
             {
                 SimplifyResult result = simplifyIntersection(ctx->builtins, ctx->arena, target, discriminant);
-                if (FFlag::LuauEagerGeneralization4)
+
+                std::vector<TypeId> blocked;
+                for (TypeId ty : result.blockedTypes)
                 {
-                    // Simplification considers free and generic types to be
-                    // 'blocking', but that's not suitable for refine<>.
-                    //
-                    // If we are only blocked on those types, we consider
-                    // the simplification a success and reduce.
-                    if (std::all_of(
-                            begin(result.blockedTypes),
-                            end(result.blockedTypes),
-                            [](auto&& v)
-                            {
-                                return is<FreeType, GenericType>(follow(v));
-                            }
-                        ))
+                    if (is<BlockedType, PendingExpansionType>(follow(ty)))
+                        blocked.push_back(ty);
+                }
+
+                if (auto ut = get<UnionType>(follow(target)))
+                {
+                    for (TypeId option : ut)
                     {
-                        return {result.result, {}};
+                        if (isBlockedOrUnsolvedType(follow(option)))
+                            blocked.push_back(option);
                     }
-                    else
-                        return {nullptr, {result.blockedTypes.begin(), result.blockedTypes.end()}};
                 }
-                else
-                {
-                    if (!result.blockedTypes.empty())
-                        return {nullptr, {result.blockedTypes.begin(), result.blockedTypes.end()}};
-                }
+
+                if (!blocked.empty())
+                    return {nullptr, std::move(blocked)};
+
                 return {result.result, {}};
             }
-
-
-            // In the general case, we'll still use normalization though.
-            TypeId intersection = ctx->arena->addType(IntersectionType{{target, discriminant}});
-            std::shared_ptr<const NormalizedType> normIntersection = ctx->normalizer->normalize(intersection);
-            std::shared_ptr<const NormalizedType> normType = ctx->normalizer->normalize(target);
-
-            // if the intersection failed to normalize, we can't reduce, but know nothing about inhabitance.
-            if (!normIntersection || !normType)
-                return {nullptr, {}};
-
-            TypeId resultTy = ctx->normalizer->typeFromNormal(*normIntersection);
-            // include the error type if the target type is error-suppressing and the intersection we computed is not
-            if (normType->shouldSuppressErrors() && !normIntersection->shouldSuppressErrors())
-                resultTy = ctx->arena->addType(UnionType{{resultTy, ctx->builtins->errorType}});
-
-            return {resultTy, {}};
         }
+
+        // If the target type is a table, then simplification already implements the logic to deal with refinements properly since the
+        // type of the discriminant is guaranteed to only ever be an (arbitrarily-nested) table of a single property type.
+        // We also fire for simple discriminants such as false? and ~(false?): the falsy and truthy types respectively.
+        if (is<TableType>(target) || isTruthyOrFalsyType(discriminant))
+        {
+            SimplifyResult result = simplifyIntersection(ctx->builtins, ctx->arena, target, discriminant);
+            // Simplification considers free and generic types to be
+            // 'blocking', but that's not suitable for refine<>.
+            //
+            // If we are only blocked on those types, we consider
+            // the simplification a success and reduce.
+            if (std::all_of(
+                    begin(result.blockedTypes),
+                    end(result.blockedTypes),
+                    [](TypeId v)
+                    {
+                        return is<FreeType, GenericType>(follow(v));
+                    }
+                ))
+            {
+                return {result.result, {}};
+            }
+            else
+                return {nullptr, {result.blockedTypes.begin(), result.blockedTypes.end()}};
+
+            return {result.result, {}};
+        }
+
+
+        // In the general case, we'll still use normalization though.
+        TypeId intersection = ctx->arena->addType(IntersectionType{{target, discriminant}});
+        std::shared_ptr<const NormalizedType> normIntersection = ctx->normalizer->normalize(intersection);
+        std::shared_ptr<const NormalizedType> normType = ctx->normalizer->normalize(target);
+
+        // if the intersection failed to normalize, we can't reduce, but know nothing about inhabitance.
+        if (!normIntersection || !normType)
+            return {nullptr, {}};
+
+        std::vector<TypeId> blockedTypes;
+
+        for (const auto& [ty, _] : normIntersection->tyvars)
+        {
+            auto followed = follow(ty);
+            if (is<BlockedType>(followed))
+                blockedTypes.emplace_back(followed);
+        }
+
+        if (!blockedTypes.empty())
+            return {nullptr, std::move(blockedTypes)};
+
+        TypeId resultTy = ctx->normalizer->typeFromNormal(*normIntersection);
+        // include the error type if the target type is error-suppressing and the intersection we computed is not
+        if (normType->shouldSuppressErrors() && !normIntersection->shouldSuppressErrors())
+            resultTy = addUnion(ctx->arena, ctx->builtins, {resultTy, ctx->builtins->errorType});
+
+        return {resultTy, {}};
     };
 
     // refine target with each discriminant type in sequence (reverse of insertion order)
@@ -1445,6 +1384,56 @@ TypeFunctionReductionResult<TypeId> refineTypeFunction(
     while (!discriminantTypes.empty())
     {
         TypeId discriminant = discriminantTypes.back();
+
+        discriminant = follow(discriminant);
+
+        // first, we'll see if simplifying the discriminant alone will solve our problem...
+        if (auto ut = get<UnionType>(discriminant))
+        {
+            TypeId workingType = ctx->builtins->neverType;
+
+            for (auto optionAsDiscriminant : ut->options)
+            {
+                SimplifyResult simplified = simplifyUnion(ctx->builtins, ctx->arena, workingType, optionAsDiscriminant);
+
+                if (!simplified.blockedTypes.empty())
+                    return {std::nullopt, Reduction::MaybeOk, {simplified.blockedTypes.begin(), simplified.blockedTypes.end()}, {}};
+
+                workingType = simplified.result;
+            }
+
+            discriminant = workingType;
+        }
+
+        // if not, we try distributivity: a & (b | c) <=> (a & b) | (a & c)
+        if (auto ut = get<UnionType>(discriminant))
+        {
+            TypeId finalRefined = ctx->builtins->neverType;
+
+            for (auto optionAsDiscriminant : ut->options)
+            {
+                auto [refined, blocked] = stepRefine(target, follow(optionAsDiscriminant));
+
+                if (blocked.empty() && refined == nullptr)
+                    return {std::nullopt, Reduction::MaybeOk, {}, {}};
+
+                if (!blocked.empty())
+                    return {std::nullopt, Reduction::MaybeOk, blocked, {}};
+
+                SimplifyResult simplified = simplifyUnion(ctx->builtins, ctx->arena, finalRefined, refined);
+
+                if (!simplified.blockedTypes.empty())
+                    return {std::nullopt, Reduction::MaybeOk, {simplified.blockedTypes.begin(), simplified.blockedTypes.end()}, {}};
+
+                finalRefined = simplified.result;
+            }
+
+            target = finalRefined;
+            discriminantTypes.pop_back();
+
+            continue;
+        }
+
         auto [refined, blocked] = stepRefine(target, discriminant);
 
         if (blocked.empty() && refined == nullptr)
@@ -1494,8 +1483,8 @@ TypeFunctionReductionResult<TypeId> singletonTypeFunction(
 struct CollectUnionTypeOptions : TypeOnceVisitor
 {
     NotNull<TypeFunctionContext> ctx;
-    DenseHashSet<TypeId> options{nullptr};
-    DenseHashSet<TypeId> blockingTypes{nullptr};
+    DenseHashSet<TypeId> options;
+    DenseHashSet<TypeId> blockingTypes;
 
     explicit CollectUnionTypeOptions(NotNull<TypeFunctionContext> ctx)
         : TypeOnceVisitor("CollectUnionTypeOptions", /* skipBoundTypes */ true)
@@ -1530,12 +1519,13 @@ struct CollectUnionTypeOptions : TypeOnceVisitor
 
     bool visit(TypeId ty, const TypeFunctionInstanceType& tfit) override
     {
-        if (tfit.function->name != builtinTypeFunctions().unionFunc.name)
+        if (tfit.function->name != ctx->builtins->typeFunctions->unionFunc.name)
         {
             options.insert(ty);
             blockingTypes.insert(ty);
             return false;
         }
+
         return true;
     }
 };
@@ -1627,23 +1617,20 @@ TypeFunctionReductionResult<TypeId> intersectTypeFunction(
     // fold over the types with `simplifyIntersection`
     TypeId resultTy = ctx->builtins->unknownType;
     // collect types which caused intersection to return never
-    DenseHashSet<TypeId> unintersectableTypes{nullptr};
+    DenseHashSet<TypeId> unintersectableTypes;
     for (auto ty : types)
     {
         // skip any `*no-refine*` types.
         if (get<NoRefineType>(ty))
             continue;
 
-        if (FFlag::LuauRefineTablesWithReadType)
+        if (auto simpleResult = intersectWithSimpleDiscriminant(ctx->builtins, ctx->arena, resultTy, ty))
         {
-            if (auto simpleResult = intersectWithSimpleDiscriminant(ctx->builtins, ctx->arena, resultTy, ty))
-            {
-                if (get<NeverType>(*simpleResult))
-                    unintersectableTypes.insert(follow(ty));
-                else
-                    resultTy = *simpleResult;
-                continue;
-            }
+            if (get<NeverType>(*simpleResult))
+                unintersectableTypes.insert(follow(ty));
+            else
+                resultTy = *simpleResult;
+            continue;
         }
 
         SimplifyResult result = simplifyIntersection(ctx->builtins, ctx->arena, resultTy, ty);
@@ -1690,84 +1677,6 @@ TypeFunctionReductionResult<TypeId> intersectTypeFunction(
     return {resultTy, Reduction::MaybeOk, {}, {}};
 }
 
-// computes the keys of `ty` into `result`
-// `isRaw` parameter indicates whether or not we should follow __index metamethods
-// returns `false` if `result` should be ignored because the answer is "all strings"
-bool computeKeysOf_DEPRECATED(TypeId ty, Set<std::string>& result, DenseHashSet<TypeId>& seen, bool isRaw, NotNull<TypeFunctionContext> ctx)
-{
-    // if the type is the top table type, the answer is just "all strings"
-    if (get<PrimitiveType>(ty))
-        return false;
-
-    // if we've already seen this type, we can do nothing
-    if (seen.contains(ty))
-        return true;
-    seen.insert(ty);
-
-    // if we have a particular table type, we can insert the keys
-    if (auto tableTy = get<TableType>(ty))
-    {
-        if (tableTy->indexer)
-        {
-            // if we have a string indexer, the answer is, again, "all strings"
-            if (isString(tableTy->indexer->indexType))
-                return false;
-        }
-
-        for (auto [key, _] : tableTy->props)
-            result.insert(key);
-        return true;
-    }
-
-    // otherwise, we have a metatable to deal with
-    if (auto metatableTy = get<MetatableType>(ty))
-    {
-        bool res = true;
-
-        if (!isRaw)
-        {
-            // findMetatableEntry demands the ability to emit errors, so we must give it
-            // the necessary state to do that, even if we intend to just eat the errors.
-            ErrorVec dummy;
-
-            std::optional<TypeId> mmType = findMetatableEntry(ctx->builtins, dummy, ty, "__index", Location{});
-            if (mmType)
-                res = res && computeKeysOf_DEPRECATED(*mmType, result, seen, isRaw, ctx);
-        }
-
-        res = res && computeKeysOf_DEPRECATED(metatableTy->table, result, seen, isRaw, ctx);
-
-        return res;
-    }
-
-    if (auto classTy = get<ExternType>(ty))
-    {
-        for (auto [key, _] : classTy->props) // NOLINT(performance-for-range-copy)
-            result.insert(key);
-
-        bool res = true;
-        if (classTy->metatable && !isRaw)
-        {
-            // findMetatableEntry demands the ability to emit errors, so we must give it
-            // the necessary state to do that, even if we intend to just eat the errors.
-            ErrorVec dummy;
-
-            std::optional<TypeId> mmType = findMetatableEntry(ctx->builtins, dummy, ty, "__index", Location{});
-            if (mmType)
-                res = res && computeKeysOf_DEPRECATED(*mmType, result, seen, isRaw, ctx);
-        }
-
-        if (classTy->parent)
-            res = res && computeKeysOf_DEPRECATED(follow(*classTy->parent), result, seen, isRaw, ctx);
-
-        return res;
-    }
-
-    // this should not be reachable since the type should be a valid tables or extern types part from normalization.
-    LUAU_ASSERT(false);
-    return false;
-}
-
 namespace
 {
 
@@ -1776,7 +1685,13 @@ namespace
  * `isRaw` parameter indicates whether or not we should follow __index metamethods
  * returns `false` if `result` should be ignored because the answer is "all strings"
  */
-bool computeKeysOf(TypeId ty, Set<std::optional<std::string>>& result, DenseHashSet<TypeId>& seen, bool isRaw, NotNull<TypeFunctionContext> ctx)
+bool computeKeysOf(
+    TypeId ty,
+    DenseHashSet<std::optional<std::string>>& result,
+    DenseHashSet<TypeId>& seen,
+    bool isRaw,
+    NotNull<TypeFunctionContext> ctx
+)
 {
 
     // if the type is the top table type, the answer is just "all strings"
@@ -1841,8 +1756,8 @@ bool computeKeysOf(TypeId ty, Set<std::optional<std::string>>& result, DenseHash
                 res = res && computeKeysOf(*mmType, result, seen, isRaw, ctx);
         }
 
-        if (classTy->parent)
-            res = res && computeKeysOf(follow(*classTy->parent), result, seen, isRaw, ctx);
+        if (std::optional<TypeId> parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(classTy) : classTy->parent)
+            res = res && computeKeysOf(follow(*parent), result, seen, isRaw, ctx);
 
         return res;
     }
@@ -1885,201 +1800,119 @@ TypeFunctionReductionResult<TypeId> keyofFunctionImpl(
         normTy->hasThreads() || normTy->hasBuffers() || normTy->hasFunctions() || normTy->hasTyvars())
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-    if (FFlag::LuauEmptyStringInKeyOf)
+    // We're going to collect the keys in here, and we use optional strings
+    // so that we can differentiate between the empty string and _no_ string.
+    DenseHashSet<std::optional<std::string>> keys;
+
+    // computing the keys for extern types
+    if (normTy->hasExternTypes())
     {
-        // We're going to collect the keys in here, and we use optional strings
-        // so that we can differentiate between the empty string and _no_ string.
-        Set<std::optional<std::string>> keys{std::nullopt};
+        LUAU_ASSERT(!normTy->hasTables());
 
-        // computing the keys for extern types
-        if (normTy->hasExternTypes())
+        // seen set for key computation for extern types
+        DenseHashSet<TypeId> seen;
+
+        auto externTypeIter = normTy->externTypes.ordering.begin();
+        auto externTypeIterEnd = normTy->externTypes.ordering.end();
+        LUAU_ASSERT(externTypeIter != externTypeIterEnd); // should be guaranteed by the `hasExternTypes` check earlier
+
+        // collect all the properties from the first class type
+        if (!computeKeysOf(*externTypeIter, keys, seen, isRaw, ctx))
+            return {ctx->builtins->stringType, Reduction::MaybeOk, {}, {}}; // if it failed, we have a top type!
+
+        // we need to look at each class to remove any keys that are not common amongst them all
+        while (++externTypeIter != externTypeIterEnd)
         {
-            LUAU_ASSERT(!normTy->hasTables());
+            seen.clear(); // we'll reuse the same seen set
 
-            // seen set for key computation for extern types
-            DenseHashSet<TypeId> seen{{}};
+            DenseHashSet<std::optional<std::string>> localKeys;
 
-            auto externTypeIter = normTy->externTypes.ordering.begin();
-            auto externTypeIterEnd = normTy->externTypes.ordering.end();
-            LUAU_ASSERT(externTypeIter != externTypeIterEnd); // should be guaranteed by the `hasExternTypes` check earlier
+            // we can skip to the next class if this one is a top type
+            if (!computeKeysOf(*externTypeIter, localKeys, seen, isRaw, ctx))
+                continue;
 
-            // collect all the properties from the first class type
-            if (!computeKeysOf(*externTypeIter, keys, seen, isRaw, ctx))
-                return {ctx->builtins->stringType, Reduction::MaybeOk, {}, {}}; // if it failed, we have a top type!
-
-            // we need to look at each class to remove any keys that are not common amongst them all
-            while (++externTypeIter != externTypeIterEnd)
+            std::vector<std::optional<std::string>> toDelete;
+            for (auto& key : keys)
             {
-                seen.clear(); // we'll reuse the same seen set
-
-                Set<std::optional<std::string>> localKeys{std::nullopt};
-
-                // we can skip to the next class if this one is a top type
-                if (!computeKeysOf(*externTypeIter, localKeys, seen, isRaw, ctx))
-                    continue;
-
-                for (auto& key : keys)
-                {
-                    // remove any keys that are not present in each class
-                    if (!localKeys.contains(key))
-                        keys.erase(key);
-                }
+                // remove any keys that are not present in each class
+                if (!localKeys.contains(key))
+                    toDelete.emplace_back(key);
             }
+
+            for (auto& k : toDelete)
+                keys.erase(k);
         }
-
-        // computing the keys for tables
-        if (normTy->hasTables())
-        {
-            LUAU_ASSERT(!normTy->hasExternTypes());
-
-            // seen set for key computation for tables
-            DenseHashSet<TypeId> seen{{}};
-
-            auto tablesIter = normTy->tables.begin();
-            LUAU_ASSERT(tablesIter != normTy->tables.end()); // should be guaranteed by the `hasTables` check earlier
-
-            // collect all the properties from the first table type
-            if (!computeKeysOf(*tablesIter, keys, seen, isRaw, ctx))
-                return {ctx->builtins->stringType, Reduction::MaybeOk, {}, {}}; // if it failed, we have the top table type!
-
-            // we need to look at each tables to remove any keys that are not common amongst them all
-            while (++tablesIter != normTy->tables.end())
-            {
-                seen.clear(); // we'll reuse the same seen set
-
-                Set<std::optional<std::string>> localKeys{std::nullopt};
-
-                // we can skip to the next table if this one is the top table type
-                if (!computeKeysOf(*tablesIter, localKeys, seen, isRaw, ctx))
-                    continue;
-
-                for (auto& key : keys)
-                {
-                    // remove any keys that are not present in each table
-                    if (!localKeys.contains(key))
-                        keys.erase(key);
-                }
-            }
-        }
-
-        // if the set of keys is empty, `keyof<T>` is `never`
-        if (keys.empty())
-            return {ctx->builtins->neverType, Reduction::MaybeOk, {}, {}};
-
-        // everything is validated, we need only construct our big union of singletons now!
-        std::vector<TypeId> singletons;
-        singletons.reserve(keys.size());
-
-        for (const auto& key : keys)
-        {
-            if (key)
-                singletons.push_back(ctx->arena->addType(SingletonType{StringSingleton{*key}}));
-        }
-
-        // If there's only one entry, we don't need a UnionType.
-        // We can take straight take it from the first entry
-        // because it was added into the type arena already.
-        if (singletons.size() == 1)
-            return {singletons.front(), Reduction::MaybeOk, {}, {}};
-
-        return {ctx->arena->addType(UnionType{std::move(singletons)}), Reduction::MaybeOk, {}, {}};
     }
-    else
+
+    // computing the keys for tables
+    if (normTy->hasTables())
     {
+        LUAU_ASSERT(!normTy->hasExternTypes());
 
-        // we're going to collect the keys in here
-        Set<std::string> keys{{}};
+        // seen set for key computation for tables
+        DenseHashSet<TypeId> seen;
 
-        // computing the keys for extern types
-        if (normTy->hasExternTypes())
+        auto tablesIter = normTy->tables.begin();
+        LUAU_ASSERT(tablesIter != normTy->tables.end()); // should be guaranteed by the `hasTables` check earlier
+
+        // collect all the properties from the first table type
+        if (!computeKeysOf(*tablesIter, keys, seen, isRaw, ctx))
+            return {ctx->builtins->stringType, Reduction::MaybeOk, {}, {}}; // if it failed, we have the top table type!
+
+        // we need to look at each tables to remove any keys that are not common amongst them all
+        while (++tablesIter != normTy->tables.end())
         {
-            LUAU_ASSERT(!normTy->hasTables());
+            seen.clear(); // we'll reuse the same seen set
 
-            // seen set for key computation for extern types
-            DenseHashSet<TypeId> seen{{}};
+            DenseHashSet<std::optional<std::string>> localKeys;
 
-            auto externTypeIter = normTy->externTypes.ordering.begin();
-            auto externTypeIterEnd = normTy->externTypes.ordering.end();
-            LUAU_ASSERT(externTypeIter != externTypeIterEnd); // should be guaranteed by the `hasExternTypes` check earlier
+            // we can skip to the next table if this one is the top table type
+            if (!computeKeysOf(*tablesIter, localKeys, seen, isRaw, ctx))
+                continue;
 
-            // collect all the properties from the first class type
-            if (!computeKeysOf_DEPRECATED(*externTypeIter, keys, seen, isRaw, ctx))
-                return {ctx->builtins->stringType, Reduction::MaybeOk, {}, {}}; // if it failed, we have a top type!
-
-            // we need to look at each class to remove any keys that are not common amongst them all
-            while (++externTypeIter != externTypeIterEnd)
+            std::vector<std::optional<std::string>> toDelete;
+            for (auto& key : keys)
             {
-                seen.clear(); // we'll reuse the same seen set
-
-                Set<std::string> localKeys{{}};
-
-                // we can skip to the next class if this one is a top type
-                if (!computeKeysOf_DEPRECATED(*externTypeIter, localKeys, seen, isRaw, ctx))
-                    continue;
-
-                for (auto& key : keys)
-                {
-                    // remove any keys that are not present in each class
-                    if (!localKeys.contains(key))
-                        keys.erase(key);
-                }
+                // remove any keys that are not present in each table
+                if (!localKeys.contains(key))
+                    keys.erase(key);
             }
+
+            for (auto& k : toDelete)
+                keys.erase(k);
         }
-
-        // computing the keys for tables
-        if (normTy->hasTables())
-        {
-            LUAU_ASSERT(!normTy->hasExternTypes());
-
-            // seen set for key computation for tables
-            DenseHashSet<TypeId> seen{{}};
-
-            auto tablesIter = normTy->tables.begin();
-            LUAU_ASSERT(tablesIter != normTy->tables.end()); // should be guaranteed by the `hasTables` check earlier
-
-            // collect all the properties from the first table type
-            if (!computeKeysOf_DEPRECATED(*tablesIter, keys, seen, isRaw, ctx))
-                return {ctx->builtins->stringType, Reduction::MaybeOk, {}, {}}; // if it failed, we have the top table type!
-
-            // we need to look at each tables to remove any keys that are not common amongst them all
-            while (++tablesIter != normTy->tables.end())
-            {
-                seen.clear(); // we'll reuse the same seen set
-
-                Set<std::string> localKeys{{}};
-
-                // we can skip to the next table if this one is the top table type
-                if (!computeKeysOf_DEPRECATED(*tablesIter, localKeys, seen, isRaw, ctx))
-                    continue;
-
-                for (auto& key : keys)
-                {
-                    // remove any keys that are not present in each table
-                    if (!localKeys.contains(key))
-                        keys.erase(key);
-                }
-            }
-        }
-
-        // if the set of keys is empty, `keyof<T>` is `never`
-        if (keys.empty())
-            return {ctx->builtins->neverType, Reduction::MaybeOk, {}, {}};
-
-        // everything is validated, we need only construct our big union of singletons now!
-        std::vector<TypeId> singletons;
-        singletons.reserve(keys.size());
-
-        for (const std::string& key : keys)
-            singletons.push_back(ctx->arena->addType(SingletonType{StringSingleton{key}}));
-
-        // If there's only one entry, we don't need a UnionType.
-        // We can take straight take it from the first entry
-        // because it was added into the type arena already.
-        if (singletons.size() == 1)
-            return {singletons.front(), Reduction::MaybeOk, {}, {}};
-
-        return {ctx->arena->addType(UnionType{std::move(singletons)}), Reduction::MaybeOk, {}, {}};
     }
+
+    // if the set of keys is empty, `keyof<T>` is `never`
+    if (keys.empty())
+        return {ctx->builtins->neverType, Reduction::MaybeOk, {}, {}};
+
+    // everything is validated, we need only construct our big union of singletons now!
+    std::vector<TypeId> singletons;
+
+    // but first, we'll sort it to keep the union at the end in lexicographic ordering
+    std::vector<std::string_view> sortedKeys;
+    sortedKeys.reserve(keys.size());
+
+    for (const auto& key : keys)
+    {
+        if (key)
+            sortedKeys.emplace_back(*key);
+    }
+
+    std::stable_sort(sortedKeys.begin(), sortedKeys.end());
+    singletons.reserve(sortedKeys.size());
+
+    for (const auto& key : sortedKeys)
+        singletons.push_back(ctx->arena->addType(SingletonType{StringSingleton{std::string{key.data(), key.size()}}}));
+
+    // If there's only one entry, we don't need a UnionType.
+    // We can take straight take it from the first entry
+    // because it was added into the type arena already.
+    if (singletons.size() == 1)
+        return {singletons.front(), Reduction::MaybeOk, {}, {}};
+
+    return {ctx->arena->addType(UnionType{std::move(singletons)}), Reduction::MaybeOk, {}, {}};
 }
 
 TypeFunctionReductionResult<TypeId> keyofTypeFunction(
@@ -2133,20 +1966,15 @@ bool searchPropsAndIndexer(
         if (tblProps.find(stringSingleton->value) != tblProps.end())
         {
 
-            TypeId propTy;
-            if (FFlag::LuauRemoveTypeCallsForReadWriteProps)
-            {
-                Property& prop = tblProps.at(stringSingleton->value);
+            Property& prop = tblProps.at(stringSingleton->value);
 
-                if (prop.readTy)
-                    propTy = follow(*prop.readTy);
-                else if (prop.writeTy)
-                    propTy = follow(*prop.writeTy);
-                else // found the property, but there was no type associated with it
-                    return false;
-            }
-            else
-                propTy = follow(tblProps.at(stringSingleton->value).type_DEPRECATED());
+            TypeId propTy;
+            if (prop.readTy)
+                propTy = follow(*prop.readTy);
+            else if (prop.writeTy)
+                propTy = follow(*prop.writeTy);
+            else // found the property, but there was no type associated with it
+                return false;
 
             // property is a union type -> we need to extend our reduction type
             if (auto propUnionTy = get<UnionType>(propTy))
@@ -2171,11 +1999,11 @@ bool searchPropsAndIndexer(
         if (auto tfit = get<TypeFunctionInstanceType>(indexType))
         {
             // if we have an index function here, it means we're in a cycle, so let's see if it's well-founded if we tie the knot
-            if (tfit->function.get() == &builtinTypeFunctions().indexFunc)
+            if (tfit->function.get() == &ctx->builtins->typeFunctions->indexFunc)
                 indexType = follow(tblIndexer->indexResultType);
         }
 
-        if (isSubtype(ty, indexType, ctx->scope, ctx->builtins, ctx->simplifier, *ctx->ice, SolverMode::New))
+        if (isSubtype(ty, indexType, ctx->arena, ctx->builtins, ctx->scope, ctx->normalizer, ctx->typeFunctionRuntime, ctx->ice))
         {
             TypeId idxResultTy = follow(tblIndexer->indexResultType);
 
@@ -2231,24 +2059,13 @@ bool tblIndexInto(
     if (get<FunctionType>(indexee))
     {
         TypePackId argPack = ctx->arena->addTypePack({indexer});
-        SolveResult solveResult = solveFunctionCall(
-            ctx->arena,
-            ctx->builtins,
-            ctx->simplifier,
-            ctx->normalizer,
-            ctx->typeFunctionRuntime,
-            ctx->ice,
-            ctx->limits,
-            ctx->scope,
-            ctx->scope->location,
-            indexee,
-            argPack
-        );
 
-        if (!solveResult.typePackId.has_value())
+        std::optional<TypePackId> retPack = solveFunctionCall(ctx, ctx->scope->location, indexee, argPack);
+
+        if (!retPack.has_value())
             return false;
 
-        TypePack extracted = extendTypePack(*ctx->arena, ctx->builtins, *solveResult.typePackId, 1);
+        TypePack extracted = extendTypePack(*ctx->arena, ctx->builtins, *retPack, 1);
         if (extracted.head.empty())
             return false;
 
@@ -2290,7 +2107,7 @@ bool tblIndexInto(
 
 bool tblIndexInto(TypeId indexer, TypeId indexee, DenseHashSet<TypeId>& result, NotNull<TypeFunctionContext> ctx, bool isRaw)
 {
-    DenseHashSet<TypeId> seenSet{{}};
+    DenseHashSet<TypeId> seenSet;
     return tblIndexInto(indexer, indexee, result, seenSet, ctx, isRaw);
 }
 
@@ -2352,7 +2169,7 @@ TypeFunctionReductionResult<TypeId> indexFunctionImpl(
     else
         typesToFind = &singleType;
 
-    DenseHashSet<TypeId> properties{{}}; // vector of types that will be returned
+    DenseHashSet<TypeId> properties; // vector of types that will be returned
 
     if (indexeeNormTy->hasExternTypes())
     {
@@ -2378,7 +2195,7 @@ TypeFunctionReductionResult<TypeId> indexFunctionImpl(
                 if (searchPropsAndIndexer(ty, externTy->props, externTy->indexer, properties, ctx))
                     continue; // Indexer was found in this class, so we can move on to the next
 
-                auto parent = externTy->parent;
+                auto parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(externTy) : externTy->parent;
                 bool foundInParent = false;
                 while (parent && !foundInParent)
                 {
@@ -2415,7 +2232,12 @@ TypeFunctionReductionResult<TypeId> indexFunctionImpl(
         {
             for (TypeId ty : *typesToFind)
                 if (!tblIndexInto(ty, *tablesIter, properties, ctx, isRaw))
-                    return {std::nullopt, Reduction::Erroneous, {}, {}};
+                {
+                    if (isRaw)
+                        properties.insert(ctx->builtins->nilType);
+                    else
+                        return {std::nullopt, Reduction::Erroneous, {}, {}};
+                }
         }
     }
 
@@ -2476,6 +2298,11 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
     TypeId targetTy = follow(typeParams.at(0));
     TypeId metatableTy = follow(typeParams.at(1));
 
+    // Having the target type be a pending table does not block dispatch.
+    if (isPending(targetTy, ctx->solver) && !is<TableType>(targetTy))
+        return {std::nullopt, Reduction::MaybeOk, {targetTy}, {}};
+
+
     std::shared_ptr<const NormalizedType> targetNorm = ctx->normalizer->normalize(targetTy);
 
     // if the operand failed to normalize, we can't reduce, but know nothing about inhabitance.
@@ -2491,6 +2318,10 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         targetNorm->hasStrings() || targetNorm->hasThreads() || targetNorm->hasBuffers() || targetNorm->hasFunctions() || targetNorm->hasTyvars() ||
         targetNorm->hasExternTypes())
         return {std::nullopt, Reduction::Erroneous, {}, {}};
+
+    // Having the metatable type be a pending table does not block dispatch.
+    if (isPending(metatableTy, ctx->solver) && !is<TableType>(metatableTy))
+        return {std::nullopt, Reduction::MaybeOk, {metatableTy}, {}};
 
     // if the supposed metatable is not a table, we will fail to reduce.
     if (!get<TableType>(metatableTy) && !get<MetatableType>(metatableTy))
@@ -2510,6 +2341,11 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         if (metatableMetamethod)
             return {std::nullopt, Reduction::Erroneous, {}, {}};
 
+        // If there's already a metatable here then grab the underlying
+        // table instead.
+        if (auto mt = get<MetatableType>(table))
+            table = mt->table;
+
         TypeId withMetatable = ctx->arena->addType(MetatableType{table, metatableTy});
 
         return {withMetatable, Reduction::MaybeOk, {}, {}};
@@ -2528,6 +2364,11 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         // if the `__metatable` metamethod is present, then the table is locked and we cannot `setmetatable` on it.
         if (metatableMetamethod)
             return {std::nullopt, Reduction::Erroneous, {}, {}};
+
+        // If there's already a metatable here then grab the underlying
+        // table instead.
+        if (auto mt = get<MetatableType>(componentTy))
+            componentTy = mt->table;
 
         TypeId withMetatable = ctx->arena->addType(MetatableType{componentTy, metatableTy});
         SimplifyResult simplified = simplifyUnion(ctx->builtins, ctx->arena, result, withMetatable);
@@ -2554,7 +2395,7 @@ static TypeFunctionReductionResult<TypeId> getmetatableHelper(TypeId targetTy, c
     std::optional<TypeId> result = std::nullopt;
     bool erroneous = true;
 
-    if (auto table = get<TableType>(targetTy))
+    if (get<TableType>(targetTy))
         erroneous = false;
 
     if (auto mt = get<MetatableType>(targetTy))
@@ -2571,7 +2412,16 @@ static TypeFunctionReductionResult<TypeId> getmetatableHelper(TypeId targetTy, c
 
     if (auto primitive = get<PrimitiveType>(targetTy))
     {
-        result = primitive->metatable;
+        if (primitive->type == PrimitiveType::Table)
+        {
+            // If we have `table` then we could have something with a
+            // metatable, so claim the result is `table?`.
+            result = ctx->arena->addType(UnionType{{ctx->builtins->tableType, ctx->builtins->nilType}});
+        }
+        else
+        {
+            result = primitive->metatable;
+        }
         erroneous = false;
     }
 
@@ -2585,9 +2435,16 @@ static TypeFunctionReductionResult<TypeId> getmetatableHelper(TypeId targetTy, c
         erroneous = false;
     }
 
-    if (FFlag::LuauUpdateGetMetatableTypeSignature && get<AnyType>(targetTy))
+    if (get<AnyType>(targetTy))
     {
         // getmetatable<any> ~ any
+        result = targetTy;
+        erroneous = false;
+    }
+
+    if (get<ErrorType>(targetTy))
+    {
+        // getmetatable<error> ~ error
         result = targetTy;
         erroneous = false;
     }
@@ -2662,7 +2519,7 @@ TypeFunctionReductionResult<TypeId> getmetatableTypeFunction(
             if (!result.result)
             {
                 // Don't immediately error if part is unknown
-                if (FFlag::LuauUpdateGetMetatableTypeSignature && get<UnknownType>(follow(part)))
+                if (get<UnknownType>(follow(part)))
                 {
                     erroredWithUnknown = true;
                     continue;
@@ -2675,16 +2532,44 @@ TypeFunctionReductionResult<TypeId> getmetatableTypeFunction(
         }
 
         // If all parts are unknown, return erroneous reduction
-        if (FFlag::LuauUpdateGetMetatableTypeSignature && erroredWithUnknown && parts.empty())
+        if (erroredWithUnknown && parts.empty())
             return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-        if (FFlag::LuauUpdateGetMetatableTypeSignature && parts.size() == 1)
+        if (parts.size() == 1)
             return {parts.front(), Reduction::MaybeOk, {}, {}};
 
         return {ctx->arena->addType(IntersectionType{std::move(parts)}), Reduction::MaybeOk, {}, {}};
     }
 
     return getmetatableHelper(targetTy, location, ctx);
+}
+
+TypeFunctionReductionResult<TypeId> objectofTypeFunction(
+    TypeId instance,
+    const std::vector<TypeId>& typeParams,
+    const std::vector<TypePackId>& packParams,
+    NotNull<TypeFunctionContext> ctx
+)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+    if (typeParams.size() != 1 || !packParams.empty())
+    {
+        ctx->ice->ice("objectof type function: encountered a type function instance without the required argument structure");
+        LUAU_ASSERT(false);
+    }
+
+    TypeId targetTy = follow(typeParams.at(0));
+
+    if (isPending(targetTy, ctx->solver))
+        return {std::nullopt, Reduction::MaybeOk, {targetTy}, {}};
+
+    if (auto klass = get<ExternType>(targetTy); klass && klass->relation)
+    {
+        if (auto obj = klass->relation->get_if<Obj>())
+            return {obj->ty, Reduction::MaybeOk, {}, {}};
+    }
+
+    return {ctx->builtins->errorType, Reduction::MaybeOk, {}, {}};
 }
 
 TypeFunctionReductionResult<TypeId> weakoptionalTypeFunc(
@@ -2737,8 +2622,7 @@ BuiltinTypeFunctions::BuiltinTypeFunctions()
     , orFunc{"or", orTypeFunction, /*canReduceGenerics*/ true}
     , ltFunc{"lt", ltTypeFunction}
     , leFunc{"le", leTypeFunction}
-    , eqFunc{"eq", eqTypeFunction}
-    , refineFunc{"refine", refineTypeFunction, /*canReduceGenerics*/ FFlag::LuauEagerGeneralization4}
+    , refineFunc{"refine", refineTypeFunction, /*canReduceGenerics*/ true}
     , singletonFunc{"singleton", singletonTypeFunction}
     , unionFunc{"union", unionTypeFunction}
     , intersectFunc{"intersect", intersectTypeFunction}
@@ -2748,7 +2632,8 @@ BuiltinTypeFunctions::BuiltinTypeFunctions()
     , rawgetFunc{"rawget", rawgetTypeFunction}
     , setmetatableFunc{"setmetatable", setmetatableTypeFunction}
     , getmetatableFunc{"getmetatable", getmetatableTypeFunction}
-    , weakoptionalFunc{"weakoptional", weakoptionalTypeFunc}
+    , objectofFunc{"objectof", objectofTypeFunction}
+    , weakoptionalFunc{"weakoptional", weakoptionalTypeFunc, /* canReduceGenerics */ FFlag::LuauTraverseScopeToFunction}
 {
 }
 
@@ -2799,34 +2684,14 @@ void BuiltinTypeFunctions::addToScope(NotNull<TypeArena> arena, NotNull<Scope> s
 
     scope->exportedTypeBindings[ltFunc.name] = mkBinaryTypeFunctionWithDefault(&ltFunc);
     scope->exportedTypeBindings[leFunc.name] = mkBinaryTypeFunctionWithDefault(&leFunc);
-    scope->exportedTypeBindings[eqFunc.name] = mkBinaryTypeFunctionWithDefault(&eqFunc);
-
     scope->exportedTypeBindings[keyofFunc.name] = mkUnaryTypeFunction(&keyofFunc);
     scope->exportedTypeBindings[rawkeyofFunc.name] = mkUnaryTypeFunction(&rawkeyofFunc);
 
-    if (FFlag::LuauNotAllBinaryTypeFunsHaveDefaults)
-    {
-        scope->exportedTypeBindings[indexFunc.name] = mkBinaryTypeFunction(&indexFunc);
-        scope->exportedTypeBindings[rawgetFunc.name] = mkBinaryTypeFunction(&rawgetFunc);
-    }
-    else
-    {
-        scope->exportedTypeBindings[indexFunc.name] = mkBinaryTypeFunctionWithDefault(&indexFunc);
-        scope->exportedTypeBindings[rawgetFunc.name] = mkBinaryTypeFunctionWithDefault(&rawgetFunc);
-    }
+    scope->exportedTypeBindings[indexFunc.name] = mkBinaryTypeFunction(&indexFunc);
+    scope->exportedTypeBindings[rawgetFunc.name] = mkBinaryTypeFunction(&rawgetFunc);
 
-    if (FFlag::LuauNotAllBinaryTypeFunsHaveDefaults)
-        scope->exportedTypeBindings[setmetatableFunc.name] = mkBinaryTypeFunction(&setmetatableFunc);
-    else
-        scope->exportedTypeBindings[setmetatableFunc.name] = mkBinaryTypeFunctionWithDefault(&setmetatableFunc);
+    scope->exportedTypeBindings[setmetatableFunc.name] = mkBinaryTypeFunction(&setmetatableFunc);
     scope->exportedTypeBindings[getmetatableFunc.name] = mkUnaryTypeFunction(&getmetatableFunc);
-}
-
-const BuiltinTypeFunctions& builtinTypeFunctions()
-{
-    static std::unique_ptr<const BuiltinTypeFunctions> result = std::make_unique<BuiltinTypeFunctions>();
-
-    return *result;
 }
 
 } // namespace Luau

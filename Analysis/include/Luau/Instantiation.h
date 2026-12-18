@@ -7,6 +7,7 @@
 #include "Luau/Unifiable.h"
 #include "Luau/VisitType.h"
 
+
 namespace Luau
 {
 
@@ -93,7 +94,7 @@ struct GenericTypeFinder : TypeOnceVisitor
     bool found = false;
 
     GenericTypeFinder()
-        : TypeOnceVisitor("GenericTypeFinder")
+        : TypeOnceVisitor("GenericTypeFinder", /* skipBoundTypes */ true)
     {
     }
 

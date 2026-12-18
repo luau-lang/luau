@@ -2,10 +2,6 @@
 
 #include "Luau/Scope.h"
 
-LUAU_FASTFLAG(LuauSolverV2);
-
-LUAU_FASTFLAGVARIABLE(LuauScopeMethodsAreSolverAgnostic)
-
 namespace Luau
 {
 
@@ -220,31 +216,17 @@ std::optional<std::pair<Symbol, Binding>> Scope::linearSearchForBindingPair(cons
 // Updates the `this` scope with the assignments from the `childScope` including ones that doesn't exist in `this`.
 void Scope::inheritAssignments(const ScopePtr& childScope)
 {
-    if (FFlag::LuauScopeMethodsAreSolverAgnostic)
-    {
-        for (const auto& [k, a] : childScope->lvalueTypes)
-            lvalueTypes[k] = a;
-    }
-    else
-    {
-        if (!FFlag::LuauSolverV2)
-            return;
-
-        for (const auto& [k, a] : childScope->lvalueTypes)
-            lvalueTypes[k] = a;
-    }
+    for (const auto& [k, a] : childScope->lvalueTypes)
+        lvalueTypes[k] = a;
 }
 
 // Updates the `this` scope with the refinements from the `childScope` excluding ones that doesn't exist in `this`.
 void Scope::inheritRefinements(const ScopePtr& childScope)
 {
-    if (FFlag::LuauSolverV2 || FFlag::LuauScopeMethodsAreSolverAgnostic)
+    for (const auto& [k, a] : childScope->rvalueRefinements)
     {
-        for (const auto& [k, a] : childScope->rvalueRefinements)
-        {
-            if (lookup(NotNull{k}))
-                rvalueRefinements[k] = a;
-        }
+        if (lookup(NotNull{k}))
+            rvalueRefinements[k] = a;
     }
 
     for (const auto& [k, a] : childScope->refinements)
@@ -255,6 +237,7 @@ void Scope::inheritRefinements(const ScopePtr& childScope)
     }
 }
 
+
 bool Scope::shouldWarnGlobal(std::string name) const
 {
     for (const Scope* current = this; current; current = current->parent.get())
@@ -263,6 +246,17 @@ bool Scope::shouldWarnGlobal(std::string name) const
             return true;
     }
     return false;
+}
+
+std::optional<Location> Scope::isInvalidTypeAlias(const std::string& name) const
+{
+    for (auto scope = this; scope; scope = scope->parent.get())
+    {
+        if (auto loc = scope->invalidTypeAliases.find(name))
+            return {*loc};
+    }
+
+    return std::nullopt;
 }
 
 NotNull<Scope> Scope::findNarrowestScopeContaining(Location location)
@@ -290,6 +284,9 @@ NotNull<Scope> Scope::findNarrowestScopeContaining(Location location)
 
 bool subsumesStrict(Scope* left, Scope* right)
 {
+    if (!left || !right)
+        return false;
+
     while (right)
     {
         if (right->parent.get() == left)
@@ -303,6 +300,9 @@ bool subsumesStrict(Scope* left, Scope* right)
 
 bool subsumes(Scope* left, Scope* right)
 {
+    if (!left || !right)
+        return false;
+
     return left == right || subsumesStrict(left, right);
 }
 

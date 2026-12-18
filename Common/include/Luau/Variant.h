@@ -73,7 +73,7 @@ public:
         table[typeId](&storage, &other.storage);
     }
 
-    Variant(Variant&& other)
+    Variant(Variant&& other) noexcept
     {
         typeId = other.typeId;
         tableMove[typeId](&storage, &other.storage);
@@ -91,7 +91,7 @@ public:
         return *this = static_cast<Variant&&>(copy);
     }
 
-    Variant& operator=(Variant&& other)
+    Variant& operator=(Variant&& other) noexcept
     {
         if (this != &other)
         {
@@ -169,7 +169,7 @@ private:
     static constexpr size_t storageAlign = cmax({alignof(Ts)...});
 
     using FnCopy = void (*)(void*, const void*);
-    using FnMove = void (*)(void*, void*);
+    using FnMove = void (*)(void*, void*) noexcept;
     using FnDtor = void (*)(void*);
     using FnPred = bool (*)(const void*, const void*);
 
@@ -180,7 +180,7 @@ private:
     }
 
     template<typename T>
-    static void fnMove(void* dst, void* src)
+    static void fnMove(void* dst, void* src) noexcept
     {
         // static_cast<T&&> is equivalent to std::move() but faster in Debug
         new (dst) T(static_cast<T&&>(*static_cast<T*>(src)));
@@ -223,13 +223,13 @@ T* get_if(Variant<Ts...>* var)
 }
 
 template<typename Visitor, typename Result, typename T>
-static void fnVisitR(Visitor& vis, Result& dst, std::conditional_t<std::is_const_v<T>, const void, void>* src)
+void fnVisitR(Visitor& vis, Result& dst, std::conditional_t<std::is_const_v<T>, const void, void>* src)
 {
     dst = vis(*static_cast<T*>(src));
 }
 
 template<typename Visitor, typename T>
-static void fnVisitV(Visitor& vis, std::conditional_t<std::is_const_v<T>, const void, void>* src)
+void fnVisitV(Visitor& vis, std::conditional_t<std::is_const_v<T>, const void, void>* src)
 {
     vis(*static_cast<T*>(src));
 }
@@ -289,6 +289,14 @@ auto visit(Visitor&& vis, Variant<Ts...>& var)
         return res;
     }
 }
+
+template<typename... Ts>
+struct overloaded : Ts...
+{
+    using Ts::operator()...;
+};
+template<typename... Ts>
+overloaded(Ts...) -> overloaded<Ts...>;
 
 template<class>
 inline constexpr bool always_false_v = false;
