@@ -22,6 +22,7 @@ LUAU_FASTFLAG(LuauNoInline)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAG(LuauTypeGroupInTypeArgumentsLocation)
 
 // Clip with DebugLuauReportReturnTypeVariadicWithTypeSuffix
@@ -7795,6 +7796,548 @@ TEST_CASE_FIXTURE(Fixture, "parse_while_const_cst_annotation_colon_position")
     auto cstNode = (*baseCstNode)->as<CstStatWhile>();
     REQUIRE(cstNode);
     CHECK_EQ(cstNode->annotationColonPosition, Position{0, 13});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse("try x() catch e then end");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK_EQ(tryCatch->location, Location{{0, 0}, {0, 24}});
+
+    CHECK_EQ(tryCatch->tryBody->location, Location{{0, 3}, {0, 8}});
+    CHECK(tryCatch->tryBody->hasEnd);
+    REQUIRE(tryCatch->tryBody->body.size == 1);
+    AstStatExpr* tryStat = tryCatch->tryBody->body.data[0]->as<AstStatExpr>();
+    REQUIRE(tryStat != nullptr);
+    CHECK(tryStat->expr->is<AstExprCall>());
+
+    REQUIRE(tryCatch->catchVar != nullptr);
+    CHECK(tryCatch->catchVar->name == "e");
+    CHECK_EQ(tryCatch->catchVar->location, Location{{0, 14}, {0, 15}});
+    CHECK(tryCatch->catchVar->annotation == nullptr);
+
+    CHECK_EQ(tryCatch->catchBody->location, Location{{0, 20}, {0, 21}});
+    CHECK(tryCatch->catchBody->hasEnd);
+    CHECK(tryCatch->catchBody->body.size == 0);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_with_statements")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        try
+            local a = 1
+            a += f()
+        catch err then
+            print(err)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+
+    REQUIRE(tryCatch->tryBody->body.size == 2);
+    AstStatLocal* local = tryCatch->tryBody->body.data[0]->as<AstStatLocal>();
+    REQUIRE(local != nullptr);
+    AstStatCompoundAssign* compound = tryCatch->tryBody->body.data[1]->as<AstStatCompoundAssign>();
+    REQUIRE(compound != nullptr);
+    AstExprLocal* target = compound->var->as<AstExprLocal>();
+    REQUIRE(target != nullptr);
+    CHECK(target->local == local->vars.data[0]);
+
+    REQUIRE(tryCatch->catchBody->body.size == 1);
+    AstStatExpr* catchStat = tryCatch->catchBody->body.data[0]->as<AstStatExpr>();
+    REQUIRE(catchStat != nullptr);
+    AstExprCall* call = catchStat->expr->as<AstExprCall>();
+    REQUIRE(call != nullptr);
+    REQUIRE(call->args.size == 1);
+    AstExprLocal* arg = call->args.data[0]->as<AstExprLocal>();
+    REQUIRE(arg != nullptr);
+    CHECK(arg->local == tryCatch->catchVar);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_nested")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        try
+            try
+                f()
+            catch a then
+                g()
+            end
+        catch b then
+            h()
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* outer = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(outer != nullptr);
+    CHECK_EQ(outer->location, Location{{1, 8}, {9, 11}});
+    CHECK(outer->catchVar->name == "b");
+    CHECK_EQ(outer->catchVar->location, Location{{7, 14}, {7, 15}});
+    CHECK(outer->catchBody->body.size == 1);
+
+    REQUIRE(outer->tryBody->body.size == 1);
+    AstStatTryCatch* inner = outer->tryBody->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(inner != nullptr);
+    CHECK_EQ(inner->location, Location{{2, 12}, {6, 15}});
+    CHECK(inner->catchVar->name == "a");
+    CHECK_EQ(inner->catchVar->location, Location{{4, 18}, {4, 19}});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_in_loop")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        for _, v in t do
+            try f(v) catch e then continue end
+        end
+        while true do
+            try break catch e then continue end
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 2);
+
+    AstStatForIn* forIn = block->body.data[0]->as<AstStatForIn>();
+    REQUIRE(forIn != nullptr);
+    REQUIRE(forIn->body->body.size == 1);
+    AstStatTryCatch* forTry = forIn->body->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(forTry != nullptr);
+    REQUIRE(forTry->catchBody->body.size == 1);
+    CHECK(forTry->catchBody->body.data[0]->is<AstStatContinue>());
+
+    // `break` is a last statement, so the try body ends right before `catch`
+    AstStatWhile* whileStat = block->body.data[1]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    REQUIRE(whileStat->body->body.size == 1);
+    AstStatTryCatch* whileTry = whileStat->body->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(whileTry != nullptr);
+    REQUIRE(whileTry->tryBody->body.size == 1);
+    CHECK(whileTry->tryBody->body.data[0]->is<AstStatBreak>());
+    REQUIRE(whileTry->catchBody->body.size == 1);
+    CHECK(whileTry->catchBody->body.data[0]->is<AstStatContinue>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_return_before_catch")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        local function f()
+            try return catch e then end
+            try return 1 catch e then end
+            try
+                if x then return end
+                return
+            catch err then
+                return err
+            end
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatLocalFunction* func = block->body.data[0]->as<AstStatLocalFunction>();
+    REQUIRE(func != nullptr);
+    AstArray<AstStat*> body = func->func->body->body;
+    REQUIRE(body.size == 3);
+
+    AstStatTryCatch* bare = body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(bare != nullptr);
+    REQUIRE(bare->tryBody->body.size == 1);
+    AstStatReturn* bareReturn = bare->tryBody->body.data[0]->as<AstStatReturn>();
+    REQUIRE(bareReturn != nullptr);
+    CHECK(bareReturn->list.size == 0);
+    CHECK(bare->catchVar->name == "e");
+
+    AstStatTryCatch* withValue = body.data[1]->as<AstStatTryCatch>();
+    REQUIRE(withValue != nullptr);
+    REQUIRE(withValue->tryBody->body.size == 1);
+    AstStatReturn* valueReturn = withValue->tryBody->body.data[0]->as<AstStatReturn>();
+    REQUIRE(valueReturn != nullptr);
+    CHECK(valueReturn->list.size == 1);
+
+    AstStatTryCatch* multiline = body.data[2]->as<AstStatTryCatch>();
+    REQUIRE(multiline != nullptr);
+    REQUIRE(multiline->tryBody->body.size == 2);
+    CHECK(multiline->tryBody->body.data[0]->is<AstStatIf>());
+    AstStatReturn* lastReturn = multiline->tryBody->body.data[1]->as<AstStatReturn>();
+    REQUIRE(lastReturn != nullptr);
+    CHECK(lastReturn->list.size == 0);
+    CHECK(multiline->catchVar->name == "err");
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_empty_body")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse("try catch _ then end");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK_EQ(tryCatch->location, Location{{0, 0}, {0, 20}});
+    CHECK(tryCatch->tryBody->body.size == 0);
+    CHECK(tryCatch->catchVar->name == "_");
+    CHECK_EQ(tryCatch->catchVar->location, Location{{0, 10}, {0, 11}});
+    CHECK(tryCatch->catchBody->body.size == 0);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_scoping")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // try body locals are not visible in the catch body, and the catch variable is not visible after the statement
+    AstStatBlock* block = parse(R"(
+        try
+            local a = 1
+        catch e then
+            print(a, e)
+        end
+        print(a, e)
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 2);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+
+    REQUIRE(tryCatch->catchBody->body.size == 1);
+    AstExprCall* catchCall = tryCatch->catchBody->body.data[0]->as<AstStatExpr>()->expr->as<AstExprCall>();
+    REQUIRE(catchCall != nullptr);
+    REQUIRE(catchCall->args.size == 2);
+    CHECK(catchCall->args.data[0]->is<AstExprGlobal>());
+    AstExprLocal* catchArg = catchCall->args.data[1]->as<AstExprLocal>();
+    REQUIRE(catchArg != nullptr);
+    CHECK(catchArg->local == tryCatch->catchVar);
+
+    AstExprCall* afterCall = block->body.data[1]->as<AstStatExpr>()->expr->as<AstExprCall>();
+    REQUIRE(afterCall != nullptr);
+    REQUIRE(afterCall->args.size == 2);
+    CHECK(afterCall->args.data[0]->is<AstExprGlobal>());
+    CHECK(afterCall->args.data[1]->is<AstExprGlobal>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_catch_statements_in_body")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // `catch` only ends the try body when a name or `then` follows it
+    AstStatBlock* block = parse(R"(
+        try
+            catch(x)
+            catch.y = 1
+            catch "s"
+            catch = 1
+            catch:m()
+            catch, z = 1, 2
+        catch err then
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK(tryCatch->catchVar->name == "err");
+
+    AstArray<AstStat*> body = tryCatch->tryBody->body;
+    REQUIRE(body.size == 6);
+    CHECK(body.data[0]->as<AstStatExpr>()->expr->is<AstExprCall>());
+    CHECK(body.data[1]->as<AstStatAssign>()->vars.data[0]->is<AstExprIndexName>());
+    CHECK(body.data[2]->as<AstStatExpr>()->expr->is<AstExprCall>());
+    CHECK(body.data[3]->as<AstStatAssign>()->vars.data[0]->is<AstExprGlobal>());
+    CHECK(body.data[4]->as<AstStatExpr>()->expr->is<AstExprCall>());
+    CHECK(body.data[5]->as<AstStatAssign>()->vars.size == 2);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_catch_in_nested_block_does_not_end_try")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    matchParseError(
+        "try do catch e end catch err then end", "Incomplete statement: expected assignment or a function call", Location{{0, 7}, {0, 12}}
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_try_as_identifier")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    const char* sources[] = {
+        "try(x)",
+        "try.x = 1",
+        "try = 1",
+        "try, b = 1, 2",
+        "try += 1",
+        "try ..= 's'",
+        "try 's'",
+        "try [[s]]",
+        "try {}",
+        "try[1] = 2",
+        "try:m()",
+        "try<<number>>()",
+        "local try = 1",
+        "function try() end",
+        "local function f(try) return try end",
+    };
+
+    for (const char* source : sources)
+    {
+        CAPTURE(source);
+        AstStatBlock* block = parse(source);
+        REQUIRE(block != nullptr);
+        REQUIRE(block->body.size == 1);
+        CHECK(!block->body.data[0]->is<AstStatTryCatch>());
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_string_calls")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // `try "foo"` and `catch "bar"` are calls with a string argument, not a try block
+    AstStatBlock* block = parse(R"(try "foo" catch "bar")");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 2);
+    for (AstStat* stat : block->body)
+    {
+        AstStatExpr* statExpr = stat->as<AstStatExpr>();
+        REQUIRE(statExpr != nullptr);
+        AstExprCall* call = statExpr->expr->as<AstExprCall>();
+        REQUIRE(call != nullptr);
+        REQUIRE(call->args.size == 1);
+        CHECK(call->args.data[0]->is<AstExprConstantString>());
+    }
+
+    CHECK(block->body.data[0]->as<AstStatExpr>()->expr->as<AstExprCall>()->func->as<AstExprGlobal>()->name == "try");
+    CHECK(block->body.data[1]->as<AstStatExpr>()->expr->as<AstExprCall>()->func->as<AstExprGlobal>()->name == "catch");
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_try_call_on_next_line")
+{
+    // `try` followed by `(` on the next line is still parsed as an ambiguous call, with or without the flag
+    const char* message =
+        "Ambiguous syntax: this looks like an argument list for a function call, but could also be a start of new statement; use ';' to separate "
+        "statements";
+
+    {
+        ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, false};
+        matchParseError("try\n(x)", message, Location{{1, 0}, {1, 1}});
+    }
+
+    {
+        ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+        matchParseError("try\n(x)", message, Location{{1, 0}, {1, 1}});
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_body_cannot_start_with_paren")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // `try (` is a call to `try`, so a try body can't start with `(`; wrapping the statement in `do ... end` works
+    matchParseError("try (f or g)() catch e then end", "Incomplete statement: expected assignment or a function call", Location{{0, 15}, {0, 20}});
+
+    AstStatBlock* block = parse("try do (f or g)() end catch e then end");
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    REQUIRE(tryCatch->tryBody->body.size == 1);
+    CHECK(tryCatch->tryBody->body.data[0]->is<AstStatBlock>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_after_local_named_try")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        local try = 1
+        try = try + 1
+        try f(try) catch e then end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 3);
+    CHECK(block->body.data[1]->is<AstStatAssign>());
+    AstStatTryCatch* tryCatch = block->body.data[2]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    AstExprCall* call = tryCatch->tryBody->body.data[0]->as<AstStatExpr>()->expr->as<AstExprCall>();
+    REQUIRE(call != nullptr);
+    CHECK(call->args.data[0]->is<AstExprLocal>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_disabled_flag")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, false};
+
+    matchParseError("try x() catch e then end", "Incomplete statement: expected assignment or a function call", Location{{0, 0}, {0, 3}});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result = matchParseError("try f() end print(1)", "Expected 'catch' when parsing try statement, got 'end'", Location{{0, 8}, {0, 11}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 2);
+    AstStatTryCatch* tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK_EQ(tryCatch->location, Location{{0, 0}, {0, 11}});
+    CHECK(!tryCatch->tryBody->hasEnd);
+    CHECK(tryCatch->catchVar != nullptr);
+    CHECK(tryCatch->catchBody->body.size == 0);
+    CHECK(result.root->body.data[1]->is<AstStatExpr>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch_leaves_enclosing_token")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // without a catch clause, a token other than `end` is left for the enclosing statement
+    ParseResult result =
+        matchParseError("if x then try f() else g() end", "Expected 'catch' when parsing try statement, got 'else'", Location{{0, 18}, {0, 22}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    AstStatIf* ifStat = result.root->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    REQUIRE(ifStat->thenbody->body.size == 1);
+    AstStatTryCatch* tryCatch = ifStat->thenbody->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK_EQ(tryCatch->location, Location{{0, 10}, {0, 22}});
+    CHECK(ifStat->elsebody != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch_cst")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseOptions parseOptions;
+    parseOptions.storeCstData = true;
+
+    ParseResult result = tryParse("try f() end", parseOptions);
+    REQUIRE(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+
+    auto tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch);
+    auto baseCstNode = result.cstNodeMap.find(tryCatch);
+    REQUIRE(baseCstNode);
+    auto cstNode = (*baseCstNode)->as<CstStatTryCatch>();
+    REQUIRE(cstNode);
+    CHECK(!cstNode->catchPosition.hasValue());
+    CHECK(!cstNode->thenPosition.hasValue());
+    CHECK_EQ(cstNode->endPosition, Position{0, 8});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch_multiline")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result = matchParseError("try\n    f()\nend", "Expected 'catch' when parsing try statement, got 'end'", Location{{2, 0}, {2, 3}});
+    CHECK(result.errors.size() == 1);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch_variable")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result =
+        matchParseError("try f() catch then end", "Expected identifier when parsing catch variable, got 'then'", Location{{0, 14}, {0, 18}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    CHECK(result.root->body.data[0]->is<AstStatTryCatch>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_then")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result = matchParseError("try f() catch e end", "Expected 'then' when parsing try statement, got 'end'", Location{{0, 16}, {0, 19}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    CHECK(result.root->body.data[0]->is<AstStatTryCatch>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_end")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result =
+        matchParseError("try f() catch e then g()", "Expected 'end' (to close 'then' at column 17), got <eof>", Location{{0, 24}, {0, 24}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    AstStatTryCatch* tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK(!tryCatch->catchBody->hasEnd);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_catch_variable_annotation")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result =
+        matchParseError("try f() catch e: string then end", "Type annotations are not allowed on the catch variable", Location{{0, 15}, {0, 16}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    AstStatTryCatch* tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK(tryCatch->catchVar->name == "e");
+    CHECK(tryCatch->catchVar->annotation == nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_cst_positions")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseOptions parseOptions;
+    parseOptions.storeCstData = true;
+
+    ParseResult result = parseEx("try f() catch e then end", parseOptions);
+    REQUIRE(result.root);
+    REQUIRE_EQ(1, result.root->body.size);
+
+    auto tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch);
+    auto baseCstNode = result.cstNodeMap.find(tryCatch);
+    REQUIRE(baseCstNode);
+    auto cstNode = (*baseCstNode)->as<CstStatTryCatch>();
+    REQUIRE(cstNode);
+    CHECK_EQ(cstNode->catchPosition, Position{0, 8});
+    CHECK_EQ(cstNode->thenPosition, Position{0, 16});
+    CHECK_EQ(cstNode->endPosition, Position{0, 21});
 }
 
 TEST_SUITE_END();

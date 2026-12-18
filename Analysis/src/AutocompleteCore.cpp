@@ -27,7 +27,6 @@ LUAU_FASTINT(LuauTypeInferIterationLimit)
 LUAU_FASTINT(LuauTypeInferRecursionLimit)
 LUAU_FASTFLAGVARIABLE(DebugLuauMagicVariableNames)
 LUAU_FASTFLAG(LuauExportValueSyntax)
-LUAU_FASTFLAGVARIABLE(LuauUseExplicitTypeArgsInGenerics)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
@@ -133,32 +132,20 @@ static std::optional<TypeId> findExpectedTypeAt(const Module& module, AstNode* n
         {
             const FunctionType* ftv = nullptr;
 
-            if (FFlag::LuauUseExplicitTypeArgsInGenerics)
-            {
-                TypeId funcType = nullptr;
+            TypeId funcType = nullptr;
 
-                if (const TypeId* resolvedType = module.astOverloadResolvedTypes.find(exprCall))
-                    funcType = *resolvedType;
+            if (const TypeId* resolvedType = module.astOverloadResolvedTypes.find(exprCall))
+                funcType = *resolvedType;
 
-                if (!funcType)
-                {
-                    auto it = module.astTypes.find(exprCall->func);
-                    if (!it)
-                        return std::nullopt;
-                    funcType = *it;
-                }
-
-                ftv = get<FunctionType>(follow(funcType));
-            }
-            else
+            if (!funcType)
             {
                 auto it = module.astTypes.find(exprCall->func);
-
                 if (!it)
                     return std::nullopt;
-
-                ftv = get<FunctionType>(follow(*it));
+                funcType = *it;
             }
+
+            ftv = get<FunctionType>(follow(funcType));
 
             if (!ftv)
                 return std::nullopt;
@@ -536,12 +523,95 @@ static void autocompleteProps(
         }
     };
 
+    auto fillPrivateProps = [&](const DenseHashMap<std::string, TypeId>& props)
+    {
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+        for (const auto& [propName, propTy] : props)
+        {
+            if (propName == kParseNameError)
+                continue;
+
+            TypeId followedPropTy = follow(propTy);
+
+            TypeCorrectKind typeCorrect = indexType == PropIndexType::Key
+                                              ? TypeCorrectKind::Correct
+                                              : checkTypeCorrectKind(module, typeArena, builtinTypes, nodes.back(), {{}, {}}, propTy);
+
+            ParenthesesRecommendation parens =
+                indexType == PropIndexType::Key ? ParenthesesRecommendation::None : getParenRecommendation(propTy, nodes, typeCorrect);
+
+            IndexerStatus s = classifyIndexer(followedPropTy);
+            bool replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
+            bool wrong = (s == IndexerStatus::WrongOther);
+            bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
+
+            result[propName] = AutocompleteEntry{
+                AutocompleteEntryKind::Property,
+                followedPropTy,
+                false, // TODO CLI-200853: we will allow attributes on methods in the future
+                wrong,
+                typeCorrect,
+                containingExternType,
+                std::nullopt,
+                std::nullopt,
+                {},
+                parens,
+                {},
+                withSelf,
+                replaceDot
+            };
+        }
+    };
+
     if (auto cls = get<ExternType>(ty))
     {
         containingExternType = containingExternType.value_or(cls);
         fillProps(cls->props);
-        if (cls->parent)
-            autocompleteProps(module, typeArena, builtinTypes, rootTy, *cls->parent, indexType, nodes, result, seen, containingExternType);
+        if (std::optional<TypeId> parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(cls) : cls->parent)
+            autocompleteProps(module, typeArena, builtinTypes, rootTy, *parent, indexType, nodes, result, seen, containingExternType);
+
+        if (FFlag::DebugLuauUserDefinedClasses && cls->relation)
+        {
+            TypeId instanceTy = ty, classTy = ty;
+            if (const Obj* obj = cls->relation->get_if<Obj>())
+                instanceTy = follow(obj->ty);
+            else if (const Klass* klass = cls->relation->get_if<Klass>())
+                classTy = follow(klass->ty);
+            else
+                LUAU_UNREACHABLE();
+
+            bool inClassBody = false;
+            for (AstNode* node : nodes)
+            {
+                if (!node->is<AstStatClass>())
+                    continue;
+
+                const AstStatClass* classNode = node->as<AstStatClass>();
+
+                // We use the start of the nodes because edits under fragment AC could move the ends
+                if (classNode->location.begin == cls->definitionLocation->begin && cls->definitionModuleName == module.name)
+                {
+                    inClassBody = true;
+                    break;
+                }
+            }
+
+            if (inClassBody)
+            {
+                // Add private static props
+                LUAU_ASSERT(is<ExternType>(classTy));
+                if (const ExternType* classExtern = get<ExternType>(classTy))
+                    fillPrivateProps(classExtern->privateProps);
+
+                // Add private instance props if needed
+                if (cls->relation->get_if<Klass>())
+                {
+                    LUAU_ASSERT(is<ExternType>(instanceTy));
+                    if (const ExternType* instanceExtern = get<ExternType>(instanceTy))
+                        fillPrivateProps(instanceExtern->privateProps);
+                }
+            }
+        }
     }
     else if (auto tbl = get<TableType>(ty))
     {
@@ -2036,31 +2106,20 @@ static std::optional<AutocompleteEntry> makeAnonymousAutofilled(
 
     const FunctionType* outerFunction = nullptr;
 
-    if (FFlag::LuauUseExplicitTypeArgsInGenerics)
-    {
-        TypeId funcType = nullptr;
+    TypeId funcType = nullptr;
 
-        if (const TypeId* resolvedType = module->astOverloadResolvedTypes.find(call))
-            funcType = *resolvedType;
+    if (const TypeId* resolvedType = module->astOverloadResolvedTypes.find(call))
+        funcType = *resolvedType;
 
-        if (!funcType)
-        {
-            TypeId* typeIter = module->astTypes.find(call->func);
-            if (!typeIter)
-                return std::nullopt;
-            funcType = *typeIter;
-        }
-
-        outerFunction = get<FunctionType>(follow(funcType));
-    }
-    else
+    if (!funcType)
     {
         TypeId* typeIter = module->astTypes.find(call->func);
         if (!typeIter)
             return std::nullopt;
-
-        outerFunction = get<FunctionType>(follow(*typeIter));
+        funcType = *typeIter;
     }
+
+    outerFunction = get<FunctionType>(follow(funcType));
 
     if (!outerFunction)
         return std::nullopt;

@@ -11,6 +11,8 @@
 #include "ldebug.h"
 #include "lvm.h"
 
+LUAU_FASTFLAG(LuauNoOverflows)
+
 static int foreachi(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -302,7 +304,7 @@ static int tmove(lua_State* L)
 
 static void addfield(lua_State* L, luaL_Strbuf* b, int i, LuaTable* t)
 {
-    if (t && unsigned(i - 1) < unsigned(t->sizearray) && ttisstring(&t->array[i - 1]))
+    if (t && (FFlag::LuauNoOverflows ? unsigned(i) - 1 : unsigned(i - 1)) < unsigned(t->sizearray) && ttisstring(&t->array[i - 1]))
     {
         TString* ts = tsvalue(&t->array[i - 1]);
         luaL_addlstring(b, getstr(ts), ts->len);
@@ -627,18 +629,39 @@ static int tfind(lua_State* L)
         return 1;
     }
 
-    for (int i = init;; ++i)
+    if (FFlag::LuauNoOverflows)
     {
-        const TValue* e = luaH_getnum(t, i);
-        if (ttisnil(e))
-            break;
-
-        StkId v = L->base + 1;
-
-        if (equalobj(L, v, e))
+        // cast to unsigned to avoid a signed integer overflow
+        for (unsigned i = unsigned(init); int(i) > 0; ++i)
         {
-            lua_pushinteger(L, i);
-            return 1;
+            const TValue* e = luaH_getnum(t, i);
+            if (ttisnil(e))
+                break;
+
+            StkId v = L->base + 1;
+
+            if (equalobj(L, v, e))
+            {
+                lua_pushinteger(L, i);
+                return 1;
+            }
+        }
+    }
+    else
+    {
+        for (int i = init;; ++i)
+        {
+            const TValue* e = luaH_getnum(t, i);
+            if (ttisnil(e))
+                break;
+
+            StkId v = L->base + 1;
+
+            if (equalobj(L, v, e))
+            {
+                lua_pushinteger(L, i);
+                return 1;
+            }
         }
     }
 

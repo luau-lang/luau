@@ -19,4 +19,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: private field constructor")
+bench.runCode(test, "OOP: private field constructor-classes")

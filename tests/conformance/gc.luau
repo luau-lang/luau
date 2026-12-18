@@ -37,7 +37,7 @@ a = {}
 print('functions')
 function a:test ()
   while contCreate <= limit do
-    loadstring(string.format("function temp(a) return 'a%d' end", contCreate))()
+    loadstring(string.format("function temp(a) return 'a%d' end", contCreate), "GcTest", false)()
     assert(temp() == string.format('a%d', contCreate))
     contCreate = contCreate+1
   end
@@ -261,7 +261,7 @@ do
       return k
     end})
 
-    local f = loadstring("local s = 'some' .. tostring(1); return gcimport.value, s")
+    local f = loadstring("local s = 'some' .. tostring(1); return gcimport.value, s", "GcImportTest", false)
     assert(called)
 
     local a, b = f()

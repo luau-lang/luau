@@ -818,4 +818,4 @@ local function test()
     benchmarkImpl(BenchmarkConfiguration(1000, 70, 4326, 0))
 end
 
-bench.runCode(test, "cdx classes")
+bench.runCode(test, "cdx-classes")

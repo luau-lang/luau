@@ -396,6 +396,8 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_USERDATA_TAG";
     case IrCmd::CHECK_CMP_NUM:
         return "CHECK_CMP_NUM";
+    case IrCmd::CHECK_CMP_FLOAT:
+        return "CHECK_CMP_FLOAT";
     case IrCmd::CHECK_CMP_INT:
         return "CHECK_CMP_INT";
     case IrCmd::CHECK_CMP_INT64:

@@ -840,4 +840,4 @@ local function chess()
 	end
 end
 
-bench.runCode(chess, "chess with classes")
+bench.runCode(chess, "chess-classes")

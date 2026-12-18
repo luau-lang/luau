@@ -10,8 +10,11 @@
 
 #include "lobject.h"
 
-LUAU_FASTFLAGVARIABLE(LuauCodegenExitSyncExpectedTag)
 LUAU_FASTFLAGVARIABLE(LuauCodegenSinkConstantLoads)
+LUAU_FASTFLAGVARIABLE(LuauCodegenDseResultTags)
+LUAU_FASTFLAGVARIABLE(LuauCodegenNoStringLenSink)
+LUAU_FASTFLAGVARIABLE(LuauCodegenDseStackRange)
+LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
 
 namespace Luau
 {
@@ -52,6 +55,7 @@ static bool isUnsafeToSink(IrInst& inst)
     case IrCmd::GET_UPVALUE:
 
     // Reads table array metadata: TABLE_SETNUM can grow the array and change the length
+    // Table can also get collected by a GC assist
     case IrCmd::TABLE_LEN:
 
     // Reads VM register: STORE_TAG/STORE_TVALUE/etc. to the same VM register
@@ -71,6 +75,21 @@ static bool isUnsafeToSink(IrInst& inst)
     case IrCmd::TRY_NUM_TO_INDEX:
     case IrCmd::TRY_CALL_FASTGETTM:
         return true;
+
+    // Source string can get collected by a GC assist
+    case IrCmd::STRING_LEN:
+        return FFlag::LuauCodegenNoStringLenSink;
+
+    // Source table can get collected by a GC assist and table storage metadata can change
+    case IrCmd::GET_ARR_ADDR:
+    case IrCmd::GET_SLOT_NODE_ADDR:
+    case IrCmd::GET_HASH_NODE_ADDR:
+        return FFlag::LuauCodegenNoStringLenSink;
+
+    // Source closure that is not the current execution function can get collected by a GC assist
+    case IrCmd::GET_CLOSURE_UPVAL_ADDR:
+        return FFlag::LuauCodegenNoStringLenSink && OP_A(inst).kind != IrOpKind::Undef;
+
     default:
         return false;
     }
@@ -263,6 +282,17 @@ struct RemoveDeadStoreState
         regInfo.maybeGco = false;
     }
 
+    void setKnownTag(uint8_t reg, uint8_t tag)
+    {
+        if (function.cfg.captured.regs.test(reg))
+            return;
+
+        StoreRegInfo& regInfo = info[reg];
+        regInfo.knownTag = tag;
+        regInfo.maybeGco = isGCO(tag);
+        hasGcoToClear |= regInfo.maybeGco;
+    }
+
     // Marks pending stores as non-propagating to prevent moving their uses into VM exit blocks
     // Moving a store into a VM exit extends the live range of the store operands
     // We must ensure that this lifetime extension does not cross instructions which invalidate physical locations
@@ -395,7 +425,7 @@ struct RemoveDeadStoreState
 
                     storeInfo.reg = uint8_t(i);
 
-                    if (FFlag::LuauCodegenExitSyncExpectedTag && regInfo.tagInstIdx == kInvalidInstIdx)
+                    if (regInfo.tagInstIdx == kInvalidInstIdx)
                         storeInfo.expectedTag = regInfo.knownTag;
 
                     auto recordStore = [&](uint32_t instIdx)
@@ -1222,6 +1252,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         state.checkLiveIns(OP_C(inst), index, true);
         break;
     case IrCmd::CHECK_CMP_NUM:
+    case IrCmd::CHECK_CMP_FLOAT:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:
         state.checkLiveIns(OP_D(inst), index, true);
@@ -1238,6 +1269,18 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
     case IrCmd::JUMP_FORN_LOOP_COND:
     case IrCmd::JUMP_SLOT_MATCH:
     case IrCmd::JUMP_CMP_PROTOID:
+        if (FFlag::LuauCodegenNoCondFallbacks)
+        {
+            // Conditional branches cannot point to fallbacks as those are excluded from live-out analysis
+            visitArguments(
+                inst,
+                [&](IrOp op)
+                {
+                    CODEGEN_ASSERT(op.kind != IrOpKind::Block || function.blockOp(op).kind != IrBlockKind::Fallback);
+                }
+            );
+        }
+
         visitVmRegDefsUses(state, function, inst);
 
         state.checkLiveOuts(block);
@@ -1257,11 +1300,44 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         // visitVmRegDefsUses considers adjustment as the fast call register definition point, but for dead store removal, we count the actual writes
         break;
 
+    case IrCmd::FASTCALL:
+        visitVmRegDefsUses(state, function, inst);
+
+        if (FFlag::LuauCodegenDseResultTags)
+        {
+            int startReg = vmRegOp(OP_B(inst));
+            int nresults = function.intOp(OP_D(inst));
+
+            // Keep in sync with OptimizeConstProp
+            switch (LuauBuiltinFunction(function.uintOp(OP_A(inst))))
+            {
+            case LBF_MATH_MODF:
+            case LBF_MATH_FREXP:
+                if (nresults >= 1)
+                    state.setKnownTag(startReg, LUA_TNUMBER);
+                if (nresults >= 2)
+                    state.setKnownTag(startReg + 1, LUA_TNUMBER);
+                break;
+            default:
+                break;
+            }
+        }
+        break;
+
+    case IrCmd::DO_LEN:
+        if (state.hasGcoToClear)
+            state.flushGcoRegs();
+
+        visitVmRegDefsUses(state, function, inst);
+
+        if (FFlag::LuauCodegenDseResultTags)
+            state.setKnownTag(vmRegOp(OP_A(inst)), LUA_TNUMBER);
+        break;
+
         // This group of instructions can trigger GC assist internally
         // For GC to work correctly, all values containing a GCO have to be stored on stack - otherwise a live reference might be missed
     case IrCmd::CMP_ANY:
     case IrCmd::DO_ARITH:
-    case IrCmd::DO_LEN:
     case IrCmd::GET_TABLE:
     case IrCmd::SET_TABLE:
     case IrCmd::GET_CACHED_IMPORT:
@@ -1305,6 +1381,28 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
         visitVmRegDefsUses(state, function, inst);
         break;
+    }
+
+    if (FFlag::LuauCodegenDseStackRange)
+    {
+        // Calling a function can invalidate stack entries past the range of Ra..Ra+nresults
+        switch (inst.cmd)
+        {
+        case IrCmd::CALL:
+        case IrCmd::INVOKE_FASTPCALL:
+            state.defVarargs(vmRegOp(OP_A(inst)));
+            break;
+        case IrCmd::INVOKE_NAMECALL:
+        case IrCmd::INVOKE_FASTCALL:
+        case IrCmd::FALLBACK_FORGPREP:
+            state.defVarargs(vmRegOp(OP_B(inst)));
+            break;
+        case IrCmd::FORGLOOP_FALLBACK:
+            state.defVarargs(vmRegOp(OP_A(inst)) + 2);
+            break;
+        default:
+            break;
+        }
     }
 
     // Pending stores with SSA operands must not be deferred to ExitSync blocks past instructions that can invalidate operand physical location
@@ -1598,7 +1696,7 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
         // Start with the store instructions we got
         for (auto& regStore : syncInfo.regStores)
         {
-            if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag)
+            if (regStore.expectedTag != kUnknownTag)
             {
                 for (auto& record : regStore.stores)
                 {

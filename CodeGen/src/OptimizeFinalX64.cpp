@@ -7,6 +7,8 @@
 #include <utility>
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAGVARIABLE(LuauCodegenVmRegEffects)
+LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
 
 // x64 assembly allows memory operands, but IR separates loads from uses
 // To improve final x64 lowering, we try to 'inline' single-use register/constant loads into some of our instructions
@@ -58,7 +60,16 @@ static bool hasDefinitionInRange(IrFunction& function, int targetReg, uint32_t s
     DefinitionVisitor visitor{targetReg};
 
     for (uint32_t instIdx = start; instIdx < end && !visitor.matched; instIdx++)
+    {
         visitVmRegDefsUses(visitor, function, function.instructions[instIdx]);
+
+        if (FFlag::LuauCodegenVmRegEffects)
+        {
+            // DSE hints can materialize to write to this register
+            if (const StoreLocationHint* hint = function.findStoreLocationHint(instIdx))
+                visitor.def(hint->op);
+        }
+    }
 
     return visitor.matched;
 }
@@ -189,6 +200,11 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
             }
             break;
         }
+        case IrCmd::CHECK_CMP_NUM:
+            if (!FFlag::LuauCodegenNoCondFallbacks)
+                break;
+
+            [[fallthrough]];
         case IrCmd::JUMP_CMP_NUM:
         {
             if (OP_A(inst).kind == IrOpKind::Inst)

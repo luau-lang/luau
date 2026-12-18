@@ -27,4 +27,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: inherited user-defined constructor")
+bench.runCode(test, "OOP: inherited user-defined constructor-classes")

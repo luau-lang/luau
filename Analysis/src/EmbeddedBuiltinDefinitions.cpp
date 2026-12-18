@@ -444,7 +444,7 @@ declare vector: {
 
 static const char* kBuiltinDefinitionClassSrc = R"CLASS_SRC(
 declare class: {
-    isinstance: @checked (o: unknown, c: class) -> boolean,
+    isa: @checked (o: unknown, c: class) -> boolean,
     classof: @checked (o: unknown) -> class?
 }
 )CLASS_SRC";
@@ -848,7 +848,7 @@ static void buildClassDefinitions(TypeDefBuilder& builder)
     if (FFlag::DebugLuauUserDefinedClasses)
     {
         TableLikeDefinition table = builder.declareTablePartial("class");
-        table.registerProp("isinstance", "@checked (o: unknown, c: class) -> boolean");
+        table.registerProp("isa", "@checked (o: unknown, c: class) -> boolean");
         table.registerProp("classof", "@checked (o: unknown) -> class?");
     }
 }

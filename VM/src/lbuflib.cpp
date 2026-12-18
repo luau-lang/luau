@@ -9,6 +9,7 @@
 #endif
 
 LUAU_FASTFLAGVARIABLE(LuauBufferVectorLibrary)
+LUAU_FASTFLAG(LuauNoOverflows)
 
 #include <string.h>
 
@@ -281,7 +282,8 @@ static int buffer_copy(lua_State* L)
     void* sbuf = luaL_checkbuffer(L, 3, &slen);
     int soffset = luaL_optinteger(L, 4, 0);
 
-    int size = luaL_optinteger(L, 5, int(slen) - soffset);
+    // expand to int64_t to avoid a 32-bit overflow
+    int size = luaL_optinteger(L, 5, FFlag::LuauNoOverflows ? int(int64_t(slen) - soffset) : int(slen) - soffset);
 
     if (size < 0)
         luaL_error(L, "buffer access out of bounds");
@@ -302,7 +304,9 @@ static int buffer_fill(lua_State* L)
     void* buf = luaL_checkbuffer(L, 1, &len);
     int offset = luaL_checkinteger(L, 2);
     unsigned value = luaL_checkunsigned(L, 3);
-    int size = luaL_optinteger(L, 4, int(len) - offset);
+
+    // expand to int64_t to avoid a 32-bit overflow
+    int size = luaL_optinteger(L, 4, FFlag::LuauNoOverflows ? int(int64_t(len) - offset) : int(len) - offset);
 
     if (size < 0)
         luaL_error(L, "buffer access out of bounds");

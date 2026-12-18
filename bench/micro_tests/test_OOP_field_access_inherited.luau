@@ -21,4 +21,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: inherited field access")
+bench.runCode(test, "OOP: inherited field access-classes")

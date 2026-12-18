@@ -34,6 +34,8 @@
 
 #include <string.h>
 
+LUAU_FASTFLAG(LuauNoOverflows)
+
 // Set this to 1 to change the hash function to something different (and possibly trivial). Useful
 // for checking if a Lua program's behavior depends on the hash function.
 #define ALT_HASH_FUNCTION (0)
@@ -320,15 +322,32 @@ static int rawfindarray(const LuaTable* t, int startpos, T value, int valuetag)
 
 static LUAU_NOINLINE int rawfindnode(const LuaTable* t, int startpos, const TValue* value)
 {
-    for (int i = startpos;; i++)
+    if (FFlag::LuauNoOverflows)
     {
-        const TValue* e = chainsearchtagged<LUA_TNUMBER>(t, cast_num(i), LUA_TNUMBER);
+        // cast to unsigned to avoid a signed integer overflow
+        for (unsigned i = unsigned(startpos); int(i) > 0; i++)
+        {
+            const TValue* e = chainsearchtagged<LUA_TNUMBER>(t, cast_num(i), LUA_TNUMBER);
 
-        if (ttisnil(e))
-            return 0;
+            if (ttisnil(e))
+                return 0;
 
-        if (luaO_rawequalObj(e, value))
-            return i;
+            if (luaO_rawequalObj(e, value))
+                return i;
+        }
+    }
+    else
+    {
+        for (int i = startpos;; i++)
+        {
+            const TValue* e = chainsearchtagged<LUA_TNUMBER>(t, cast_num(i), LUA_TNUMBER);
+
+            if (ttisnil(e))
+                return 0;
+
+            if (luaO_rawequalObj(e, value))
+                return i;
+        }
     }
 
     return 0;

@@ -30,6 +30,7 @@ LUAU_FASTFLAG(LuauExportedTypesParticipateInScc)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauCompileTableBuiltinsCreateClear)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
 LUAU_FASTFLAG(LuauCompileConstantModelIife)
 LUAU_FASTFLAG(LuauCompileTableFoldConditionLocals)
@@ -279,6 +280,27 @@ TEST_CASE("CompileError")
     // 0 acts as a special marker for error bytecode
     CHECK_EQ(bc1[0], 0);
     CHECK_EQ(bc2[0], 0);
+}
+
+TEST_CASE("TryCatchIsNotSupportedYet")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauTryCatchSyntax, true};
+
+    try
+    {
+        Luau::BytecodeBuilder bcb;
+        Luau::compileOrThrow(bcb, "local x = 1\ntry f() catch e then g(e) end");
+
+        CHECK(!"Expected CompileError");
+    }
+    catch (Luau::CompileError& e)
+    {
+        CHECK_EQ(e.getLocation(), Location{{1, 0}, {1, 29}});
+        CHECK_EQ(std::string(e.what()), "try/catch is not supported yet");
+    }
+
+    // 0 acts as a special marker for error bytecode
+    CHECK_EQ(Luau::compile("try f() catch e then end")[0], 0);
 }
 
 TEST_CASE("LocalsDirectReference")

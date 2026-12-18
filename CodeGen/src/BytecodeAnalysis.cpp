@@ -11,8 +11,6 @@
 #include <algorithm>
 #include <array>
 
-LUAU_FASTFLAGVARIABLE(LuauCodegenFastcallAnalysisLimit)
-
 namespace Luau
 {
 namespace CodeGen
@@ -1174,31 +1172,19 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
                 Instruction call = pc[skip + 1];
                 CODEGEN_ASSERT(LUAU_INSN_OP(call) == LOP_CALL);
                 int ra = LUAU_INSN_A(call);
+                int nparams = LUAU_INSN_B(call) - 1;
 
-                if (FFlag::LuauCodegenFastcallAnalysisLimit)
-                {
-                    int nparams = LUAU_INSN_B(call) - 1;
+                applyBuiltinCall(LuauBuiltinFunction(bfid), bcType);
 
-                    applyBuiltinCall(LuauBuiltinFunction(bfid), bcType);
-
-                    // Argument registers are not annotated for variadic number of arguments
-                    if (nparams >= 1)
-                        regTags[ra + 1] = bcType.a;
-
-                    if (nparams >= 2)
-                        regTags[ra + 2] = bcType.b;
-
-                    if (nparams >= 3)
-                        regTags[ra + 3] = bcType.c;
-                }
-                else
-                {
-                    applyBuiltinCall(LuauBuiltinFunction(bfid), bcType);
-
+                // Argument registers are not annotated for variadic number of arguments
+                if (nparams >= 1)
                     regTags[ra + 1] = bcType.a;
+
+                if (nparams >= 2)
                     regTags[ra + 2] = bcType.b;
+
+                if (nparams >= 3)
                     regTags[ra + 3] = bcType.c;
-                }
 
                 regTags[ra] = bcType.result;
 

@@ -79,4 +79,4 @@ function test()
   return os.clock() - start
 end
 
-bench.runCode(test, "MethodCalls classes")
+bench.runCode(test, "MethodCalls-classes")

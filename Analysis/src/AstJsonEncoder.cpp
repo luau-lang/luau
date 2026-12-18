@@ -9,6 +9,7 @@
 #include <math.h>
 
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 
 namespace Luau
@@ -760,6 +761,22 @@ struct AstJsonEncoder : public AstVisitor
         );
     }
 
+    void write(class AstStatTryCatch* node)
+    {
+        LUAU_ASSERT(FFlag::DebugLuauTryCatchSyntax);
+
+        writeNode(
+            node,
+            "AstStatTryCatch",
+            [&]()
+            {
+                PROP(tryBody);
+                PROP(catchVar);
+                PROP(catchBody);
+            }
+        );
+    }
+
     void write(class AstStatRepeat* node)
     {
         writeNode(
@@ -1358,6 +1375,12 @@ struct AstJsonEncoder : public AstVisitor
     }
 
     bool visit(class AstStatWhile* node) override
+    {
+        write(node);
+        return false;
+    }
+
+    bool visit(class AstStatTryCatch* node) override
     {
         write(node);
         return false;

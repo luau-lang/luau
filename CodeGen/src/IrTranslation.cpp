@@ -14,6 +14,8 @@
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
+LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
+LUAU_FASTFLAGVARIABLE(LuauCodegenFastcallArgumentLiveness)
 
 namespace Luau
 {
@@ -1374,6 +1376,18 @@ IrOp translateFastCallN(IrBuilder& build, const Instruction* pc, int pcpos, bool
 
     IrOp fallback = build.fallbackBlock(pcpos);
 
+    if (FFlag::LuauCodegenFastcallArgumentLiveness && nparams > 0)
+    {
+        // VM exits need arguments that the inline builtin may not read
+        build.inst(IrCmd::MARK_USED, build.vmReg(arg), build.constInt(customParams ? 1 : nparams));
+
+        if (customParams && nparams >= 2 && args.kind == IrOpKind::VmReg)
+            build.inst(IrCmd::MARK_USED, args, build.constInt(1));
+
+        if (customParams && nparams >= 3 && customArg3.kind == IrOpKind::VmReg)
+            build.inst(IrCmd::MARK_USED, customArg3, build.constInt(1));
+    }
+
     // In unsafe environment, instead of retrying fastcall at 'pcpos' we side-exit directly to fallback sequence
     build.checkSafeEnv(pcpos + getOpLength(opcode));
 
@@ -1661,7 +1675,6 @@ void translateInstForGPrepInext(IrBuilder& build, const Instruction* pc, int pcp
 
     IrOp target = build.blockAtInst(pcpos + 1 + LUAU_INSN_D(*pc));
     IrOp fallback = build.fallbackBlock(pcpos);
-    IrOp finish = build.block(IrBlockKind::Internal);
 
     // fast-path: ipairs/inext
     build.checkSafeEnv(pcpos);
@@ -1672,9 +1685,16 @@ void translateInstForGPrepInext(IrBuilder& build, const Instruction* pc, int pcp
     build.inst(IrCmd::CHECK_TAG, tagC, build.constTag(LUA_TNUMBER), fallback);
 
     IrOp numC = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(ra + 2));
-    build.inst(IrCmd::JUMP_CMP_NUM, numC, build.constDouble(0.0), build.cond(IrCondition::NotEqual), fallback, finish);
-
-    build.beginBlock(finish);
+    if (FFlag::LuauCodegenNoCondFallbacks)
+    {
+        build.inst(IrCmd::CHECK_CMP_NUM, numC, build.constDouble(0.0), build.cond(IrCondition::Equal), fallback);
+    }
+    else
+    {
+        IrOp finish = build.block(IrBlockKind::Internal);
+        build.inst(IrCmd::JUMP_CMP_NUM, numC, build.constDouble(0.0), build.cond(IrCondition::NotEqual), fallback, finish);
+        build.beginBlock(finish);
+    }
 
     build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNIL));
 

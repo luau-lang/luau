@@ -29,6 +29,10 @@ std::optional<BcOp> TValueVmConstImpl::evaluate(const BcOp& lhsOp, const BcOp& r
     if (lhsOp.kind != BcOpKind::VmConst || rhsOp.kind != BcOpKind::VmConst)
         return std::nullopt;
 
+    if(LUA_VECTOR_DOUBLE)
+        // Vector doubles are heap-allocated and there is no collector root for scratch constants during inlining.
+        return std::nullopt;
+
     TValue* lhs = func.constOp(lhsOp);
     TValue* rhs = func.constOp(rhsOp);
 

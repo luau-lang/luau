@@ -117,4 +117,4 @@ end
 
 end
 
-bench.runCode(test, "vibechess")
+bench.runCode(test, "vibechess-classes")

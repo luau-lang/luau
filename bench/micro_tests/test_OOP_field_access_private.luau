@@ -26,4 +26,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: private field access")
+bench.runCode(test, "OOP: private field access-classes")

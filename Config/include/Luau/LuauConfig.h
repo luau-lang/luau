@@ -87,6 +87,10 @@ struct InterruptCallbacks
 // returned and `error` is populated with the error message, if provided.
 std::optional<ConfigTable> extractConfig(const std::string& source, const InterruptCallbacks& callbacks, std::string* error = nullptr);
 
+// Like extractConfig, but loads pre-compiled `bytecode` instead of compiling
+// source.
+std::optional<ConfigTable> extractConfigFromBytecode(const std::string& bytecode, const InterruptCallbacks& callbacks, std::string* error = nullptr);
+
 // Extracts a Luau::Config object into `config` from the configuration code in
 // `source`, returning an error message if extraction fails.
 std::optional<std::string> extractLuauConfig(

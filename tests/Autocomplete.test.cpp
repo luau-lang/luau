@@ -19,8 +19,9 @@ LUAU_DYNAMIC_FASTINT(LuauSubtypingRecursionLimit)
 
 LUAU_FASTINT(LuauTypeInferRecursionLimit)
 
-LUAU_FASTFLAG(LuauUseExplicitTypeArgsInGenerics)
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauExportValueSyntax)
+LUAU_FASTFLAG(LuauExportValueTypecheck)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
@@ -199,6 +200,13 @@ struct ACBuiltinsFixture : ACFixtureImpl<BuiltinsFixture>
 struct ACExternTypeFixture : ACFixtureImpl<ExternTypeFixture>
 {
 };
+
+#define AC_SEES_PROP(ac, name) \
+    do \
+    { \
+        REQUIRE_EQ((ac).entryMap.count(name), 1); \
+        CHECK_EQ((ac).entryMap.at(name).kind, AutocompleteEntryKind::Property); \
+    } while (false)
 
 TEST_SUITE_BEGIN("AutocompleteTest");
 
@@ -5519,6 +5527,512 @@ TEST_CASE_FIXTURE(ACFixture, "we_know_the_fields_of_a_class_instance")
     CHECK(0 == ac.entryMap.count("z"));
 }
 
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_inherited_members")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        open class Base
+            public baseValue: number
+
+            function baseMethod(self): number
+                return self.baseValue
+            end
+        end
+
+        open class Middle extends Base
+            public middleValue: string
+
+            function middleMethod(self): string
+                return self.middleValue
+            end
+        end
+
+        class Derived extends Middle
+            public derivedValue: boolean
+
+            function derivedMethod(self)
+                self.@5
+            end
+        end
+
+        local function inspect(base: Base, middle: Middle, derived: Derived)
+            local a = base.@1
+            local b = middle.@2
+            local c = derived.@3;
+            derived:@4
+        end
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    AC_SEES_PROP(ac, "baseValue");
+    AC_SEES_PROP(ac, "baseMethod");
+    CHECK_EQ(ac.entryMap.count("middleValue"), 0);
+    CHECK_EQ(ac.entryMap.count("middleMethod"), 0);
+    CHECK_EQ(ac.entryMap.count("derivedValue"), 0);
+    CHECK_EQ(ac.entryMap.count("derivedMethod"), 0);
+
+    ac = autocomplete('2');
+    AC_SEES_PROP(ac, "baseValue");
+    AC_SEES_PROP(ac, "baseMethod");
+    AC_SEES_PROP(ac, "middleValue");
+    AC_SEES_PROP(ac, "middleMethod");
+    CHECK_EQ(ac.entryMap.count("derivedValue"), 0);
+    CHECK_EQ(ac.entryMap.count("derivedMethod"), 0);
+
+    ac = autocomplete('3');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    for (const char* name : {"baseValue", "baseMethod", "middleValue", "middleMethod", "derivedValue", "derivedMethod"})
+        AC_SEES_PROP(ac, name);
+
+    std::optional<TypeId> ty = ac.entryMap.at("baseValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "number");
+    ty = ac.entryMap.at("middleValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "string");
+    ty = ac.entryMap.at("derivedValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "boolean");
+
+    ac = autocomplete('5');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    for (const char* name : {"baseValue", "baseMethod", "middleValue", "middleMethod", "derivedValue", "derivedMethod"})
+        AC_SEES_PROP(ac, name);
+
+    ty = ac.entryMap.at("baseValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "number");
+    ty = ac.entryMap.at("middleValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "string");
+    ty = ac.entryMap.at("derivedValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "boolean");
+
+    ac = autocomplete('4');
+    for (const char* name : {"baseMethod", "middleMethod", "derivedMethod"})
+    {
+        AC_SEES_PROP(ac, name);
+        const AutocompleteEntry& entry = ac.entryMap.at(name);
+        CHECK(entry.indexedWithSelf);
+        CHECK_FALSE(entry.wrongIndexType);
+    }
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_overridden_method")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        open class Base
+            function identify(self): string | number
+                return 0
+            end
+        end
+
+        class Derived extends Base
+            function identify(self): string
+                return "derived"
+            end
+        end
+
+        local function inspect(base: Base, derived: Derived)
+            base:@1;
+            derived:@2
+        end
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    AC_SEES_PROP(ac, "identify");
+    std::optional ty = ac.entryMap.at("identify").type;
+    REQUIRE(ty);
+    const FunctionType* baseMethod = get<FunctionType>(follow(*ty));
+    REQUIRE(baseMethod);
+    CHECK_EQ(toString(baseMethod->retTypes), "number | string");
+
+    ac = autocomplete('2');
+    AC_SEES_PROP(ac, "identify");
+    ty = ac.entryMap.at("identify").type;
+    REQUIRE(ty);
+    const FunctionType* derivedMethod = get<FunctionType>(follow(*ty));
+    REQUIRE(derivedMethod);
+    CHECK_EQ(toString(derivedMethod->retTypes), "string");
+    CHECK(ac.entryMap.at("identify").indexedWithSelf);
+    CHECK_FALSE(ac.entryMap.at("identify").wrongIndexType);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_class_object_inherited_methods")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        open class Base
+            public baseValue: number
+
+            function baseMethod(self): number
+                return self.baseValue
+            end
+
+            function baseStatic(): string
+                return "base"
+            end
+        end
+
+        class Derived extends Base
+            public derivedValue: string
+
+            function derivedMethod(self): string
+                return self.derivedValue
+            end
+
+            function derivedStatic(): string
+                return "derived"
+            end
+        end
+
+        local a = Derived.@1
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    for (const char* name : {"baseMethod", "baseStatic", "derivedMethod", "derivedStatic"})
+        AC_SEES_PROP(ac, name);
+
+    // Instance fields are not properties of the class object
+    CHECK_EQ(ac.entryMap.count("baseValue"), 0);
+    CHECK_EQ(ac.entryMap.count("derivedValue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_private_fields_inside_methods")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        class Counter
+            public value: number
+            private _count: number
+            private _label: string
+
+            function inspect(self, other: Counter)
+                local a = self.@1;
+                local b = other.@2;
+            end
+        end
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "value");
+    AC_SEES_PROP(ac, "_count");
+    AC_SEES_PROP(ac, "_label");
+
+    std::optional<TypeId> ty = ac.entryMap.at("_count").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "number");
+    ty = ac.entryMap.at("_label").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "string");
+
+    ac = autocomplete('2');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "value");
+    AC_SEES_PROP(ac, "_count");
+    AC_SEES_PROP(ac, "_label");
+
+    ty = ac.entryMap.at("_count").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "number");
+    ty = ac.entryMap.at("_label").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "string");
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_private_fields_in_nested_class")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        class Outer
+            public outerValue: number
+            private _outerValue: number
+
+            function makeInner(self)
+                local outer = self
+
+                local class Inner
+                    public innerValue: string
+                    private _innerValue: string
+
+                    function inspect(self, peer: Inner, outerPeer: Outer)
+                        local a = self.@1;
+                        local b = peer.@2;
+                        local c = outer.@3;
+                        local d = outerPeer.@4;
+                    end
+                end
+
+                return Inner
+            end
+        end
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "innerValue");
+    CHECK_EQ(ac.entryMap.count("_outerValue"), 0);
+    AC_SEES_PROP(ac, "_innerValue");
+    std::optional<TypeId> ty = ac.entryMap.at("_innerValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "string");
+
+    ac = autocomplete('2');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "innerValue");
+    CHECK_EQ(ac.entryMap.count("_outerValue"), 0);
+    AC_SEES_PROP(ac, "_innerValue");
+    ty = ac.entryMap.at("_innerValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "string");
+
+    ac = autocomplete('3');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "outerValue");
+    CHECK_EQ(ac.entryMap.count("_innerValue"), 0);
+    AC_SEES_PROP(ac, "_outerValue");
+    ty = ac.entryMap.at("_outerValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "number");
+
+    ac = autocomplete('4');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "outerValue");
+    CHECK_EQ(ac.entryMap.count("_innerValue"), 0);
+    AC_SEES_PROP(ac, "_outerValue");
+    ty = ac.entryMap.at("_outerValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "number");
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_excludes_parent_private_fields")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        open class Base
+            public baseValue: number
+            private _baseValue: number
+        end
+
+        class Derived extends Base
+            public derivedValue: string
+            private _derivedValue: string
+
+            function inspect(self, base: Base)
+                local a = self.@1;
+                local c = base.@2;
+            end
+        end
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "baseValue");
+    CHECK_EQ(ac.entryMap.count("_baseValue"), 0);
+    AC_SEES_PROP(ac, "_derivedValue");
+    std::optional<TypeId> ty = ac.entryMap.at("_derivedValue").type;
+    REQUIRE(ty);
+    CHECK_EQ(toString(*ty), "string");
+
+    ac = autocomplete('2');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "baseValue");
+    CHECK_EQ(ac.entryMap.count("_baseValue"), 0);
+    CHECK_EQ(ac.entryMap.count("_derivedValue"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_excludes_private_fields_outside_methods")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        class Counter
+            public value: number
+            private _count: number
+
+            function __init(self, count: number)
+                self.value = count
+                self._count = count
+            end
+        end
+
+        local function inspect(counter: Counter)
+            local a = counter.@1;
+        end
+
+        local counter = Counter(0)
+        local b = counter.@2;
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "value");
+    CHECK_EQ(ac.entryMap.count("_count"), 0);
+
+    ac = autocomplete('2');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "value");
+    CHECK_EQ(ac.entryMap.count("_count"), 0);
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_includes_base_private_fields_on_derived_inside_base_method")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        open class Base
+            public baseValue: number
+            private _baseValue: number
+
+            function inspect(self)
+                local class Derived extends Base
+                    public derivedValue: string
+                end
+
+                local function peek(derived: Derived)
+                    local a = self.@1;
+                    local b = derived.@2;
+                end
+            end
+        end
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "baseValue");
+    AC_SEES_PROP(ac, "_baseValue");
+
+    ac = autocomplete('2');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "baseValue");
+    AC_SEES_PROP(ac, "derivedValue");
+    AC_SEES_PROP(ac, "_baseValue");
+}
+
+TEST_CASE_FIXTURE(ACFixture, "class_autocomplete_includes_base_private_statics_on_derived_class_object_inside_base_method")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    check(R"(
+        open class Base
+            function baseStatic(): string
+                return "base"
+            end
+
+            private function _helper(): number
+                return 0
+            end
+
+            function inspect(self)
+                local class Derived extends Base
+                    function derivedStatic(): string
+                        return "derived"
+                    end
+                end
+
+                local a = Base.@1;
+                local b = Derived.@2;
+            end
+        end
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "baseStatic");
+    AC_SEES_PROP(ac, "_helper");
+    CHECK_EQ(ac.entryMap.count("derivedStatic"), 0);
+
+    // Intended: inside Base's body, Base's private statics are offered through a derived class object too.
+    ac = autocomplete('2');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "baseStatic");
+    AC_SEES_PROP(ac, "derivedStatic");
+    AC_SEES_PROP(ac, "_helper");
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "class_autocomplete_excludes_private_fields_of_imported_class_at_same_location")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::LuauExportValueTypecheck, true},
+    };
+
+    // Thing and Other start at the same position in their respective modules, so a location-only
+    // comparison would mistake Other's body for Thing's.
+    fileResolver.source["game/A"] = R"(
+
+        export class Thing
+            public shown: number
+            private _secret: number
+        end
+    )";
+
+    check(R"(
+        local A = require(game.A)
+        export class Other
+            public otherShown: number
+            private _otherSecret: number
+
+            function inspect(self)
+                local thing: A.Thing = A.Thing { shown = 0 }
+                local a = thing.@1;
+                local b = self.@2;
+            end
+        end
+    )");
+
+    AutocompleteResult ac = autocomplete('1');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "shown");
+    CHECK_EQ(ac.entryMap.count("_secret"), 0);
+    CHECK_EQ(ac.entryMap.count("_otherSecret"), 0);
+
+    ac = autocomplete('2');
+    CHECK_EQ(ac.context, AutocompleteContext::Property);
+    AC_SEES_PROP(ac, "otherShown");
+    AC_SEES_PROP(ac, "_otherSecret");
+    CHECK_EQ(ac.entryMap.count("_secret"), 0);
+}
+
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_using_function_with_singleton_arg")
 {
     check(R"(
@@ -5863,8 +6377,6 @@ TEST_CASE_FIXTURE(ACFixture, "autocomplete_on_nonexistent_table")
 
 TEST_CASE_FIXTURE(ACFixture, "type_correct_suggestion_with_explicit_type_args_on_method_call")
 {
-    ScopedFastFlag sff{FFlag::LuauUseExplicitTypeArgsInGenerics, true};
-
     check(R"(
 local ModuleTable = {}
 function ModuleTable:GenericFunctionInsideATable<T>(value: T): T

@@ -351,6 +351,18 @@ public:
     Position annotationColonPosition;
 };
 
+class CstStatTryCatch : public CstNode
+{
+public:
+    LUAU_CST_RTTI(CstStatTryCatch)
+
+    CstStatTryCatch(Position catchPosition, Position thenPosition, Position endPosition);
+
+    Position catchPosition;
+    Position thenPosition;
+    Position endPosition;
+};
+
 class CstStatAssign : public CstNode
 {
 public:

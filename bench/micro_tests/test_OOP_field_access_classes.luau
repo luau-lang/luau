@@ -18,4 +18,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: field access")
+bench.runCode(test, "OOP: field access-classes")

@@ -279,6 +279,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::MOD_NUM:
     case IrCmd::MIN_NUM:
     case IrCmd::MAX_NUM:
+    case IrCmd::CHECK_CMP_NUM:
     case IrCmd::JUMP_CMP_NUM:
     case IrCmd::FLOOR_NUM:
     case IrCmd::CEIL_NUM:

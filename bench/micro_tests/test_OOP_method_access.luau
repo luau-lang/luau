@@ -22,4 +22,4 @@ function test()
     return ts1-ts0
 end
 
-bench.runCode(test, "OOP: method access")
+bench.runCode(test, "OOP: method access-classes")

@@ -17,6 +17,7 @@
 
 LUAU_DYNAMIC_FASTINTVARIABLE(LuauSimplificationComplexityLimit, 8)
 LUAU_DYNAMIC_FASTINTVARIABLE(LuauTypeSimplificationIterationLimit, 128)
+LUAU_FASTFLAGVARIABLE(LuauSimplifyDisjointReadProps)
 
 namespace Luau
 {
@@ -509,24 +510,79 @@ Relation relate(TypeId left, TypeId right, SimplifierSeenSet& seen)
 
     if (auto ut = get<UnionType>(left))
     {
-        for (TypeId part : ut)
+        if (FFlag::LuauSimplifyDisjointReadProps)
         {
-            Relation r = relate(part, right, seen);
-            if (r == Relation::Superset || r == Relation::Coincident)
-                return Relation::Superset;
+            // If the union is empty, then
+            // left is `never`, so it's a subset of right.
+            // We check above if left or right is never, so
+            // this would be a strict subset, unless right
+            // is also an empty union.
+            if (begin(ut) == end(ut))
+            {
+                if (auto rut = get<UnionType>(right); rut && begin(rut) == end(rut))
+                    return Relation::Coincident;
+                return Relation::Subset;
+            }
+
+            // Otherwise, if all elements of the union
+            // are disjoint with `right`, then the entire
+            // union is disjoint with `right`.
+            bool allDisjoint = true;
+            for (TypeId part : ut)
+            {
+                Relation r = relate(part, right, seen);
+                if (r == Relation::Superset || r == Relation::Coincident)
+                    return Relation::Superset;
+                allDisjoint &= (r == Relation::Disjoint);
+            }
+            return allDisjoint ? Relation::Disjoint : Relation::Intersects;
         }
-        return Relation::Intersects;
+        else
+        {
+            for (TypeId part : ut)
+            {
+                Relation r = relate(part, right, seen);
+                if (r == Relation::Superset || r == Relation::Coincident)
+                    return Relation::Superset;
+            }
+            return Relation::Intersects;
+        }
     }
     else if (auto ut = get<UnionType>(right))
     {
-        for (TypeId part : ut)
+        if (FFlag::LuauSimplifyDisjointReadProps)
         {
-            Relation r = relate(left, part, seen);
+            // If the union is empty, then
+            // right is `never`, so it's a superset of left.
+            // We check above if left or right is never, so
+            // this would be a strict superset.
+            if (begin(ut) == end(ut))
+                return Relation::Superset;
 
-            if (r == Relation::Subset || r == Relation::Coincident)
-                return Relation::Subset;
+            // Otherwise, if all elements of the union
+            // are disjoint with `left`, then the entire
+            // union is disjoint with `left`.
+            bool allDisjoint = true;
+            for (TypeId part : ut)
+            {
+                Relation r = relate(left, part, seen);
+
+                if (r == Relation::Subset || r == Relation::Coincident)
+                    return Relation::Subset;
+                allDisjoint &= (r == Relation::Disjoint);
+            }
+            return allDisjoint ? Relation::Disjoint : Relation::Intersects;
         }
-        return Relation::Intersects;
+        else
+        {
+            for (TypeId part : ut)
+            {
+                Relation r = relate(left, part, seen);
+                if (r == Relation::Subset || r == Relation::Coincident)
+                    return Relation::Subset;
+            }
+            return Relation::Intersects;
+        }
     }
 
     if (auto rnt = get<NegationType>(right))
@@ -1337,6 +1393,24 @@ std::optional<TypeId> TypeSimplifier::basicIntersect(TypeId left, TypeId right)
             const bool leftPropIsRefinable = leftProp.isShared() || leftProp.isReadOnly();
 
             auto it = rt->props.find(propName);
+
+            if (FFlag::LuauSimplifyDisjointReadProps)
+            {
+                // One scenario we want to avoid is improperly relating:
+                //
+                //  { A: T1 } & { read A: T2, B: U, C: V }
+                //
+                // ... so the below block only fires when the RHS table's A is
+                // shared. However, if both properties have a read component and
+                // the read components are disjoint, then we can claim that
+                // the entire table is uninhabited.
+                if (it != rt->props.end() && leftProp.readTy && it->second.readTy &&
+                    relate(*leftProp.readTy, *it->second.readTy) == Relation::Disjoint)
+                {
+                    return builtinTypes->neverType;
+                }
+            }
+
             if (it != rt->props.end() && leftPropIsRefinable && it->second.isShared())
             {
                 Relation r = relate(*leftProp.readTy, *it->second.readTy);

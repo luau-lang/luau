@@ -33,6 +33,7 @@ LUAU_DYNAMIC_FASTINTVARIABLE(LuauTypeFamilyApplicationCartesianProductLimit, 5'0
 LUAU_DYNAMIC_FASTINTVARIABLE(LuauTypeFamilyUseGuesserDepth, -1);
 
 LUAU_FASTFLAGVARIABLE(DebugLuauLogTypeFamilies)
+LUAU_FASTFLAGVARIABLE(LuauTypeFunctionRejectSelfReduction)
 
 namespace Luau
 {
@@ -407,6 +408,15 @@ struct TypeFunctionReducer
     {
         for (auto& message : reduction.messages)
             result.messages.emplace_back(location, UserDefinedTypeFunctionError{std::move(message)});
+
+        // An instance that reduces to itself (e.g. `t1 = index<{ [string]: t1 }, string>`)
+        // carries no information.  Binding it would create a self-bound type,
+        // so we report it as uninhabited instead.
+        if (FFlag::LuauTypeFunctionRejectSelfReduction && reduction.result && follow(*reduction.result) == subject)
+        {
+            reduction.result = std::nullopt;
+            reduction.reductionStatus = Reduction::Erroneous;
+        }
 
         if (reduction.result)
         {
