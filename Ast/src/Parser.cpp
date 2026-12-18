@@ -1222,7 +1222,8 @@ std::optional<AstAttr::Type> Parser::validateAttribute(
     Location loc,
     const char* attributeName,
     const TempVector<AstAttr*>& attributes,
-    const AstArray<AstExpr*>& args
+    const AstArray<AstExpr*>& args,
+    AttributeContext context
 )
 {
     // check if the attribute name is valid
@@ -1278,7 +1279,7 @@ std::optional<AstAttr::Type> Parser::validateAttribute(
 }
 
 // attrlist = '@[' parattr {',' parattr} ']'
-void Parser::parseAttrList(TempVector<AstAttr*>& attributes, TempVector<CstAttrList*>* cstAttrLists)
+void Parser::parseAttrList(TempVector<AstAttr*>& attributes, TempVector<CstAttrList*>* cstAttrLists, AttributeContext context)
 {
     Lexeme open = lexer.current();
 
@@ -1316,7 +1317,7 @@ void Parser::parseAttrList(TempVector<AstAttr*>& attributes, TempVector<CstAttrL
                         report(argsLocation, "Only literals can be passed as arguments for attributes");
                 }
 
-                std::optional<AstAttr::Type> type = validateAttribute(nameLoc, attrName, attributes, args);
+                std::optional<AstAttr::Type> type = validateAttribute(nameLoc, attrName, attributes, args, context);
 
                 AstAttr* node =
                     allocator.alloc<AstAttr>(Location(nameLoc, argsLocation), type.value_or(AstAttr::Type::Unknown), args, AstName(attrName));
@@ -1328,7 +1329,7 @@ void Parser::parseAttrList(TempVector<AstAttr*>& attributes, TempVector<CstAttrL
             }
             else
             {
-                std::optional<AstAttr::Type> type = validateAttribute(nameLoc, attrName, attributes, empty);
+                std::optional<AstAttr::Type> type = validateAttribute(nameLoc, attrName, attributes, empty, context);
 
                 AstAttr* node = allocator.alloc<AstAttr>(nameLoc, type.value_or(AstAttr::Type::Unknown), empty, AstName(attrName));
 
@@ -1377,7 +1378,7 @@ void Parser::parseAttrList(TempVector<AstAttr*>& attributes, TempVector<CstAttrL
 }
 
 // attribute ::= '@' NAME
-void Parser::parseAttribute(TempVector<AstAttr*>& attributes)
+void Parser::parseAttribute(TempVector<AstAttr*>& attributes, AttributeContext context)
 {
     AstArray<AstExpr*> empty;
 
@@ -1386,7 +1387,7 @@ void Parser::parseAttribute(TempVector<AstAttr*>& attributes)
     Location loc = lexer.current().location;
 
     const char* name = lexer.current().name;
-    std::optional<AstAttr::Type> type = validateAttribute(loc, name, attributes, empty);
+    std::optional<AstAttr::Type> type = validateAttribute(loc, name, attributes, empty, context);
 
     nextLexeme();
 
@@ -1397,7 +1398,7 @@ void Parser::parseAttribute(TempVector<AstAttr*>& attributes)
 }
 
 // attributes ::= {attribute}
-AstArray<AstAttr*> Parser::parseAttributes(TempVector<CstAttrList*>* cstAttrLists)
+AstArray<AstAttr*> Parser::parseAttributes(TempVector<CstAttrList*>* cstAttrLists, AttributeContext context)
 {
     Lexeme::Type type = lexer.current().type;
 
@@ -1408,9 +1409,9 @@ AstArray<AstAttr*> Parser::parseAttributes(TempVector<CstAttrList*>* cstAttrList
     while (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
     {
         if (lexer.current().type == Lexeme::Type::Attribute)
-            parseAttribute(attributes);
+            parseAttribute(attributes, context);
         else
-            parseAttrList(attributes, cstAttrLists);
+            parseAttrList(attributes, cstAttrLists, context);
     }
 
     return copy(attributes);
@@ -1793,7 +1794,7 @@ bool Parser::atClassKeyword()
 
 // classStatement ::= [`local` | `const` | `export`] [`open`] `class` Name classProps `end`
 // classProps ::= classProp [classProps]
-// classProp ::= name [: classQualifier* type]
+// classProp ::= name [: classQualifier* type] | [attributes] [classQualifier] `function` Name funcbody
 LUAU_NOINLINE AstStat* Parser::parseClassStat(const Location& start, AstStatClass::DeclModifier declModifier, bool open)
 {
     LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
@@ -1858,6 +1859,16 @@ LUAU_NOINLINE AstStat* Parser::parseClassStat(const Location& start, AstStatClas
 
     while (lexer.current().type != Lexeme::ReservedEnd && lexer.current().type != Lexeme::Eof)
     {
+        std::optional<Location> attributeLocation;
+        AstArray<AstAttr*> attributes{nullptr, 0};
+        TempVector<CstAttrList*> cstAttrLists(scratchCstAttrList);
+
+        if (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
+        {
+            attributeLocation = lexer.current().location;
+            attributes = parseAttributes(&cstAttrLists, AttributeContext::ClassMethod);
+        }
+
         std::optional<AstClassAccess> access;
         std::optional<Location> qualifierLocation;
         if (lexer.current().type == Lexeme::Name)
@@ -1875,6 +1886,43 @@ LUAU_NOINLINE AstStat* Parser::parseClassStat(const Location& start, AstStatClas
                 qualifierLocation = lexer.current().location;
                 nextLexeme();
             }
+        }
+
+        // Attributes must precede qualifiers.
+        if (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
+        {
+            report(lexer.current().location, "Attributes must precede qualifiers");
+            parseAttributes(nullptr, AttributeContext::ClassMethod);
+        }
+
+        // If there's an attribute, expect a function declaration.
+        if (attributeLocation && lexer.current().type != Lexeme::ReservedFunction)
+        {
+            if (access)
+            {
+                const char* accessName = *access == AstClassAccess::Public ? "public" : "private";
+                report(
+                    lexer.current().location,
+                    "Expected 'function' after %s declaration with attribute, but got %s instead",
+                    accessName,
+                    lexer.current().toString().c_str()
+                );
+            }
+            else
+            {
+                report(
+                    lexer.current().location,
+                    "Expected 'function', 'public function' or 'private function' after attribute, but got %s instead",
+                    lexer.current().toString().c_str()
+                );
+            }
+
+            // Do not consume the class's closing `end`
+            if (lexer.current().type == Lexeme::ReservedEnd || lexer.current().type == Lexeme::Eof)
+                break;
+
+            nextLexeme();
+            continue;
         }
 
         // If we saw a qualifier _and_ the current token is not `function`,
@@ -1948,7 +1996,7 @@ LUAU_NOINLINE AstStat* Parser::parseClassStat(const Location& start, AstStatClas
             bool oldInClassMethodBody = inClassMethodBody;
             inClassMethodBody = true;
 
-            auto [body, _] = parseFunctionBody(false, matchFunction, name.name, nullptr, {});
+            auto [body, _] = parseFunctionBody(false, matchFunction, name.name, nullptr, attributes, false, &cstAttrLists);
 
             inClassMethodBody = oldInClassMethodBody;
 
@@ -1967,7 +2015,6 @@ LUAU_NOINLINE AstStat* Parser::parseClassStat(const Location& start, AstStatClas
                     report(name.location, "Cannot use '%s' as a method name: names starting with '__' are reserved", name.name.value);
             }
 
-            // TODO CLI-200853: We should support attributes, we do not need to support them prior to the full launch.
             if (classMemberNamespace.contains(name.name))
             {
                 report(name.location, "Duplicate class member '%s'", name.name.value);
