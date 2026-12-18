@@ -720,7 +720,7 @@ int main(int argc, char** argv)
 
         if (!fp)
         {
-            fprintf(stderr, "Unable to open 'stats.json'\n");
+            fprintf(stderr, "Unable to open '%s'\n", statsFile.c_str());
             return 1;
         }
 
