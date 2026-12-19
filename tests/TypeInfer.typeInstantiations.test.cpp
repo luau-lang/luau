@@ -6,6 +6,7 @@
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauMethodCallTypeArgumentsUseResolvedOverload)
 
 TEST_SUITE_BEGIN("TypeInferExplicitTypeInstantiations");
 
@@ -578,6 +579,43 @@ TEST_CASE_FIXTURE(Fixture, "typeof_local_in_type_pack_no_crash")
     )");
 
     LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "method_call_type_arguments_into_type_functions")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauMethodCallTypeArgumentsUseResolvedOverload, true},
+    };
+
+    CheckResult result = check(R"(
+        --!strict
+        type store = { x: number }
+
+        local f1 = {}
+        function f1:call<K>(v: index<store, K>) end
+        f1.call<<"x">>(f1, 123)
+        f1:call<<"x">>(123)
+
+        local f2 = {}
+        function f2:call<K>(v: rawget<store, K>) end
+        f2.call<<"x">>(f2, 123)
+        f2:call<<"x">>(123)
+
+        local f3 = {}
+        function f3:call<K>(v: keyof<K>) end
+        f3.call<<store>>(f3, "x")
+        f3:call<<store>>("x")
+
+        f1:call<<"x">>("not a number")
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    const TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE_MESSAGE(tm, "Expected TypeMismatch but got " << result.errors[0]);
+    CHECK_EQ("number", toString(tm->wantedType));
+    CHECK_EQ("string", toString(tm->givenType));
+    CHECK_EQ(19, result.errors[0].location.begin.line);
 }
 
 TEST_SUITE_END();
