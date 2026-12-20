@@ -133,6 +133,32 @@
         o->memcat = L->activememcat; \
     }
 
+struct ScopedDisableGC
+{
+public:
+    ScopedDisableGC(global_State* global) noexcept
+        : global{global}
+    {
+        originalGcDisabled = global->gcdisabled;
+        global->gcdisabled = 1;
+    }
+
+    ScopedDisableGC(const ScopedDisableGC&) = delete;
+    ScopedDisableGC(ScopedDisableGC&&) = delete;
+
+    ScopedDisableGC& operator=(const ScopedDisableGC&) = delete;
+    ScopedDisableGC& operator=(ScopedDisableGC&&) = delete;
+
+    ~ScopedDisableGC() noexcept
+    {
+        global->gcdisabled = originalGcDisabled;
+    }
+
+private:
+    global_State* global = nullptr;
+    uint8_t originalGcDisabled = 0;
+};
+
 LUAI_FUNC void luaC_freeall(lua_State* L);
 LUAI_FUNC size_t luaC_step(lua_State* L, bool assist);
 LUAI_FUNC void luaC_fullgc(lua_State* L);

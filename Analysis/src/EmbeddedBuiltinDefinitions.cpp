@@ -445,7 +445,9 @@ declare vector: {
 static const char* kBuiltinDefinitionClassSrc = R"CLASS_SRC(
 declare class: {
     isa: @checked (o: unknown, c: class) -> boolean,
-    classof: @checked (o: unknown) -> class?
+    classof: @checked (o: unknown) -> class?,
+    create: (<C>(name: string, fields: {string}?, methods: {[string]: (...any) -> (...any)}?, extends: C & class, open: boolean?) -> C)
+        & ((name: string, fields: {string}?, methods: {[string]: (...any) -> (...any)}?, extends: nil, open: boolean?) -> class)
 }
 )CLASS_SRC";
 
@@ -850,6 +852,11 @@ static void buildClassDefinitions(TypeDefBuilder& builder)
         TableLikeDefinition table = builder.declareTablePartial("class");
         table.registerProp("isa", "@checked (o: unknown, c: class) -> boolean");
         table.registerProp("classof", "@checked (o: unknown) -> class?");
+        table.registerProp(
+            "create",
+            "(<C>(name: string, fields: {string}?, methods: {[string]: (...any) -> (...any)}?, extends: C & class, open: boolean?) -> C) "
+            "& ((name: string, fields: {string}?, methods: {[string]: (...any) -> (...any)}?, extends: nil, open: boolean?) -> class)"
+        );
     }
 }
 
