@@ -618,4 +618,41 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "method_call_type_arguments_into_type_functio
     CHECK_EQ(19, result.errors[0].location.begin.line);
 }
 
+TEST_CASE_FIXTURE(BuiltinsFixture, "method_call_type_arguments_flow_into_lambda_parameters")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauMethodCallTypeArgumentsUseResolvedOverload, true},
+    };
+
+    CheckResult result = check(R"(
+        --!strict
+        local t = {}
+        function t.f<T>(self, cb: (T) -> ()) end
+        t:f<<string>>(function(x) print(x:upper()) end)
+        t.f<<string>>(t, function(x) print(x:upper()) end)
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "method_call_type_arguments_keep_singleton_table_fields")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauMethodCallTypeArgumentsUseResolvedOverload, true},
+    };
+
+    CheckResult result = check(R"(
+        --!strict
+        local t = {}
+        type Store = { Match: { kind: "a" | "b" } }
+        function t.g<K>(self, v: index<Store, K>) end
+        t:g<<"Match">>({ kind = "a" })
+        t.g<<"Match">>(t, { kind = "a" })
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
 TEST_SUITE_END();
