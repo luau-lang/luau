@@ -1873,4 +1873,146 @@ expectpass("private access in extends clause", function()
     assert(typeof(Mipha) == "class")
 end)
 
+expectpass("class.create basics", function()
+    local P = class.create("P", { "x", "y" }, {
+        sum = function(self) return self.x + self.y end,
+        __tostring = function(self) return `P({self.x}, {self.y})` end,
+        __add = function(a, b) return a.x + b.x end,
+        __eq = function(a, b) return a.x == b.x end,
+    })
+    assert(typeof(P) == "class")
+
+    -- literal construction, reusing one construct site for different classes
+    local function build(cls, x)
+        return cls { x = x, y = 2 }
+    end
+    for i = 1, 3 do
+        local p = build(P, i)
+        assert(class.isa(p, P) and class.classof(p) == P)
+        assert(p.x == i and p.y == 2 and p:sum() == i + 2)
+        assert(build(Point, i).x == i)
+    end
+
+    -- construction from an existing table
+    local props = { x = 5, y = 6, extra = 7 }
+    local q = P(props)
+    assert(tostring(q) == "P(5, 6)")
+    assert(q + q == 10)
+    assert(q == P { x = 5, y = 0 })
+    assert(P {}.x == nil)
+    q.x = 9
+    assert(q.x == 9 and props.x == 5)
+    assert(not pcall(function() return q.extra end))
+end)
+
+expectpass("class.create optional arguments", function()
+    local E = class.create("E")
+    assert(class.isa(E {}, E))
+    assert(class.create("E") ~= E)
+    assert(class.create("E", nil, nil, nil, nil) ~= E)
+
+    local M = class.create("M", nil, { one = function() return 1 end })
+    assert(M.one() == 1)
+end)
+
+expectpass("class.create custom constructor", function()
+    local C = class.create("C", { "v" }, { __init = function(self, a, b) self.v = a * b end })
+    assert(C(3, 4).v == 12)
+end)
+
+expectpass("class.create inheritance", function()
+    local Base = class.create("Base", { "a" }, {
+        get = function(self) return self.a end,
+        who = function() return "base" end,
+        __len = function(self) return self.a end,
+    }, nil, true)
+    local Mid = class.create("Mid", { "b" }, { who = function() return "mid" end }, Base, true)
+    class Leaf extends Mid
+        public c
+    end
+
+    local l = Leaf { a = 1, b = 2, c = 3 }
+    assert(l:get() == 1 and l:who() == "mid" and l.b == 2 and l.c == 3 and #l == 1)
+    assert(class.isa(l, Base) and class.isa(l, Mid))
+    assert(Base.who() == "base")
+
+    -- created classes can extend declared classes, including their private members
+    local open class Secret
+        private _s
+        public function __init(self, s) self._s = s end
+        public function reveal(self) return self._s end
+    end
+    local Sub = class.create("Sub", { "t" }, {
+        __init = function(self, s) Secret.__init(self, s); self.t = s + 1 end,
+    }, Secret)
+    assert(Sub(41):reveal() == 41 and Sub(41).t == 42)
+end)
+
+expectpass("class.create survives gc", function()
+    local made = {}
+    for i = 1, 200 do
+        local fields = {}
+        for j = 1, i do fields[j] = `f{i}_{j}` end
+        local cls = class.create(`G{i}`, fields, { id = function() return i end })
+        if i % 10 == 0 then
+            table.insert(made, { cls = cls, i = i })
+            collectgarbage()
+        end
+    end
+    collectgarbage()
+    for _, m in made do
+        local last = `f{m.i}_{m.i}`
+        local o = m.cls({ [last] = m.i })
+        assert(o[last] == m.i and o:id() == m.i)
+    end
+end)
+
+local function eq() return true end
+
+for _, case in {
+    { "no name", "missing argument #1 to 'create' (string expected)", {} },
+    { "name type", "invalid argument #1 to 'create' (string expected, got number)", { 1 } },
+    { "fields type", "invalid argument #2 to 'create' (table expected, got string)", { "A", "x" } },
+    { "methods type", "invalid argument #3 to 'create' (table expected, got number)", { "A", {}, 1 } },
+    { "extends type", "invalid argument #4 to 'create' (class expected, got table)", { "A", {}, {}, {} } },
+    { "open type", "invalid argument #5 to 'create' (boolean expected, got number)", { "A", {}, {}, Point, 1 } },
+    { "field type", "class field names must be strings, got number", { "A", { 1 } } },
+    { "field map", "must be an array of field names", { "A", { x = true } } },
+    { "duplicate field", "duplicate class member 'x'", { "A", { "x", "x" } } },
+    { "field and method", "duplicate class member 'x'", { "A", { "x" }, { x = print } } },
+    { "private name", "'_x' cannot begin with '_'", { "A", { "_x" } } },
+    { "reserved field", "'__x' cannot start with '__'", { "A", { "__x" } } },
+    { "reserved method", "cannot use '__index' as a class method name", { "A", {}, { __index = print } } },
+    { "method name type", "class method names must be strings, got number", { "A", {}, { print } } },
+    { "method type", "class method 'm' must be a function, got number", { "A", {}, { m = 1 } } },
+    { "not open", "Non-open class 'Point' cannot be extended", { "A", {}, {}, Point } },
+    {
+        "override field", "Cannot override instance member 'x' of parent class 'B'",
+        { "A", { "x" }, {}, class.create("B", { "x" }, nil, nil, true) },
+    },
+    {
+        "override comparison", "Overriding comparison metamethods is not allowed",
+        { "A", {}, { __eq = eq }, class.create("B", nil, { __eq = eq }, nil, true) },
+    },
+} :: {any} do
+    expectfail(`class.create {case[1]}`, case[2], function()
+        class.create(table.unpack(case[3]))
+    end)
+end
+
+do -- class.create accepts exactly the metamethods that a class declaration does
+    local allowed = {
+        "__init", "__call", "__concat", "__unm", "__add", "__sub", "__mul", "__div", "__mod",
+        "__pow", "__tostring", "__eq", "__lt", "__le", "__iter", "__len", "__idiv",
+    }
+    for _, name in allowed do
+        assert(pcall(class.create, "M", {}, { [name] = function() end }), name)
+    end
+
+    for _, name in { "__index", "__newindex", "__mode", "__namecall", "__type", "__metatable", "__unknown" } do
+        local ok, err = pcall(class.create, "M", {}, { [name] = function() end })
+        assert(not ok and string.find(err, `cannot use '{name}' as a class method name`, 1, true), name)
+    end
+end
+
 return 'OK'
