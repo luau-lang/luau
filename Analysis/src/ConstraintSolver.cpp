@@ -3196,6 +3196,103 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
         else
             unpack(builtinTypes->errorType);
     }
+    else if (auto utv = get<UnionType>(iteratorTy))
+    {
+        // A union of tables iterates like the union of its members' indexers:
+        // the loop variables get the union of the key types and of the value
+        // types. Anything we do not understand (functions, nil, __iter
+        // metatables, ...) keeps the previous error-type behaviour.
+        std::set<TypeId> keyTypes;
+        std::set<TypeId> valueTypes;
+        bool handled = true;
+
+        std::vector<TypeId> pending(utv->options.begin(), utv->options.end());
+        while (!pending.empty())
+        {
+            TypeId option = follow(pending.back());
+            pending.pop_back();
+
+            if (get<BlockedType>(option) || get<FreeType>(option))
+                return block(option, constraint);
+
+            if (auto optionTable = get<TableType>(option))
+            {
+                if (optionTable->state == TableState::Free)
+                    return block(option, constraint);
+
+                if (optionTable->indexer)
+                {
+                    keyTypes.insert(optionTable->indexer->indexType);
+                    valueTypes.insert(optionTable->indexer->indexResultType);
+                }
+                else
+                {
+                    keyTypes.insert(builtinTypes->errorType);
+                    valueTypes.insert(builtinTypes->errorType);
+                }
+            }
+            else if (auto optionMetatable = get<MetatableType>(option))
+            {
+                if (findMetatableEntry(builtinTypes, errors, option, "__iter", Location{}) || follow(optionMetatable->table) == option)
+                    handled = false;
+                else
+                    pending.push_back(optionMetatable->table);
+            }
+            else if (get<AnyType>(option))
+            {
+                keyTypes.insert(builtinTypes->anyType);
+                valueTypes.insert(builtinTypes->anyType);
+            }
+            else if (get<ErrorType>(option))
+            {
+                keyTypes.insert(builtinTypes->errorType);
+                valueTypes.insert(builtinTypes->errorType);
+            }
+            else if (get<NeverType>(option))
+            {
+                // Never contributes nothing to the iteration.
+            }
+            else
+                handled = false;
+        }
+
+        if (!handled || keyTypes.empty())
+        {
+            unpack(builtinTypes->errorType);
+            return true;
+        }
+
+        auto joinTypes = [this, constraint](const std::set<TypeId>& types) -> TypeId
+        {
+            TypeId result = builtinTypes->neverType;
+            for (TypeId ty : types)
+                result = simplifyUnion(constraint->scope, constraint->location, result, ty);
+            return result;
+        };
+
+        // As in the single-table case, the value cannot be nil.
+        const TypeId intersectionWithNotNil =
+            arena->addTypeFunction(builtinTypes->typeFunctions->refineFunc, {joinTypes(valueTypes), builtinTypes->notNilType});
+
+        if (FFlag::LuauCyclicRequireTypeInference)
+            pushConstraint(constraint->scope, constraint->location, ReduceConstraint{intersectionWithNotNil}, constraint->moduleName);
+        else
+            DEPRECATED_pushConstraint(constraint->scope, constraint->location, ReduceConstraint{intersectionWithNotNil});
+
+        std::vector<TypeId> expectedVariables{joinTypes(keyTypes), intersectionWithNotNil};
+
+        while (c.variables.size() >= expectedVariables.size())
+            expectedVariables.push_back(builtinTypes->errorType);
+
+        for (size_t i = 0; i < c.variables.size(); ++i)
+        {
+            LUAU_ASSERT(c.variables[i] != expectedVariables[i]);
+
+            unify(constraint, c.variables[i], expectedVariables[i]);
+
+            bind(constraint, c.variables[i], expectedVariables[i]);
+        }
+    }
     else if (std::optional<TypeId> iterFn = findMetatableEntry(builtinTypes, errors, iteratorTy, "__iter", Location{}))
     {
         if (isBlocked(*iterFn))

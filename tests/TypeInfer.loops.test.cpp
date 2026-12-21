@@ -814,6 +814,57 @@ TEST_CASE_FIXTURE(Fixture, "loop_iter_basic")
         CHECK("number" == toString(requireType("key")));
 }
 
+TEST_CASE_FIXTURE(Fixture, "loop_iter_table_union")
+{
+    CheckResult result = check(R"(
+        local index
+        local value
+        local b = if true then {1, 2, 3} else {4, 5, 6}
+        for i, v in b do
+            index = i
+            value = v
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
+        CHECK("number?" == toString(requireType("index")));
+        CHECK("number?" == toString(requireType("value")));
+    }
+    else
+    {
+        CHECK("number" == toString(requireType("index")));
+        CHECK("number" == toString(requireType("value")));
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "loop_iter_table_union_cast")
+{
+    CheckResult result = check(R"(
+        local index
+        local value
+        for i, v in ({} :: {[string]: number} | {[string]: number}) do
+            index = i
+            value = v
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
+        CHECK("string?" == toString(requireType("index")));
+        CHECK("number?" == toString(requireType("value")));
+    }
+    else
+    {
+        CHECK("string" == toString(requireType("index")));
+        CHECK("number" == toString(requireType("value")));
+    }
+}
+
 TEST_CASE_FIXTURE(Fixture, "loop_iter_trailing_nil")
 {
     // CLI-116498 Sometimes you can iterate over tables with no indexers.
