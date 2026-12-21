@@ -42,6 +42,7 @@ LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 LUAU_FASTFLAGVARIABLE(LuauTypeCheckGeneralizedIterationSoundness)
 LUAU_FASTFLAGVARIABLE(LuauTypeCheckUseNotIterable)
 LUAU_FASTFLAGVARIABLE(LuauErrorSuppressionIncludedInGenerics)
+LUAU_FASTFLAGVARIABLE(LuauMethodCallTypeArgumentsUseResolvedOverload)
 LUAU_FASTFLAG(LuauAssignIndexHandlesUnions)
 
 namespace Luau
@@ -2015,7 +2016,16 @@ void TypeChecker2::visitCall(AstExprCall* call)
         checkTypeInstantiation(call, fnTy, call->location, call->typeArguments);
     }
 
-    if (selectedOverloadTy)
+    if (FFlag::LuauMethodCallTypeArgumentsUseResolvedOverload && selectedOverloadTy && call->typeArguments.size)
+    {
+        // Explicit type arguments on a method call (`t:f<<T>>()`) are applied by
+        // the solver, so the original call type is still generic. Subtyping
+        // cannot always relate the two (for instance, when a parameter is a
+        // type function of a generic), so use the resolved overload as-is,
+        // just like `t.f<<T>>(t)` does.
+        fnTy = follow(*selectedOverloadTy);
+    }
+    else if (selectedOverloadTy)
     {
         SubtypingResult result = subtyping->isSubtype(*originalCallTy, *selectedOverloadTy, scope);
         if (result.isSubtype || (FFlag::LuauErrorSuppressionIncludedInGenerics && result.isErrorSuppressing))

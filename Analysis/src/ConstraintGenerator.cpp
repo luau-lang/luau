@@ -52,6 +52,7 @@ LUAU_FLAGVERSION(LuauBanGlobalsInTypeFunctions, 3)
 LUAU_FASTFLAGVARIABLE(LuauFillInUninitializedGlobals)
 LUAU_FLAGVERSION(LuauFillInUninitializedGlobals, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAG(LuauMethodCallTypeArgumentsUseResolvedOverload)
 LUAU_FLAGVERSION(LuauExperimentalWhileLocalAnalysis, 2)
 
 namespace Luau
@@ -3153,7 +3154,27 @@ InferencePack ConstraintGenerator::checkExprCall(
             discriminantTypes.emplace_back(std::nullopt);
     }
 
-    std::vector<std::optional<TypeId>> expectedTypesForCall = getExpectedCallTypesForFunctionOverloads(fnType);
+    // Explicit type arguments on a method call (`t:f<<T>>()`) are stored on
+    // the call rather than on an `AstExprInstantiate` callee. Instantiate the
+    // callee before the arguments are checked, as `t.f<<T>>(t)` does, so that
+    // the type arguments flow into lambdas and table literals.
+    TypeId calleeType = fnType;
+    std::optional<NotNull<Constraint>> instantiationConstraint;
+    if (FFlag::LuauMethodCallTypeArgumentsUseResolvedOverload && call->typeArguments.size)
+    {
+        auto [explicitTypeIds, explicitTypePackIds] = resolveTypeArguments(scope, call->typeArguments);
+
+        calleeType = arena->addType(BlockedType{});
+        instantiationConstraint = addConstraint(
+            scope,
+            call->func->location,
+            TypeInstantiationConstraint{fnType, calleeType, std::move(explicitTypeIds), std::move(explicitTypePackIds)}
+        );
+        getMutable<BlockedType>(calleeType)->setOwner(*instantiationConstraint);
+        addAllAsDependencies(funcBeginCheckpoint, funcEndCheckpoint, this, *instantiationConstraint);
+    }
+
+    std::vector<std::optional<TypeId>> expectedTypesForCall = getExpectedCallTypesForFunctionOverloads(calleeType);
 
     if (matchSetMetatable(*call) && expectedType)
     {
@@ -3391,8 +3412,9 @@ InferencePack ConstraintGenerator::checkExprCall(
     TypePackId argPack = addTypePack(std::move(args), argTail);
     FunctionType ftv(TypeLevel{}, argPack, rets, std::nullopt, call->self);
 
-    auto [explicitTypeIds, explicitTypePackIds] =
-        call->typeArguments.size ? resolveTypeArguments(scope, call->typeArguments) : std::pair<std::vector<TypeId>, std::vector<TypePackId>>();
+    auto [explicitTypeIds, explicitTypePackIds] = call->typeArguments.size && !instantiationConstraint
+                                                      ? resolveTypeArguments(scope, call->typeArguments)
+                                                      : std::pair<std::vector<TypeId>, std::vector<TypePackId>>();
 
     /*
      * To make bidirectional type checking work, we need to solve these constraints in a particular order:
@@ -3404,16 +3426,18 @@ InferencePack ConstraintGenerator::checkExprCall(
      */
 
     NotNull<Constraint> checkConstraint = addConstraint(
-        scope, call->func->location, FunctionCheckConstraint{fnType, argPack, call, NotNull{&module->astTypes}, NotNull{&module->astExpectedTypes}}
+        scope, call->func->location, FunctionCheckConstraint{calleeType, argPack, call, NotNull{&module->astTypes}, NotNull{&module->astExpectedTypes}}
     );
 
     addAllAsDependencies(funcBeginCheckpoint, funcEndCheckpoint, this, checkConstraint);
+    if (instantiationConstraint)
+        cgraph->addDependencyOf(*instantiationConstraint, checkConstraint);
 
     NotNull<Constraint> callConstraint = addConstraint(
         scope,
         call->func->location,
         FunctionCallConstraint{
-            fnType,
+            calleeType,
             argPack,
             rets,
             call,
