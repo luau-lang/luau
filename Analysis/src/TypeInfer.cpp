@@ -1359,6 +1359,48 @@ ControlFlow TypeChecker::check(const ScopePtr& scope, const AstStatForIn& forin)
         return check(loopScope, *forin.body);
     }
 
+    if (const UnionType* iterUnion = get<UnionType>(iterTy))
+    {
+        // A union of tables iterates like the union of its members' indexers.
+        std::set<TypeId> keyTypes;
+        std::set<TypeId> valueTypes;
+        bool handled = true;
+
+        for (TypeId option : iterUnion->options)
+        {
+            const TableType* optionTable = get<TableType>(follow(option));
+            if (!optionTable || !optionTable->indexer)
+            {
+                handled = false;
+                break;
+            }
+
+            keyTypes.insert(optionTable->indexer->indexType);
+            valueTypes.insert(optionTable->indexer->indexResultType);
+        }
+
+        if (handled && !keyTypes.empty())
+        {
+            auto joinTypes = [this](const std::set<TypeId>& types) -> TypeId
+            {
+                if (types.size() == 1)
+                    return *types.begin();
+                return addType(UnionType{std::vector<TypeId>{types.begin(), types.end()}});
+            };
+
+            if (varTypes.size() > 0)
+                unify(joinTypes(keyTypes), varTypes[0], scope, forin.location);
+
+            if (varTypes.size() > 1)
+                unify(joinTypes(valueTypes), varTypes[1], scope, forin.location);
+
+            for (size_t i = 2; i < varTypes.size(); ++i)
+                unify(nilType, varTypes[i], scope, forin.location);
+
+            return check(loopScope, *forin.body);
+        }
+    }
+
     const FunctionType* iterFunc = get<FunctionType>(iterTy);
     if (!iterFunc)
     {
