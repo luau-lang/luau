@@ -1449,41 +1449,6 @@ static void assignCycleNames(
     const std::set<TypePackId>& cycleTPs,
     DenseHashMap2<TypeId, std::string>& cycleNames,
     DenseHashMap2<TypePackId, std::string>& cycleTpNames,
-    bool ignoreSyntheticName
-)
-{
-    int nextIndex = 1;
-
-    for (TypeId cycleTy : cycles)
-    {
-        std::string name;
-
-        if (auto ttv = get<TableType>(follow(cycleTy)); ttv && (ttv->name || (ttv->syntheticName && !ignoreSyntheticName)))
-        {
-            cycleNames[cycleTy] = ttv->name ? *ttv->name : *ttv->syntheticName;
-
-            continue;
-        }
-
-        name = "t" + std::to_string(nextIndex);
-        ++nextIndex;
-
-        cycleNames[cycleTy] = std::move(name);
-    }
-
-    for (TypePackId tp : cycleTPs)
-    {
-        std::string name = "tp" + std::to_string(nextIndex);
-        ++nextIndex;
-        cycleTpNames[tp] = std::move(name);
-    }
-}
-
-static void assignCycleNames_DEPRECATED(
-    const std::set<TypeId>& cycles,
-    const std::set<TypePackId>& cycleTPs,
-    DenseHashMap2<TypeId, std::string>& cycleNames,
-    DenseHashMap2<TypePackId, std::string>& cycleTpNames,
     bool exhaustive
 )
 {
@@ -1506,6 +1471,41 @@ static void assignCycleNames_DEPRECATED(
                     }
                 ) != ttv->instantiatedTypeParams.end())
                 cycleNames[cycleTy] = ttv->name ? *ttv->name : *ttv->syntheticName;
+
+            continue;
+        }
+
+        name = "t" + std::to_string(nextIndex);
+        ++nextIndex;
+
+        cycleNames[cycleTy] = std::move(name);
+    }
+
+    for (TypePackId tp : cycleTPs)
+    {
+        std::string name = "tp" + std::to_string(nextIndex);
+        ++nextIndex;
+        cycleTpNames[tp] = std::move(name);
+    }
+}
+
+static void assignCycleNames2(
+    const std::set<TypeId>& cycles,
+    const std::set<TypePackId>& cycleTPs,
+    DenseHashMap2<TypeId, std::string>& cycleNames,
+    DenseHashMap2<TypePackId, std::string>& cycleTpNames,
+    bool ignoreSyntheticName
+)
+{
+    int nextIndex = 1;
+
+    for (TypeId cycleTy : cycles)
+    {
+        std::string name;
+
+        if (auto ttv = get<TableType>(follow(cycleTy)); ttv && (ttv->name || (ttv->syntheticName && !ignoreSyntheticName)))
+        {
+            cycleNames[cycleTy] = ttv->name ? *ttv->name : *ttv->syntheticName;
 
             continue;
         }
@@ -1584,9 +1584,9 @@ ToStringResult toStringDetailed(TypeId ty, ToStringOptions& opts)
     findCyclicTypes(cycles, cycleTPs, ty, opts.exhaustive);
 
     if (FFlag::LuauNamedCycleTypes)
-        assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.ignoreSyntheticName);
+        assignCycleNames2(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.ignoreSyntheticName);
     else
-        assignCycleNames_DEPRECATED(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
+        assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
 
     TypeStringifier tvs{state};
 
@@ -1719,9 +1719,9 @@ ToStringResult toStringDetailed(TypePackId tp, ToStringOptions& opts)
     findCyclicTypes(cycles, cycleTPs, tp, opts.exhaustive);
 
     if (FFlag::LuauNamedCycleTypes)
-        assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.ignoreSyntheticName);
+        assignCycleNames2(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.ignoreSyntheticName);
     else
-        assignCycleNames_DEPRECATED(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
+        assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
 
     TypeStringifier tvs{state};
 
