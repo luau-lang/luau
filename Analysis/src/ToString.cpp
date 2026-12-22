@@ -1429,6 +1429,41 @@ void TypeStringifier::stringify(TypePackId tpid, const std::vector<std::optional
     tps.stringify(tpid);
 }
 
+static void assignCycleNames(
+    const std::set<TypeId>& cycles,
+    const std::set<TypePackId>& cycleTPs,
+    DenseHashMap<TypeId, std::string>& cycleNames,
+    DenseHashMap<TypePackId, std::string>& cycleTpNames,
+    bool ignoreSyntheticName
+)
+{
+    int nextIndex = 1;
+
+    for (TypeId cycleTy : cycles)
+    {
+        std::string name;
+
+        if (auto ttv = get<TableType>(follow(cycleTy)); ttv && (ttv->name || (ttv->syntheticName && !ignoreSyntheticName)))
+        {
+            cycleNames[cycleTy] = ttv->name ? *ttv->name : *ttv->syntheticName;
+
+            continue;
+        }
+
+        name = "t" + std::to_string(nextIndex);
+        ++nextIndex;
+
+        cycleNames[cycleTy] = std::move(name);
+    }
+
+    for (TypePackId tp : cycleTPs)
+    {
+        std::string name = "tp" + std::to_string(nextIndex);
+        ++nextIndex;
+        cycleTpNames[tp] = std::move(name);
+    }
+}
+
 static void assignCycleNames_DEPRECATED(
     const std::set<TypeId>& cycles,
     const std::set<TypePackId>& cycleTPs,
@@ -1456,41 +1491,6 @@ static void assignCycleNames_DEPRECATED(
                     }
                 ) != ttv->instantiatedTypeParams.end())
                 cycleNames[cycleTy] = ttv->name ? *ttv->name : *ttv->syntheticName;
-
-            continue;
-        }
-
-        name = "t" + std::to_string(nextIndex);
-        ++nextIndex;
-
-        cycleNames[cycleTy] = std::move(name);
-    }
-
-    for (TypePackId tp : cycleTPs)
-    {
-        std::string name = "tp" + std::to_string(nextIndex);
-        ++nextIndex;
-        cycleTpNames[tp] = std::move(name);
-    }
-}
-
-static void assignCycleNames(
-    const std::set<TypeId>& cycles,
-    const std::set<TypePackId>& cycleTPs,
-    DenseHashMap<TypeId, std::string>& cycleNames,
-    DenseHashMap<TypePackId, std::string>& cycleTpNames,
-    bool ignoreSyntheticName
-)
-{
-    int nextIndex = 1;
-
-    for (TypeId cycleTy : cycles)
-    {
-        std::string name;
-
-        if (auto ttv = get<TableType>(follow(cycleTy)); ttv && (ttv->name || (ttv->syntheticName && !ignoreSyntheticName)))
-        {
-            cycleNames[cycleTy] = ttv->name ? *ttv->name : *ttv->syntheticName;
 
             continue;
         }
