@@ -1444,7 +1444,7 @@ void TypeStringifier::stringify(TypePackId tpid, const std::vector<std::optional
     tps.stringify(tpid);
 }
 
-static void assignCycleNames2(
+static void assignCycleNames(
     const std::set<TypeId>& cycles,
     const std::set<TypePackId>& cycleTPs,
     DenseHashMap2<TypeId, std::string>& cycleNames,
@@ -1479,7 +1479,7 @@ static void assignCycleNames2(
     }
 }
 
-static void assignCycleNames(
+static void assignCycleNames_DEPRECATED(
     const std::set<TypeId>& cycles,
     const std::set<TypePackId>& cycleTPs,
     DenseHashMap2<TypeId, std::string>& cycleNames,
@@ -1584,9 +1584,9 @@ ToStringResult toStringDetailed(TypeId ty, ToStringOptions& opts)
     findCyclicTypes(cycles, cycleTPs, ty, opts.exhaustive);
 
     if (FFlag::LuauNamedCycleTypes)
-        assignCycleNames2(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.ignoreSyntheticName);
+        assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.ignoreSyntheticName);
     else
-        assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
+        assignCycleNames_DEPRECATED(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
 
     TypeStringifier tvs{state};
 
@@ -1719,9 +1719,9 @@ ToStringResult toStringDetailed(TypePackId tp, ToStringOptions& opts)
     findCyclicTypes(cycles, cycleTPs, tp, opts.exhaustive);
 
     if (FFlag::LuauNamedCycleTypes)
-        assignCycleNames2(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.ignoreSyntheticName);
+        assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.ignoreSyntheticName);
     else
-        assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
+        assignCycleNames_DEPRECATED(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
 
     TypeStringifier tvs{state};
 
