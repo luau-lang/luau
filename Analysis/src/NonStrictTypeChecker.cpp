@@ -24,6 +24,7 @@ LUAU_FASTFLAG(DebugLuauMagicTypes)
 
 LUAU_FASTINTVARIABLE(LuauNonStrictTypeCheckerRecursionLimit, 300)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAGVARIABLE(LuauNonStrictRigidGenerics)
 
 namespace Luau
 {
@@ -159,6 +160,8 @@ struct NonStrictTypeChecker
         , dfg(dfg)
         , limits(limits)
     {
+        // Set once for the whole checker, since Subtyping caches its results.
+        subtyping.rigidGenerics = FFlag::LuauNonStrictRigidGenerics;
     }
 
     std::optional<StackPusher> pushStack(AstNode* node)
