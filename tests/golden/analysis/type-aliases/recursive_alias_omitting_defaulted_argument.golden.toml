@@ -1,0 +1,17 @@
+[flags-on]
+strict = ""
+nonstrict = ""
+runtime = '''
+./analysis/type-aliases/recursive_alias_omitting_defaulted_argument.luau:3: attempt to index nil with 'x'
+stacktrace:
+./analysis/type-aliases/recursive_alias_omitting_defaulted_argument.luau:3
+'''
+
+[flags-off]
+strict = ""
+nonstrict = ""
+runtime = '''
+./analysis/type-aliases/recursive_alias_omitting_defaulted_argument.luau:3: attempt to index nil with 'x'
+stacktrace:
+./analysis/type-aliases/recursive_alias_omitting_defaulted_argument.luau:3
+'''

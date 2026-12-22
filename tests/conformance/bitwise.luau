@@ -4,6 +4,16 @@ print("testing bitwise operations")
 
 local function noinline(x, ...) local s, r = pcall(function(y) return y end, x) return r end
 
+function ecall(fn, ...)
+  local ok, err = pcall(fn, ...)
+  if ok then return "failed to fail" end
+  return err:sub((err:find(": ") or -1) + 2, #err)
+end
+
+function matcherror(result, expected)
+    return result == expected, result
+end
+
 assert(bit32.band() == bit32.bnot(0))
 assert(bit32.btest() == true)
 assert(bit32.bor() == 0)
@@ -11,7 +21,6 @@ assert(bit32.bxor() == 0)
 
 assert(bit32.band() == bit32.band(0xffffffff))
 assert(bit32.band(1,2) == 0)
-
 
 -- out-of-range numbers
 assert(bit32.band(-1) == 0xffffffff)
@@ -42,6 +51,8 @@ assert(bit32.lrotate(0x12345678, -8) == 0x78123456)
 assert(bit32.rrotate(0x12345678, 8) == 0x78123456)
 assert(bit32.lrotate(0xaaaaaaaa, 2) == 0xaaaaaaaa)
 assert(bit32.lrotate(0xaaaaaaaa, -2) == 0xaaaaaaaa)
+assert(bit32.lrotate(0x12345678, -2^31) == 0x12345678)
+assert(bit32.rrotate(0x12345678, -2^31) == 0x12345678)
 
 assert(bit32.lrotate(noinline(0), -1) == 0)
 assert(bit32.lrotate(noinline(0), 7) == 0)
@@ -51,10 +62,18 @@ assert(bit32.lrotate(noinline(0x12345678), -8) == 0x78123456)
 assert(bit32.rrotate(noinline(0x12345678), 8) == 0x78123456)
 assert(bit32.lrotate(noinline(0xaaaaaaaa), 2) == 0xaaaaaaaa)
 assert(bit32.lrotate(noinline(0xaaaaaaaa), -2) == 0xaaaaaaaa)
+assert(bit32.lrotate(noinline(0x12345678), -2^31) == 0x12345678)
+assert(bit32.rrotate(noinline(0x12345678), -2^31) == 0x12345678)
 
 for i = -50, 50 do
   assert(bit32.lrotate(0x89abcdef, i) == bit32.lrotate(0x89abcdef, i%32))
 end
+
+local function lrotateregression1(x: number)
+  local y = bit32.bxor(x, 0x12345)
+  return bit32.lrotate(y, y)
+end
+assert(lrotateregression1(noinline(0)) == 0x2468a0)
 
 assert(bit32.lshift(0x12345678, 4) == 0x23456780)
 assert(bit32.lshift(0x12345678, 8) == 0x34567800)
@@ -62,10 +81,12 @@ assert(bit32.lshift(0x12345678, -4) == 0x01234567)
 assert(bit32.lshift(0x12345678, -8) == 0x00123456)
 assert(bit32.lshift(0x12345678, 32) == 0)
 assert(bit32.lshift(0x12345678, -32) == 0)
+assert(bit32.lshift(0xffffffff, -2^31) == 0)
 assert(bit32.rshift(0x12345678, 4) == 0x01234567)
 assert(bit32.rshift(0x12345678, 8) == 0x00123456)
 assert(bit32.rshift(0x12345678, 32) == 0)
 assert(bit32.rshift(0x12345678, -32) == 0)
+assert(bit32.rshift(0xffffffff, -2^31) == 0)
 assert(bit32.arshift(0x12345678, 0) == 0x12345678)
 assert(bit32.arshift(0x12345678, 1) == 0x12345678 / 2)
 assert(bit32.arshift(0x12345678, -1) == 0x12345678 * 2)
@@ -73,6 +94,7 @@ assert(bit32.arshift(-1, 1) == 0xffffffff)
 assert(bit32.arshift(-1, 24) == 0xffffffff)
 assert(bit32.arshift(-1, 32) == 0xffffffff)
 assert(bit32.arshift(-1, -1) == (-1 * 2) % 2^32)
+assert(bit32.arshift(0x80000000, -2^31) == 0)
 
 assert(bit32.lshift(noinline(0x12345678), 4) == 0x23456780)
 assert(bit32.lshift(noinline(0x12345678), 8) == 0x34567800)
@@ -80,10 +102,12 @@ assert(bit32.lshift(noinline(0x12345678), -4) == 0x01234567)
 assert(bit32.lshift(noinline(0x12345678), -8) == 0x00123456)
 assert(bit32.lshift(noinline(0x12345678), 32) == 0)
 assert(bit32.lshift(noinline(0x12345678), -32) == 0)
+assert(bit32.lshift(noinline(0xffffffff), -2^31) == 0)
 assert(bit32.rshift(noinline(0x12345678), 4) == 0x01234567)
 assert(bit32.rshift(noinline(0x12345678), 8) == 0x00123456)
 assert(bit32.rshift(noinline(0x12345678), 32) == 0)
 assert(bit32.rshift(noinline(0x12345678), -32) == 0)
+assert(bit32.rshift(noinline(0xffffffff), -2^31) == 0)
 assert(bit32.arshift(noinline(0x12345678), 0) == 0x12345678)
 assert(bit32.arshift(noinline(0x12345678), 1) == 0x12345678 / 2)
 assert(bit32.arshift(noinline(0x12345678), -1) == 0x12345678 * 2)
@@ -91,6 +115,7 @@ assert(bit32.arshift(noinline(-1), 1) == 0xffffffff)
 assert(bit32.arshift(noinline(-1), 24) == 0xffffffff)
 assert(bit32.arshift(noinline(-1), 32) == 0xffffffff)
 assert(bit32.arshift(noinline(-1), -1) == (-1 * 2) % 2^32)
+assert(bit32.arshift(noinline(0x80000000), -2^31) == 0)
 
 print("+")
 -- some special cases
@@ -125,11 +150,11 @@ for _, b in pairs(c) do
   end
 end
 
-assert(not pcall(bit32.band, {}))
-assert(not pcall(bit32.bnot, "a"))
-assert(not pcall(bit32.lshift, 45))
-assert(not pcall(bit32.lshift, 45, print))
-assert(not pcall(bit32.rshift, 45, print))
+assert(matcherror(ecall(bit32.band, {}), "invalid argument #1 to 'band' (number expected, got table)"))
+assert(matcherror(ecall(bit32.bnot, "a"), "invalid argument #1 to 'bnot' (number expected, got string)"))
+assert(matcherror(ecall(bit32.lshift, 45), "missing argument #2 to 'lshift' (number expected)"))
+assert(matcherror(ecall(bit32.lshift, 45, print), "invalid argument #2 to 'lshift' (number expected, got function)"))
+assert(matcherror(ecall(bit32.rshift, 45, print), "invalid argument #2 to 'rshift' (number expected, got function)"))
 
 print("+")
 
@@ -163,10 +188,17 @@ assert(bit32.extract(noinline(42), 1, 3) == 5)
 local pos pos = 1
 assert(bit32.extract(42, pos, 3) == 5) -- test bit32.extract builtin instead of bit32.extractk
 
-assert(not pcall(bit32.extract, 0, -1))
-assert(not pcall(bit32.extract, 0, 32))
-assert(not pcall(bit32.extract, 0, 0, 33))
-assert(not pcall(bit32.extract, 0, 31, 2))
+assert(matcherror(ecall(bit32.extract, 0, -1), "invalid argument #2 to 'extract' (field cannot be negative)"))
+assert(matcherror(ecall(bit32.extract, 0, 32), "trying to access non-existent bits"))
+assert(matcherror(ecall(bit32.extract, 0, 0, 33), "trying to access non-existent bits"))
+assert(matcherror(ecall(bit32.extract, 0, 31, 2), "trying to access non-existent bits"))
+
+assert(matcherror(ecall(function() return bit32.extract(0xffffffff, 2^31 - 1) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.extract(0xffffffff, 2^31 - 1, 1) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.extract(0xffffffff, 2^31 - 2, 2) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.extract(noinline(0xffffffff), 2^31 - 1) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.extract(noinline(0xffffffff), 2^31 - 1, 1) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.extract(noinline(0xffffffff), 2^31 - 2, 2) end), "trying to access non-existent bits"))
 
 assert(bit32.replace(0x12345678, 5, 28, 4) == 0x52345678)
 assert(bit32.replace(0x12345678, 0x87654321, 0, 32) == 0x87654321)
@@ -184,6 +216,13 @@ assert(bit32.replace(noinline(0), 1, 2) == 2^2)
 assert(bit32.replace(noinline(0), -1, 4) == 2^4)
 assert(bit32.replace(noinline(-1), 0, 31) == 2^31 - 1)
 assert(bit32.replace(noinline(-1), 0, 1, 2) == 2^32 - 7)
+
+assert(matcherror(ecall(function() return bit32.replace(0, 1, 2^31 - 1) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.replace(0, 1, 2^31 - 1, 1) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.replace(0, 1, 2^31 - 2, 2) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.replace(noinline(0), 1, 2^31 - 1) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.replace(noinline(0), 1, 2^31 - 1, 1) end), "trying to access non-existent bits"))
+assert(matcherror(ecall(function() return bit32.replace(noinline(0), 1, 2^31 - 2, 2) end), "trying to access non-existent bits"))
 
 -- testing countlz/countrc
 assert(bit32.countlz(0) == 32)

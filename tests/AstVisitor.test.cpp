@@ -5,6 +5,10 @@
 
 #include "doctest.h"
 
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
+
 using namespace Luau;
 
 namespace
@@ -112,6 +116,90 @@ TEST_CASE_FIXTURE(Fixture, "LocalTwoAnnotatedBindingsWithTwoValues")
     CHECK(v[4]->is<AstTypeReference>());
     CHECK(v[5]->is<AstExprConstantNumber>());
     CHECK(v[6]->is<AstExprConstantNumber>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "IfLocalAnnotationVisit")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    AstStatBlock* block = parse(R"(
+        if local a: number = foo() then return end
+    )");
+
+    AstTypeVisitorTrackingWiths v;
+    block->visit(&v);
+
+    CHECK(v[0]->is<AstStatBlock>());
+    CHECK(v[1]->is<AstStatIf>());
+    CHECK(v[2]->is<AstTypeReference>());
+    CHECK(v[3]->is<AstExprCall>());
+    CHECK(v[4]->is<AstExprGlobal>());
+    CHECK(v[5]->is<AstStatBlock>());
+    CHECK(v[6]->is<AstStatReturn>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "WhileLocalAnnotationVisit")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}};
+
+    AstStatBlock* block = parse(R"(
+        while local a: number = foo() do break end
+    )");
+
+    AstTypeVisitorTrackingWiths v;
+    block->visit(&v);
+
+    CHECK(v[0]->is<AstStatBlock>());
+    CHECK(v[1]->is<AstStatWhile>());
+    CHECK(v[2]->is<AstTypeReference>());
+    CHECK(v[3]->is<AstExprCall>());
+    CHECK(v[4]->is<AstExprGlobal>());
+    CHECK(v[5]->is<AstStatBlock>());
+    CHECK(v[6]->is<AstStatBreak>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "WhileConstAnnotationVisit")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}};
+
+    AstStatBlock* block = parse(R"(
+        while const a: number = foo() do break end
+    )");
+
+    AstTypeVisitorTrackingWiths v;
+    block->visit(&v);
+
+    CHECK(v[0]->is<AstStatBlock>());
+    CHECK(v[1]->is<AstStatWhile>());
+    CHECK(v[2]->is<AstTypeReference>());
+    CHECK(v[3]->is<AstExprCall>());
+    CHECK(v[4]->is<AstExprGlobal>());
+    CHECK(v[5]->is<AstStatBlock>());
+    CHECK(v[6]->is<AstStatBreak>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "TryCatchVisitsTryBodyThenCatchBody")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        try f() catch e then g(e) end
+    )");
+
+    AstVisitorTracking v;
+    block->visit(&v);
+
+    CHECK(v[0]->is<AstStatBlock>());
+    CHECK(v[1]->is<AstStatTryCatch>());
+    CHECK(v[2]->is<AstStatBlock>());
+    CHECK(v[3]->is<AstStatExpr>());
+    CHECK(v[4]->is<AstExprCall>());
+    CHECK(v[5]->as<AstExprGlobal>()->name == "f");
+    CHECK(v[6]->is<AstStatBlock>());
+    CHECK(v[7]->is<AstStatExpr>());
+    CHECK(v[8]->is<AstExprCall>());
+    CHECK(v[9]->as<AstExprGlobal>()->name == "g");
+    CHECK(v[10]->is<AstExprLocal>());
 }
 
 TEST_SUITE_END();

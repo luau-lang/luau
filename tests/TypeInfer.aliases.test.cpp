@@ -11,9 +11,6 @@ using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(LuauDisallowRedefiningBuiltinTypes)
-LUAU_FASTFLAG(LuauInstantiationCheckArguments)
-LUAU_FASTFLAG(LuauInstantiationCheckArgumentsDedup)
-LUAU_FASTFLAG(LuauBlockingTypeAliasExpansion)
 LUAU_FASTFLAG(LuauNamedCycleTypes)
 
 TEST_SUITE_BEGIN("TypeAliases");
@@ -107,9 +104,6 @@ TEST_CASE_FIXTURE(Fixture, "cannot_steal_hoisted_type_alias")
 
 TEST_CASE_FIXTURE(Fixture, "mismatched_generic_type_param")
 {
-    // We erroneously report an extra error in this case when the new solver is enabled.
-    DOES_NOT_PASS_NEW_SOLVER_GUARD();
-
     CheckResult result = check(R"(
         type T<A> = (A...) -> ()
     )");
@@ -1102,14 +1096,14 @@ TEST_CASE_FIXTURE(Fixture, "recursive_type_alias_bad_pack_use_warns")
 type Foo<T> = Foo<T...>
 )");
 
-    LUAU_REQUIRE_ERROR_COUNT(5, result);
+    LUAU_REQUIRE_ERROR_COUNT(4, result);
     LUAU_CHECK_ERROR(result, GenericError);
-    CHECK_EQ(toString(result.errors[4]), "Generic type 'Foo<T>' expects 1 type argument, but none are specified");
+    CHECK_EQ(toString(result.errors[3]), "Generic type 'Foo<T>' expects 1 type argument, but none are specified");
 
-    auto occursCheckFailed = get<OccursCheckFailed>(result.errors[1]);
+    auto occursCheckFailed = get<OccursCheckFailed>(result.errors[0]);
     REQUIRE(occursCheckFailed);
 
-    auto swappedGeneric = get<SwappedGenericTypeParameter>(result.errors[2]);
+    auto swappedGeneric = get<SwappedGenericTypeParameter>(result.errors[1]);
     REQUIRE(swappedGeneric);
     CHECK(swappedGeneric->name == "T");
 }
@@ -1409,8 +1403,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "unpack_doesnt_emplace_typeof_type")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "unused_type_arguments")
 {
-    ScopedFastFlag _{FFlag::LuauInstantiationCheckArguments, true};
-
     LUAU_REQUIRE_NO_ERRORS(check(R"(
         type Foo<T> = {}
         export type Export<T> = {Foo<Foo<T>>}
@@ -1420,9 +1412,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "unused_type_arguments")
 TEST_CASE_FIXTURE(BuiltinsFixture, "type_argument_duplicate_pending_expansions")
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();
-
-    ScopedFastFlag luauInstantiationCheckArguments{FFlag::LuauInstantiationCheckArguments, true};
-    ScopedFastFlag luauInstantiationCheckArgumentsDedup{FFlag::LuauInstantiationCheckArgumentsDedup, true};
 
     LUAU_REQUIRE_NO_ERRORS(check(R"_(
 type Sym<Kind = string> = { text: Kind }
@@ -1474,8 +1463,6 @@ type Pack4 = Pack4a | Pack4b | Pack4c | Pack4d | Pack4e
 TEST_CASE_FIXTURE(BuiltinsFixture, "blocked_type_alias_do_not_leak_generic_arguments")
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();
-
-    ScopedFastFlag luauBlockingTypeAliasExpansion{FFlag::LuauBlockingTypeAliasExpansion, true};
 
     LUAU_REQUIRE_NO_ERRORS(check(R"(
 type Alias<Generic> = typeof(getmetatable(... :: Generic))

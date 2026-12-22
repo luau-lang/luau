@@ -2,17 +2,17 @@
 #include "Luau/TypeChecker2.h"
 
 #include "Luau/Ast.h"
-#include "Luau/AstUtils.h"
 #include "Luau/AstQuery.h"
 #include "Luau/BuiltinDefinitions.h"
 #include "Luau/Common.h"
 #include "Luau/DcrLogger.h"
-#include "Luau/DenseHash2.h"
+#include "Luau/DenseHash.h"
 #include "Luau/Error.h"
 #include "Luau/Instantiation.h"
 #include "Luau/Metamethods.h"
 #include "Luau/Normalize.h"
 #include "Luau/OverloadResolver.h"
+#include "Luau/StackPusher.h"
 #include "Luau/Subtyping.h"
 #include "Luau/TimeTrace.h"
 #include "Luau/ToString.h"
@@ -33,18 +33,16 @@
 #include "Luau/Simplify.h"
 
 LUAU_FASTFLAG(DebugLuauMagicTypes)
-
-LUAU_FASTFLAG(LuauIntegerType2)
+LUAU_FASTFLAGVARIABLE(LuauSkipUnusedTypeTraversals)
 LUAU_FASTFLAGVARIABLE(LuauCheckFunctionStatementTypes)
-LUAU_FASTFLAGVARIABLE(LuauPropertyModifierMismatchErrors)
-LUAU_FASTFLAGVARIABLE(LuauNewTypePathErrorMessages)
-LUAU_FASTFLAG(LuauImproveUniqueTableWidthSubtyping)
-LUAU_FASTFLAG(LuauBidirectionalInferenceSimplifyTables)
-LUAU_FASTFLAGVARIABLE(LuauCallErrorReportingRecoversArgumentLocationsForPacks)
-LUAU_FASTFLAGVARIABLE(LuauCompoundAssignSeedsAstTypes)
-LUAU_FASTFLAG(LuauNormalizeGuardAgainstNonTestableNegations)
-
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(LuauDoesCallErrorUnwrapsGroups)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAGVARIABLE(LuauTypeCheckGeneralizedIterationSoundness)
+LUAU_FASTFLAGVARIABLE(LuauTypeCheckUseNotIterable)
+LUAU_FASTFLAGVARIABLE(LuauErrorSuppressionIncludedInGenerics)
+LUAU_FASTFLAG(LuauAssignIndexHandlesUnions)
 
 namespace Luau
 {
@@ -53,41 +51,6 @@ namespace Luau
 // TODO move these
 using PrintLineProc = void (*)(const std::string&);
 extern PrintLineProc luauPrintLine;
-
-/* Push a scope onto the end of a stack for the lifetime of the StackPusher instance.
- * TypeChecker2 uses this to maintain knowledge about which scope encloses every
- * given AstNode.
- */
-struct StackPusher
-{
-    std::vector<NotNull<Scope>>* stack;
-    NotNull<Scope> scope;
-
-    explicit StackPusher(std::vector<NotNull<Scope>>& stack, Scope* scope)
-        : stack(&stack)
-        , scope(scope)
-    {
-        stack.push_back(NotNull{scope});
-    }
-
-    ~StackPusher()
-    {
-        if (stack)
-        {
-            LUAU_ASSERT(stack->back() == scope);
-            stack->pop_back();
-        }
-    }
-
-    StackPusher(const StackPusher&) = delete;
-    StackPusher&& operator=(const StackPusher&) = delete;
-
-    StackPusher(StackPusher&& other)
-        : stack(std::exchange(other.stack, nullptr))
-        , scope(other.scope)
-    {
-    }
-};
 
 struct PropertyTypes
 {
@@ -163,8 +126,8 @@ bool areEquivalent(const T& a, const T& b)
 
 struct TypeFunctionFinder : TypeOnceVisitor
 {
-    DenseHashSet2<TypeId> mentionedFunctions;
-    DenseHashSet2<TypePackId> mentionedFunctionPacks;
+    DenseHashSet<TypeId> mentionedFunctions;
+    DenseHashSet<TypePackId> mentionedFunctionPacks;
 
     TypeFunctionFinder()
         : TypeOnceVisitor("TypeFunctionFinder", /* skipBoundTypes */ true)
@@ -186,13 +149,22 @@ struct TypeFunctionFinder : TypeOnceVisitor
 
 struct InternalTypeFunctionFinder : TypeOnceVisitor
 {
-    DenseHashSet2<TypeId> internalFunctions;
-    DenseHashSet2<TypePackId> internalPackFunctions;
-    DenseHashSet2<TypeId> mentionedFunctions;
-    DenseHashSet2<TypePackId> mentionedFunctionPacks;
+    DenseHashSet<TypeId> internalFunctions;
+    DenseHashSet<TypePackId> internalPackFunctions;
+    DenseHashSet<TypeId> mentionedFunctions;
+    DenseHashSet<TypePackId> mentionedFunctionPacks;
+    const std::vector<TypeId>* unscannedDeclStack = nullptr;
 
     explicit InternalTypeFunctionFinder(std::vector<TypeId>& declStack)
         : TypeOnceVisitor("InternalTypeFunctionFinder", /* skipBoundTypes */ true)
+    {
+        if (FFlag::LuauSkipUnusedTypeTraversals)
+            unscannedDeclStack = &declStack;
+        else
+            findMentionedFunctions(declStack);
+    }
+
+    void findMentionedFunctions(const std::vector<TypeId>& declStack)
     {
         TypeFunctionFinder f;
         for (TypeId fn : declStack)
@@ -200,6 +172,23 @@ struct InternalTypeFunctionFinder : TypeOnceVisitor
 
         mentionedFunctions = std::move(f.mentionedFunctions);
         mentionedFunctionPacks = std::move(f.mentionedFunctionPacks);
+    }
+
+    // The mentioned functions are only consulted for an instance with a generic argument.
+    void ensureMentionedFunctions()
+    {
+        if (FFlag::LuauSkipUnusedTypeTraversals)
+        {
+            if (!unscannedDeclStack)
+                return;
+
+            findMentionedFunctions(*unscannedDeclStack);
+            unscannedDeclStack = nullptr;
+        }
+        else
+        {
+            LUAU_ASSERT(!unscannedDeclStack);
+        }
     }
 
     bool visit(TypeId ty, const TypeFunctionInstanceType& tfit) override
@@ -226,6 +215,7 @@ struct InternalTypeFunctionFinder : TypeOnceVisitor
 
         if (hasGeneric)
         {
+            ensureMentionedFunctions();
             for (TypeId mentioned : mentionedFunctions)
             {
                 const TypeFunctionInstanceType* mentionedTfit = get<TypeFunctionInstanceType>(mentioned);
@@ -266,6 +256,7 @@ struct InternalTypeFunctionFinder : TypeOnceVisitor
 
         if (hasGeneric)
         {
+            ensureMentionedFunctions();
             for (TypePackId mentioned : mentionedFunctionPacks)
             {
                 const TypeFunctionInstanceTypePack* mentionedTfitp = get<TypeFunctionInstanceTypePack>(mentioned);
@@ -352,7 +343,10 @@ Location TypeChecker2::getEndLocation(const AstExprFunction* function)
 
 bool TypeChecker2::isErrorCall(const AstExprCall* call)
 {
-    const AstExprGlobal* global = call->func->as<AstExprGlobal>();
+    // The callee may be wrapped in any number of grouping expressions, as in `(error)("oops")`.
+    const AstExpr* func = FFlag::LuauDoesCallErrorUnwrapsGroups ? unwrapGroup(call->func) : call->func;
+
+    const AstExprGlobal* global = func->as<AstExprGlobal>();
     if (!global)
         return false;
 
@@ -503,7 +497,7 @@ TypeId TypeChecker2::checkForTypeFunctionInhabitance(TypeId instance, Location l
         NotNull{module->internalTypes.get()}, builtinTypes, stack.back(), NotNull{&normalizer}, typeFunctionRuntime, ice, limits, subtyping
     };
 
-    ErrorVec errors = reduceTypeFunctions(instance, location, NotNull{&context}, true).errors;
+    ErrorVec errors = reduceTypeFunctions(instance, location, NotNull{&context}, true, &typeFunctionAbsenceCache).errors;
     if (!isErrorSuppressing(location, instance))
         reportErrors(std::move(errors));
     return instance;
@@ -521,11 +515,8 @@ TypePackId TypeChecker2::lookupPack(AstExpr* expr) const
         return builtinTypes->anyTypePack;
 }
 
-TypeId TypeChecker2::lookupType(AstExpr* expr)
+std::optional<TypeId> TypeChecker2::tryLookupType(AstExpr* expr)
 {
-    // If a type isn't in the type graph, it probably means that a recursion limit was exceeded.
-    // We'll just return anyType in these cases.  Typechecking against any is very fast and this
-    // allows us not to think about this very much in the actual typechecking logic.
     TypeId* ty = module->astTypes.find(expr);
     if (ty)
         return checkForTypeFunctionInhabitance(follow(*ty), expr->location);
@@ -534,7 +525,15 @@ TypeId TypeChecker2::lookupType(AstExpr* expr)
     if (tp)
         return checkForTypeFunctionInhabitance(flattenPack(*tp), expr->location);
 
-    return builtinTypes->anyType;
+    return std::nullopt;
+}
+
+TypeId TypeChecker2::lookupType(AstExpr* expr)
+{
+    // If a type isn't in the type graph, it probably means that a recursion limit was exceeded.
+    // We'll just return anyType in these cases.  Typechecking against any is very fast and this
+    // allows us not to think about this very much in the actual typechecking logic.
+    return tryLookupType(expr).value_or(builtinTypes->anyType);
 }
 
 TypeId TypeChecker2::lookupAnnotation(AstType* annotation)
@@ -608,28 +607,6 @@ TypePackId TypeChecker2::reconstructPack(AstArray<AstExpr*> exprs, TypeArena& ar
     return arena.addTypePack(TypePack{std::move(head), tail});
 }
 
-Scope* TypeChecker2::findInnermostScope(Location location) const
-{
-    Scope* bestScope = module->getModuleScope().get();
-
-    bool didNarrow;
-    do
-    {
-        didNarrow = false;
-        for (auto scope : bestScope->children)
-        {
-            if (scope->location.encloses(location))
-            {
-                bestScope = scope.get();
-                didNarrow = true;
-                break;
-            }
-        }
-    } while (didNarrow && bestScope->children.size() > 0);
-
-    return bestScope;
-}
-
 void TypeChecker2::visit(AstStat* stat)
 {
     auto pusher = pushStack(stat);
@@ -697,6 +674,13 @@ void TypeChecker2::visit(AstStatIf* ifStatement)
         visit(ifStatement->condition, ValueContext::RValue);
     }
 
+    if (FFlag::LuauExperimentalIfLocalAnalysis && ifStatement->conditionLocal && ifStatement->conditionLocal->annotation)
+    {
+        TypeId annotationType = lookupAnnotation(ifStatement->conditionLocal->annotation);
+        testPotentialLiteralIsSubtype(ifStatement->condition, annotationType);
+        visit(ifStatement->conditionLocal->annotation);
+    }
+
     visit(ifStatement->thenbody);
     if (ifStatement->elsebody)
         visit(ifStatement->elsebody);
@@ -705,6 +689,14 @@ void TypeChecker2::visit(AstStatIf* ifStatement)
 void TypeChecker2::visit(AstStatWhile* whileStatement)
 {
     visit(whileStatement->condition, ValueContext::RValue);
+
+    if (FFlag::LuauExperimentalWhileLocalAnalysis && whileStatement->conditionLocal && whileStatement->conditionLocal->annotation)
+    {
+        TypeId annotationType = lookupAnnotation(whileStatement->conditionLocal->annotation);
+        testPotentialLiteralIsSubtype(whileStatement->condition, annotationType);
+        visit(whileStatement->conditionLocal->annotation);
+    }
+
     visit(whileStatement->body);
 }
 
@@ -720,7 +712,8 @@ void TypeChecker2::visit(AstStatContinue*) {}
 
 void TypeChecker2::visit(AstStatReturn* ret)
 {
-    Scope* scope = findInnermostScope(ret->location);
+    Scope* scope = stack.back();
+
     TypePackId expectedRetType = scope->returnType;
     if (ret->list.size == 0)
     {
@@ -760,16 +753,31 @@ void TypeChecker2::visit(AstStatReturn* ret)
     // at least an argument underflow, then we grab the last type out of
     // the type pack head and use that to check the subtype of
     auto lastExpr = ret->list.data[ret->list.size - 1];
-    if (head.size() < ret->list.size || lastExpr->is<AstExprCall>() || lastExpr->is<AstExprVarargs>())
+
+    if (head.size() < ret->list.size || lastExpr->is<AstExprVarargs>())
     {
         actualTail = lookupPack(lastExpr);
     }
+    else if (lastExpr->is<AstExprCall>())
+    {
+        TypeId lastType = head[ret->list.size - 1];
+        if (std::optional<bool> setMetatableSubtype = testSetMetatableCallIsSubtype(lastExpr, lastType))
+        {
+            isSubtype &= *setMetatableSubtype;
+            actualHead.push_back(lastType);
+        }
+        else
+        {
+            actualTail = lookupPack(lastExpr);
+        }
+    }
     else
     {
-        auto lastType = head[ret->list.size - 1];
+        TypeId lastType = head[ret->list.size - 1];
         isSubtype &= testLiteralOrAstTypeIsSubtype(lastExpr, lastType);
         actualHead.push_back(lastType);
     }
+
 
     // After all that, we still fire a pack subtype test to determine
     // whether we have a well-formed return statement. We only fire
@@ -835,7 +843,9 @@ void TypeChecker2::visit(AstStatLocal* local)
                 if (var->annotation)
                 {
                     TypeId varType = lookupAnnotation(var->annotation);
-                    testIsSubtype(valueTypes.head[j - i], varType, value->location);
+
+                    if (!testSetMetatableCallIsSubtype(value, varType))
+                        testIsSubtype(valueTypes.head[j - i], varType, value->location);
 
                     visit(var->annotation);
                 }
@@ -1159,11 +1169,25 @@ void TypeChecker2::visit(AstStatForIn* forInStatement)
     }
     else if (iteratorNorm && iteratorNorm->hasTables())
     {
+        if (FFlag::LuauTypeCheckGeneralizedIterationSoundness)
+        {
+            if (!iteratorNorm->shouldSuppressErrors() && !iteratorNorm->isSubtypeOfTable())
+            {
+                if (FFlag::LuauTypeCheckUseNotIterable)
+                    reportError(NotIterable{iteratorTy}, forInStatement->values.data[0]->location);
+                else
+                    reportError(CannotCallNonFunction{iteratorTy}, forInStatement->values.data[0]->location);
+            }
+        }
+
         // Ok. All tables can be iterated.
     }
     else if (!iteratorNorm || !iteratorNorm->shouldSuppressErrors())
     {
-        reportError(CannotCallNonFunction{iteratorTy}, forInStatement->values.data[0]->location);
+        if (FFlag::LuauTypeCheckUseNotIterable)
+            reportError(NotIterable{iteratorTy}, forInStatement->values.data[0]->location);
+        else
+            reportError(CannotCallNonFunction{iteratorTy}, forInStatement->values.data[0]->location);
     }
 }
 
@@ -1185,7 +1209,6 @@ std::optional<TypeId> TypeChecker2::getBindingType(AstExpr* expr)
 
 void TypeChecker2::reportErrorsFromAssigningToNever(AstExpr* lhs, TypeId rhsType)
 {
-
     if (auto indexName = lhs->as<AstExprIndexName>())
     {
         TypeId indexedType = lookupType(indexName->expr);
@@ -1210,6 +1233,14 @@ void TypeChecker2::reportErrorsFromAssigningToNever(AstExpr* lhs, TypeId rhsType
         const auto propTypes = lookupProp(norm.get(), prop, ValueContext::LValue, lhs->location, builtinTypes->stringType, module->errors);
 
         reportError(CannotAssignToNever{rhsType, propTypes.typesOfProp, CannotAssignToNever::Reason::PropertyNarrowed}, lhs->location);
+    }
+    else if (FFlag::LuauAssignIndexHandlesUnions)
+    {
+        if (const AstExprIndexExpr* indexExpr = lhs->as<AstExprIndexExpr>())
+        {
+            TypeId indexedType = lookupType(indexExpr->expr);
+            reportError(CannotAssignToNever{rhsType, {indexedType}, CannotAssignToNever::Reason::IndexerNarrowed}, lhs->location);
+        }
     }
 }
 
@@ -1252,12 +1283,6 @@ void TypeChecker2::visit(AstStatAssign* assign)
 
 void TypeChecker2::visit(AstStatCompoundAssign* stat)
 {
-    if (!FFlag::LuauCompoundAssignSeedsAstTypes)
-    {
-        AstExprBinary fake{stat->location, stat->op, stat->var, stat->value};
-        visit(&fake, stat);
-    }
-
     TypeId* resultTy = module->astCompoundAssignResultTypes.find(stat);
 
     if (module->constraintGenerationDidNotComplete && !resultTy)
@@ -1265,13 +1290,10 @@ void TypeChecker2::visit(AstStatCompoundAssign* stat)
 
     LUAU_ASSERT(resultTy);
 
-    if (FFlag::LuauCompoundAssignSeedsAstTypes)
-    {
-        AstExprBinary fake{stat->location, stat->op, stat->var, stat->value};
-        module->astTypes[&fake] = *resultTy;
-        visit(&fake, stat);
-        module->astTypes.erase(&fake);
-    }
+    AstExprBinary fake{stat->location, stat->op, stat->var, stat->value};
+    module->astTypes[&fake] = *resultTy;
+    visit(&fake, stat);
+    module->astTypes.erase(&fake);
 
     TypeId varTy = lookupType(stat->var);
 
@@ -1324,11 +1346,9 @@ void TypeChecker2::visit(AstStatTypeAlias* stat)
     if (!module->astScopes.contains(stat))
         return;
 
-    if (const Scope* scope = findInnermostScope(stat->location))
-    {
-        if (auto loc = scope->isInvalidTypeAlias(stat->name.value))
-            reportError(RecursiveRestraintViolation{}, *loc);
-    }
+    auto scope = stack.back();
+    if (auto loc = scope->isInvalidTypeAlias(stat->name.value))
+        reportError(RecursiveRestraintViolation{}, *loc);
 
     visitGenerics(stat->generics, stat->genericPacks);
     visit(stat->type);
@@ -1365,12 +1385,78 @@ void TypeChecker2::visit(AstStatDeclareExternType* stat)
         visit(prop.ty);
 }
 
+void TypeChecker2::checkExtendsClause(AstStatClass* stat)
+{
+    NotNull<Scope> scope{stack.back()};
+
+    // The extends clause technically contains an expression, so we expect
+    // lookupType() to yield to us a class type (not an instance type!)
+    TypeId superClassTy = follow(lookupType(stat->super));
+
+    if (is<ErrorType>(superClassTy))
+        return;
+
+    const ExternType* superClassExtern = get<ExternType>(superClassTy);
+    if (!superClassExtern || !superClassExtern->relation.has_value())
+    {
+        reportError(InvalidClassExtension{InvalidClassExtension::NotAClass, superClassTy}, stat->super->location);
+        return;
+    }
+
+    if (nullptr == get_if<Obj>(&*superClassExtern->relation))
+    {
+        reportError(InvalidClassExtension{InvalidClassExtension::BaseIsClassInstance, superClassTy}, stat->super->location);
+        return;
+    }
+
+    if (!superClassExtern->isOpen)
+    {
+        reportError(InvalidClassExtension{InvalidClassExtension::ClassIsNotOpen, superClassTy}, stat->super->location);
+        return;
+    }
+
+    Name className{stat->getName().value};
+    std::optional<TypeFun> thisClassTy = scope->lookupType(className);
+    if (!thisClassTy.has_value())
+    {
+        reportError(
+            InternalError{format("Internal error: Type inference failed to record the type of class '%s'", className.c_str())}, stat->location
+        );
+    }
+}
+
 void TypeChecker2::visit(AstStatClass* stat)
 {
     LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
 
+    const ExternType* superInstanceEtv = nullptr;
+
     if (stat->super)
+    {
         visit(stat->super, ValueContext::RValue);
+        checkExtendsClause(stat);
+
+        // Subtlety: The extends clause names an expression, so the type of this
+        // expression will be the class object, not the instance type that we're
+        // inheriting from.
+        superInstanceEtv = getClassInstanceType(lookupType(stat->super));
+
+        checkMemberOverrides(stat, superInstanceEtv);
+    }
+
+    const ExternType* instanceType = nullptr;
+    if (const TypeId* instanceTy = module->astClassInstanceTypes.find(stat))
+        instanceType = get<ExternType>(follow(*instanceTy));
+
+    if (instanceType)
+        classStack.insert(instanceType);
+    else
+        reportError(
+            InternalError{format("Internal error: Type inference failed to record the type of class '%s'", stat->getName().value)}, stat->location
+        );
+
+    bool hasPrivateProp = false;
+    bool hasConstructor = false;
 
     for (const auto& member : stat->members)
     {
@@ -1378,14 +1464,342 @@ void TypeChecker2::visit(AstStatClass* stat)
         {
             if (prop->ty)
                 visit(prop->ty);
+
+            if (prop->access == AstClassAccess::Private)
+                hasPrivateProp = true;
         }
         else if (const auto* method = member.get_if<AstClassMethod>())
         {
             visit(method->function);
+
+            if (method->functionName == "__init")
+            {
+                visitConstructor(stat, method, superInstanceEtv);
+                hasConstructor = true;
+            }
         }
         else
             LUAU_ASSERT(!"Unknown class member!");
     }
+
+    if (instanceType)
+        classStack.erase(instanceType);
+
+    if (hasPrivateProp && !hasConstructor)
+        reportError(MissingConstructor{Name(stat->getName().value), "", true}, stat->location);
+}
+
+void TypeChecker2::checkMemberOverrides(AstStatClass* stat, const ExternType* superInstanceEtv)
+{
+    LUAU_ASSERT(stat->super);
+
+    if (!superInstanceEtv)
+        return;
+
+    bool constructorDefined = false;
+
+    for (const auto& member : stat->members)
+    {
+        Luau::visit(
+            overloaded{
+                [&](const AstClassProperty& classProp)
+                {
+                    checkPropertyOverride(stat, &classProp, superInstanceEtv);
+                },
+                [&](const AstClassMethod& method)
+                {
+                    if (method.functionName == "__init")
+                        constructorDefined = true;
+
+                    checkMethodOverride(stat, &method, superInstanceEtv);
+                }
+            },
+            member
+        );
+    }
+
+    if (!constructorDefined)
+    {
+        if (std::optional<Name> ancestor = propInInheritanceChain(superInstanceEtv, "__init"))
+            reportError(MissingConstructor{Name(stat->getName().value), *ancestor, false}, stat->location);
+    }
+}
+
+void TypeChecker2::checkPropertyOverride(AstStatClass* stat, const AstClassProperty* property, const ExternType* superInstanceEtv)
+{
+    if (std::optional<Name> ancestor = propInInheritanceChain(superInstanceEtv, property->name.value))
+        reportError(IllegalClassPropertyOverride{property->name.value, Name(stat->getName().value), *ancestor}, property->nameLocation);
+}
+
+void TypeChecker2::checkMethodOverride(AstStatClass* stat, const AstClassMethod* method, const ExternType* superInstanceEtv)
+{
+    std::string methodName{method->functionName.value};
+    std::optional<TypeId> superMethodTy;
+
+    for (; superInstanceEtv; superInstanceEtv = get<ExternType>(follow(superInstanceEtv->parent)))
+    {
+        // Ordinary methods live directly on the instance ExternType's `props`; metamethods (including
+        // the comparison metamethods checked below) are instead stored on its `metatable`.
+        if (auto propIt = superInstanceEtv->props.find(methodName); propIt != superInstanceEtv->props.end())
+        {
+            superMethodTy = propIt->second.readTy;
+            break;
+        }
+        else if (superInstanceEtv->metatable)
+        {
+            if (const TableType* mt = get<TableType>(follow(*superInstanceEtv->metatable)))
+            {
+                if (auto mtIt = mt->props.find(methodName); mtIt != mt->props.end())
+                {
+                    superMethodTy = mtIt->second.readTy;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!superMethodTy)
+        return;
+
+    const FunctionType* superFtv = get<FunctionType>(follow(*superMethodTy));
+    if (!superFtv)
+        return;
+
+    // __eq/__lt/__le cannot be overridden once a superclass defines them: their silent fallback
+    // to physical equality makes a subclass override too easy to miss from the base type alone.
+    if (method->functionName == "__eq" || method->functionName == "__lt" || method->functionName == "__le")
+    {
+        reportError(
+            IncompatibleClassMethodOverride{Name(method->functionName.value), Name(stat->getName().value), superInstanceEtv->name},
+            method->nameLocation
+        );
+        return;
+    }
+
+    TypeId subMethodTy = lookupType(method->function);
+    const FunctionType* subFtv = get<FunctionType>(follow(subMethodTy));
+    if (!subFtv)
+        return;
+
+    SubtypingResult result;
+    if (subFtv->hasSelf && superFtv->hasSelf)
+    {
+        // self is a different nominal type on each side by design, so it's excluded before the
+        // subtype check.
+        auto [subHead, subTail] = flatten(subFtv->argTypes);
+        auto [superHead, superTail] = flatten(superFtv->argTypes);
+
+        if (subHead.empty() || superHead.empty())
+            return;
+
+        TypeArena& arena = *module->internalTypes;
+
+        TypePackId subArgsNoSelf = arena.addTypePack(std::vector<TypeId>(subHead.begin() + 1, subHead.end()), subTail);
+        TypePackId superArgsNoSelf = arena.addTypePack(std::vector<TypeId>(superHead.begin() + 1, superHead.end()), superTail);
+
+        TypeId subFnNoSelf = arena.addType(FunctionType{subArgsNoSelf, subFtv->retTypes});
+        TypeId superFnNoSelf = arena.addType(FunctionType{superArgsNoSelf, superFtv->retTypes});
+
+        result = subtyping->isSubtype(subFnNoSelf, superFnNoSelf, stack.back());
+    }
+    else
+        result = subtyping->isSubtype(subMethodTy, *superMethodTy, stack.back());
+
+    if (!result.isSubtype)
+    {
+        reportError(
+            IncompatibleClassMethodOverride{Name(method->functionName.value), Name(stat->getName().value), superInstanceEtv->name},
+            method->nameLocation
+        );
+    }
+}
+
+bool TypeChecker2::FindUninitializedAccesses::visit(AstExprLocal* local)
+{
+    if (local->local == self && (!uninitializedFields->empty() || superConstructor != nullptr))
+        violatingRef.emplace(local);
+
+    return false;
+}
+
+bool TypeChecker2::FindUninitializedAccesses::visit(AstExprIndexName* indexName)
+{
+    if (auto local = indexName->expr->as<AstExprLocal>(); local && local->local == self)
+    {
+        if (superConstructor != nullptr)
+        {
+            violatingRef.emplace(indexName);
+            return false;
+        }
+
+        // We don't report on fields that simply don't exist. Other machinery will report that.
+        // We just care about fields that do exist, haven't been initialized, and are being used as rvalues.
+        std::string fieldName = indexName->index.value;
+
+        if (uninitializedFields->contains(fieldName))
+            violatingFields.try_insert(fieldName, indexName);
+        else if (methodNames.contains(fieldName) && !uninitializedFields->empty())
+            violatingRef.emplace(indexName);
+
+        return false;
+    }
+
+    return true;
+}
+
+bool TypeChecker2::FindUninitializedAccesses::visit(AstExprIndexExpr* indexName)
+{
+    if (const AstExprLocal* local = indexName->expr->as<AstExprLocal>(); local && local->local == self)
+    {
+        if (superConstructor != nullptr)
+        {
+            violatingRef.emplace(indexName);
+            return false;
+        }
+        else if (const AstExprConstantString* str = indexName->index->as<AstExprConstantString>())
+        {
+            std::string key{str->value.data, str->value.size};
+            if (uninitializedFields->contains(key))
+                violatingFields.try_insert(key, indexName);
+            else if (methodNames.contains(key) && !uninitializedFields->empty())
+                violatingRef.emplace(indexName);
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool TypeChecker2::FindUninitializedAccesses::visit(AstExprTypeAssertion* expr)
+{
+    // If self is cast, we don't report
+    if (const AstExprLocal* local = expr->expr->as<AstExprLocal>(); local && local->local == self)
+        return false;
+    return true;
+}
+
+bool TypeChecker2::FindUninitializedAccesses::visit(AstExprCall* call)
+{
+    if (superConstructor == nullptr || superConstructor != checker->lookupType(call->func) || call->args.size == 0)
+        return true;
+
+    bool superConstructorCalled = false;
+    AstExpr* const* arg = call->args.begin();
+    if (const AstExprLocal* local = (*arg)->as<AstExprLocal>(); local && local->local == self)
+        superConstructorCalled = true;
+
+    for (++arg; arg != call->args.end(); ++arg)
+        (*arg)->visit(this);
+
+    if (superConstructorCalled)
+        superConstructor = nullptr;
+
+    return false;
+}
+
+
+void TypeChecker2::visitConstructor(AstStatClass* stat, const AstClassMethod* method, const ExternType* superInstanceEtv)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+    if (method->function->args.size < 1)
+    {
+        reportError(SyntaxError{"__init must have at least one parameter."}, method->nameLocation);
+        return;
+    }
+
+    AstLocal* self = method->function->args.data[0];
+
+    if (self->name != "self")
+    {
+        reportError(SyntaxError{"__init's first parameter must be named 'self'."}, self->location);
+        return;
+    }
+
+    DenseHashSet<std::string> uninitializedFields;
+    DenseHashSet<std::string> methodNames;
+    for (const AstClassMember& field : stat->members)
+    {
+        if (const AstClassProperty* prop = get_if<AstClassProperty>(&field))
+        {
+            if (!prop->ty)
+            {
+                // Unannotated fields are assumed to be nilable.
+                continue;
+            }
+
+            if (TypeId* propTy = module->astResolvedTypes.find(prop->ty))
+            {
+                if (subtyping->isSubtype(builtinTypes->nilType, *propTy, stack.back()).isSubtype)
+                    continue;
+                // TODO CLI-222651: Also support error suppressing types
+            }
+
+            uninitializedFields.insert(prop->name.value);
+        }
+        else if (const AstClassMethod* method = get_if<AstClassMethod>(&field))
+            methodNames.insert(method->functionName.value);
+    }
+
+    TypeId superConstructor = nullptr;
+    if (superInstanceEtv && superInstanceEtv->props.count("__init") != 0)
+    {
+        const Property& constructor = superInstanceEtv->props.at("__init");
+        LUAU_ASSERT(constructor.readTy);
+        superConstructor = follow(*constructor.readTy);
+    }
+
+    FindUninitializedAccesses finder{self, NotNull{&uninitializedFields}, std::move(methodNames), superConstructor, NotNull{this}};
+
+    for (auto stat : method->function->body->body)
+    {
+        // We check assignments which are executed unconditionally if super constructor was called or doesn't exist
+        if (auto assignment = stat->as<AstStatAssign>(); assignment && finder.superConstructor == nullptr)
+        {
+            // First search initializers for offending field accesses
+            for (auto expr : assignment->values)
+                expr->visit(&finder);
+
+            // Then note which fields we've initialized
+            for (auto expr : assignment->vars)
+            {
+                if (auto indexName = expr->as<AstExprIndexName>())
+                {
+                    if (auto local = indexName->expr->as<AstExprLocal>())
+                    {
+                        if (local->local == self)
+                        {
+                            std::string key = indexName->index.value;
+                            uninitializedFields.erase(key);
+                        }
+                    }
+                }
+                else if (const AstExprIndexExpr* indexExpr = expr->as<AstExprIndexExpr>())
+                {
+                    if (const AstExprLocal* local = indexExpr->expr->as<AstExprLocal>())
+                    {
+                        if (local->local != self)
+                            continue;
+
+                        if (const AstExprConstantString* str = indexExpr->index->as<AstExprConstantString>())
+                        {
+                            std::string key{str->value.data, str->value.size};
+                            uninitializedFields.erase(key);
+                        }
+                    }
+                }
+            }
+        }
+        else
+            stat->visit(&finder);
+    }
+
+    if (finder.violatingRef)
+        reportError(UninitializedFieldAccess{std::nullopt}, finder.violatingRef.value()->location);
+
+    for (const auto& [key, expr] : finder.violatingFields)
+        reportError(UninitializedFieldAccess{key}, expr->location);
 }
 
 void TypeChecker2::visit(AstStatError* stat)
@@ -1408,8 +1822,6 @@ void TypeChecker2::visit(AstExpr* expr, ValueContext context)
     else if (auto e = expr->as<AstExprConstantBool>())
         return visit(e);
     else if (auto e = expr->as<AstExprConstantNumber>())
-        return visit(e);
-    else if (auto e = expr->as<AstExprConstantInteger>())
         return visit(e);
     else if (auto e = expr->as<AstExprConstantString>())
         return visit(e);
@@ -1460,7 +1872,7 @@ void TypeChecker2::visit(AstExprConstantNil* expr)
 #if defined(LUAU_ENABLE_ASSERT)
     TypeId actualType = lookupType(expr);
     TypeId expectedType = builtinTypes->nilType;
-    NotNull<Scope> scope{findInnermostScope(expr->location)};
+    NotNull<Scope> scope{stack.back()};
 
     SubtypingResult r = subtyping->isSubtype(actualType, expectedType, scope);
     LUAU_ASSERT(r.isSubtype || isErrorSuppressing(expr->location, actualType));
@@ -1473,7 +1885,7 @@ void TypeChecker2::visit(AstExprConstantBool* expr)
 
     const TypeId bestType = expr->value ? builtinTypes->trueType : builtinTypes->falseType;
     const TypeId inferredType = lookupType(expr);
-    NotNull<Scope> scope{findInnermostScope(expr->location)};
+    NotNull<Scope> scope{stack.back()};
 
     SubtypingResult r = subtyping->isSubtype(bestType, inferredType, scope);
     if (!r.isErrorSuppressing)
@@ -1491,19 +1903,7 @@ void TypeChecker2::visit(AstExprConstantNumber* expr)
 #if defined(LUAU_ENABLE_ASSERT)
     const TypeId bestType = builtinTypes->numberType;
     const TypeId inferredType = lookupType(expr);
-    NotNull<Scope> scope{findInnermostScope(expr->location)};
-
-    const SubtypingResult r = subtyping->isSubtype(bestType, inferredType, scope);
-    LUAU_ASSERT(r.isSubtype || isErrorSuppressing(expr->location, inferredType));
-#endif
-}
-
-void TypeChecker2::visit(AstExprConstantInteger* expr)
-{
-#if defined(LUAU_ENABLE_ASSERT)
-    const TypeId bestType = builtinTypes->integerType;
-    const TypeId inferredType = lookupType(expr);
-    NotNull<Scope> scope{findInnermostScope(expr->location)};
+    NotNull<Scope> scope{stack.back()};
 
     const SubtypingResult r = subtyping->isSubtype(bestType, inferredType, scope);
     LUAU_ASSERT(r.isSubtype || isErrorSuppressing(expr->location, inferredType));
@@ -1516,7 +1916,7 @@ void TypeChecker2::visit(AstExprConstantString* expr)
 
     const TypeId bestType = module->internalTypes->addType(SingletonType{StringSingleton{std::string{expr->value.data, expr->value.size}}});
     const TypeId inferredType = lookupType(expr);
-    NotNull<Scope> scope{findInnermostScope(expr->location)};
+    NotNull<Scope> scope{stack.back()};
 
     SubtypingResult r = subtyping->isSubtype(bestType, inferredType, scope);
     if (!isErrorSuppressing(expr->location, inferredType))
@@ -1582,7 +1982,7 @@ void TypeChecker2::visitCall(AstExprCall* call)
 {
     TypePack args;
     std::vector<AstExpr*> argExprs;
-    NotNull<Scope> scope{findInnermostScope(call->location)};
+    NotNull<Scope> scope{stack.back()};
     argExprs.reserve(call->args.size + 1);
 
     TypeId* originalCallTy = module->astOriginalCallTypes.find(call->func);
@@ -1618,7 +2018,7 @@ void TypeChecker2::visitCall(AstExprCall* call)
     if (selectedOverloadTy)
     {
         SubtypingResult result = subtyping->isSubtype(*originalCallTy, *selectedOverloadTy, scope);
-        if (result.isSubtype)
+        if (result.isSubtype || (FFlag::LuauErrorSuppressionIncludedInGenerics && result.isErrorSuppressing))
             fnTy = follow(*selectedOverloadTy);
 
         if (result.isErrorSuppressing)
@@ -1659,8 +2059,18 @@ void TypeChecker2::visitCall(AstExprCall* call)
         for (size_t idx = 0; idx < call->args.size; ++idx)
         {
             AstExpr* argExpr = call->args.data[idx];
-            if (FFlag::LuauCallErrorReportingRecoversArgumentLocationsForPacks)
-                argExprs.push_back(argExpr);
+            argExprs.push_back(argExpr);
+
+            if (idx + selfOffset < paramsHead.size())
+            {
+                if (testSetMetatableCallIsSubtype(argExpr, paramsHead[idx + selfOffset]))
+                {
+                    args.head.push_back(paramsHead[idx + selfOffset]);
+                    continue;
+                }
+            }
+
+
             // The last argument might be an ordinary value, but it can also be an entire pack.
             if (idx == call->args.size - 1)
             {
@@ -1674,8 +2084,6 @@ void TypeChecker2::visitCall(AstExprCall* call)
             }
 
             TypeId argExprType = lookupType(argExpr);
-            if (!FFlag::LuauCallErrorReportingRecoversArgumentLocationsForPacks)
-                argExprs.push_back(argExpr);
             if (idx + selfOffset >= paramsHead.size() || isErrorSuppressing(argExpr->location, argExprType))
                 args.head.push_back(argExprType);
             else
@@ -1731,11 +2139,9 @@ void TypeChecker2::visitCall(AstExprCall* call)
         limits,
         call->location,
     };
-    DenseHashSet2<TypeId> uniqueTypes;
-    findUniqueTypes(NotNull{&uniqueTypes}, argExprs, NotNull{&module->astTypes});
 
     TypePackId argsPack = module->internalTypes->addTypePack(args);
-    const OverloadResolution result2 = resolver.resolveOverload(fnTy, argsPack, call->func->location, NotNull{&uniqueTypes}, false);
+    const OverloadResolution result2 = resolver.resolveOverload(fnTy, argsPack, call->func->location, false);
 
     if (!result2.potentialOverloads.empty())
         reportError(InternalError{"Internal error: outstanding free or blocked type in function call"}, call->location);
@@ -1844,22 +2250,11 @@ void TypeChecker2::visitCall(AstExprCall* call)
     if (!result2.nonFunctions.empty())
     {
         auto norm = normalizer.normalize(fnTy);
-        if (FFlag::LuauNormalizeGuardAgainstNonTestableNegations)
-        {
-            if (!norm || normalizer.isInhabited(norm.get()) == NormalizationResult::HitLimits)
-                reportError(NormalizationTooComplex{}, call->func->location);
-            // At this point norm is non-null and inhabited.
-            else if (!norm->shouldSuppressErrors())
-                reportError(CannotCallNonFunction{fnTy}, call->func->location);
-        }
-        else
-        {
-            if (!norm || normalizer.isInhabited(norm.get()) == NormalizationResult::HitLimits)
-                reportError(NormalizationTooComplex{}, call->func->location);
-            // At this point norm is non-null and inhabited.
-            if (!norm->shouldSuppressErrors())
-                reportError(CannotCallNonFunction{fnTy}, call->func->location);
-        }
+        if (!norm || normalizer.isInhabited(norm.get()) == NormalizationResult::HitLimits)
+            reportError(NormalizationTooComplex{}, call->func->location);
+        // At this point norm is non-null and inhabited.
+        else if (!norm->shouldSuppressErrors())
+            reportError(CannotCallNonFunction{fnTy}, call->func->location);
         return;
     }
 }
@@ -1873,6 +2268,7 @@ void TypeChecker2::visit(AstExprCall* call)
         flipper.emplace(&typeContext, TypeContext::Default);
 
     visit(call->func, ValueContext::RValue);
+    visitTypeArguments(call->typeArguments);
 
     if (matchAssert(*call) && call->args.size > 0)
     {
@@ -1946,17 +2342,131 @@ TypeId TypeChecker2::stripFromNilAndReport(TypeId ty, const Location& location)
     return ty;
 }
 
-void TypeChecker2::visitExprName(AstExpr* expr, Location location, const std::string& propName, ValueContext context, TypeId astIndexExprTy)
+
+
+void TypeChecker2::checkPrivateFieldAccess(TypeId exprType, Location location, const std::string& propName, ValueContext context)
+{
+    const ExternType* cls = get<ExternType>(follow(exprType));
+
+    if (!cls)
+    {
+        std::shared_ptr<const NormalizedType> norm = normalizer.normalize(exprType);
+        if (!norm)
+        {
+            reportError(NormalizationTooComplex{}, location);
+            return;
+        }
+        if (norm->shouldSuppressErrors())
+        {
+            // if no enclosing class has this prop, then we report an error anyway
+            bool propFound = false;
+            for (const ExternType* et : classStack)
+            {
+                if (lookupPrivateProp(et, propName, location))
+                {
+                    propFound = true;
+                    break;
+                }
+            }
+            if (!propFound)
+                reportError(IllegalPrivateAccess{{}, propName, IllegalPrivateAccess::Reasoning::UnknownProp}, location);
+            return;
+        }
+    }
+
+    // Is this a user-defined class?
+    if (!cls || !cls->relation)
+    {
+        reportError(IllegalPrivateAccess{{}, propName, IllegalPrivateAccess::Reasoning::NotAClass}, location);
+        return;
+    }
+
+    if (const Obj* obj = cls->relation->get_if<Obj>()) // cls is a class
+    {
+        // Unlike instances, we don't need to walk the ancestry chain, since class objects aren't polymorphic
+        // Does this class have this private property?
+        if (!cls->privateProps.contains(propName))
+        {
+            reportError(IllegalPrivateAccess{cls->name, propName, IllegalPrivateAccess::Reasoning::UnknownPropOnClass}, location);
+            return;
+        }
+        // Can we access this class's private properties?
+        if (!classStack.contains(get<ExternType>(obj->ty)))
+        {
+            reportError(IllegalPrivateAccess{cls->name, propName, IllegalPrivateAccess::Reasoning::NonMethodContext}, location);
+            return;
+        }
+        // Are we trying to write to a static private?
+        if (context == ValueContext::LValue)
+        {
+            reportError(PropertyAccessViolation{exprType, propName, PropertyAccessViolation::CannotWrite}, location);
+            return;
+        }
+    }
+    else // cls is an instance
+    {
+        LUAU_ASSERT(cls->relation->get_if<Klass>());
+        // Does this class or an enclosing ancestor have this private property?
+        bool propFound = false, accessOk = false;
+        for (const ExternType* clsExtern = cls; clsExtern != nullptr; clsExtern = get<ExternType>(clsExtern->parent))
+        {
+            // Are we trying to write to a static private?
+            if (context == ValueContext::LValue)
+            {
+                const Klass* klass = clsExtern->relation->get_if<Klass>();
+                const ExternType* klassType = get<ExternType>(klass->ty);
+                LUAU_ASSERT(klassType);
+                if (klassType->privateProps.contains(propName))
+                {
+                    reportError(PropertyAccessViolation{exprType, propName, PropertyAccessViolation::CannotWrite}, location);
+                    return;
+                }
+            }
+            // Does this class have this private property?
+            if (!classHasPrivateProp(clsExtern, propName))
+                continue;
+            propFound = true;
+            // Can we access this class's private properties?
+            if (!classStack.contains(clsExtern))
+                continue;
+            accessOk = true;
+            break;
+        }
+        if (!propFound)
+        {
+            reportError(IllegalPrivateAccess{cls->name, propName, IllegalPrivateAccess::Reasoning::UnknownPropOnInstance}, location);
+            return;
+        }
+        else if (!accessOk)
+        {
+            reportError(IllegalPrivateAccess{cls->name, propName, IllegalPrivateAccess::Reasoning::NonMethodContext}, location);
+            return;
+        }
+    }
+}
+
+void TypeChecker2::visitExprName(
+    AstExpr* expr,
+    Location location,
+    const std::string& propName,
+    ValueContext context,
+    TypeId astIndexExprTy,
+    bool privateFieldAccess
+)
 {
     visit(expr, ValueContext::RValue);
     TypeId leftType = stripFromNilAndReport(lookupType(expr), location);
-    checkIndexTypeFromType(leftType, propName, context, location, astIndexExprTy);
+
+    if (FFlag::DebugLuauUserDefinedClasses && privateFieldAccess)
+        checkPrivateFieldAccess(leftType, location, propName, context);
+    else
+        checkIndexTypeFromType(leftType, propName, context, location, astIndexExprTy);
 }
 
 void TypeChecker2::visit(AstExprIndexName* indexName, ValueContext context)
 {
     // If we're indexing like _.foo - foo could either be a prop or a string.
-    visitExprName(indexName->expr, indexName->location, indexName->index.value, context, builtinTypes->stringType);
+    visitExprName(indexName->expr, indexName->location, indexName->index.value, context, builtinTypes->stringType, indexName->privateAccess);
 }
 
 void TypeChecker2::indexExprMetatableHelper(AstExprIndexExpr* indexExpr, const MetatableType* metaTable, TypeId exprType, TypeId indexType)
@@ -2009,6 +2519,8 @@ void TypeChecker2::visit(AstExprIndexExpr* indexExpr, ValueContext context)
     {
         return indexExprMetatableHelper(indexExpr, mt, exprType, indexType);
     }
+    else if (const auto primitive = get<PrimitiveType>(exprType); primitive && primitive->type == PrimitiveType::Table)
+        reportError(CannotExtendTable{exprType, CannotExtendTable::Indexer, "indexer??"}, indexExpr->location);
     else if (auto cls = get<ExternType>(exprType))
     {
         if (cls->indexer)
@@ -2252,7 +2764,7 @@ void TypeChecker2::visit(AstExprUnary* expr)
 
     if (expr->op == AstExprUnary::Op::Len)
     {
-        DenseHashSet2<TypeId> seen;
+        DenseHashSet<TypeId> seen;
         int recursionCount = 0;
         std::shared_ptr<const NormalizedType> nty = normalizer.normalize(operandType);
 
@@ -2280,11 +2792,7 @@ void TypeChecker2::visit(AstExprUnary* expr)
     }
     else if (expr->op == AstExprUnary::Op::Minus)
     {
-        // A negated integer literal is folded into one constant by the compiler, so it never negates anything.
-        if (FFlag::LuauIntegerType2 && expr->expr->is<AstExprConstantInteger>())
-            testIsSubtype(operandType, builtinTypes->integerType, expr->location);
-        else
-            testIsSubtype(operandType, builtinTypes->numberType, expr->location);
+        testIsSubtype(operandType, builtinTypes->numberType, expr->location);
     }
     else if (expr->op == AstExprUnary::Op::Not)
     {
@@ -2309,7 +2817,7 @@ static bool isOkToCompare(
     if (NormalizationResult::False != typesHaveIntersection)
         return true;
 
-    if (FFlag::LuauNormalizeGuardAgainstNonTestableNegations && (!normLeft || !normRight))
+    if (!normLeft || !normRight)
         return true;
 
     // We allow anything to be compared to nil.
@@ -2730,6 +3238,14 @@ void TypeChecker2::visit(AstExprIfElse* expr)
         InConditionalContext inContext(&typeContext, TypeContext::Condition);
         visit(expr->condition, ValueContext::RValue);
     }
+
+    if (FFlag::LuauExperimentalIfLocalAnalysis && expr->conditionLocal && expr->conditionLocal->annotation)
+    {
+        TypeId annotationType = lookupAnnotation(expr->conditionLocal->annotation);
+        testPotentialLiteralIsSubtype(expr->condition, annotationType);
+        visit(expr->conditionLocal->annotation);
+    }
+
     visit(expr->trueExpr, ValueContext::RValue);
     visit(expr->falseExpr, ValueContext::RValue);
 }
@@ -2737,6 +3253,7 @@ void TypeChecker2::visit(AstExprIfElse* expr)
 void TypeChecker2::visit(AstExprInstantiate* explicitTypeInstantiation)
 {
     visit(explicitTypeInstantiation->expr, ValueContext::RValue);
+    visitTypeArguments(explicitTypeInstantiation->typeArguments);
     checkTypeInstantiation(
         explicitTypeInstantiation->expr,
         lookupType(explicitTypeInstantiation->expr),
@@ -2788,9 +3305,21 @@ TypeId TypeChecker2::flattenPack(TypePackId pack)
     }
 }
 
+void TypeChecker2::visitTypeArguments(const AstArray<AstTypeOrPack>& typeArguments)
+{
+    for (const AstTypeOrPack& typeArgument : typeArguments)
+    {
+        LUAU_ASSERT(typeArgument.type || typeArgument.typePack);
+        if (typeArgument.type)
+            visit(typeArgument.type);
+        else
+            visit(typeArgument.typePack);
+    }
+}
+
 void TypeChecker2::visitGenerics(AstArray<AstGenericType*> generics, AstArray<AstGenericTypePack*> genericPacks)
 {
-    DenseHashSet2<AstName> seen;
+    DenseHashSet<AstName> seen;
 
     for (const auto* g : generics)
     {
@@ -2817,6 +3346,8 @@ void TypeChecker2::visitGenerics(AstArray<AstGenericType*> generics, AstArray<As
 
 void TypeChecker2::visit(AstType* ty)
 {
+    std::optional<StackPusher> osp = pushStack(ty);
+
     TypeId* resolvedTy = module->astResolvedTypes.find(ty);
     if (resolvedTy)
         checkForTypeFunctionInhabitance(follow(*resolvedTy), ty->location);
@@ -2852,13 +3383,20 @@ void TypeChecker2::visit(AstTypeReference* ty)
             visit(param.typePack);
     }
 
-    Scope* scope = findInnermostScope(ty->location);
+    Scope* scope = stack.back();
     LUAU_ASSERT(scope);
 
     std::optional<TypeFun> alias = (ty->prefix) ? scope->lookupImportedType(ty->prefix->value, ty->name.value) : scope->lookupType(ty->name.value);
 
     if (alias.has_value())
     {
+        // Generic defaults should be resolved before the corresponding type parameter is added to the alias scope.
+        // At this point however, the parameter is present in the scope because of how `ConstraintGenerator` is set up.
+        // As a result, we can't use `scope->lookupType` to check for the existence of the type, because it will find
+        // the parameter incorrectly, and thus accept a self-referece as a default value.
+        if (!ty->prefix && module->astTypeReferenceLookupFailures.contains(ty))
+            return reportError(UnknownSymbol{ty->name.value, UnknownSymbol::Context::Type}, ty->location);
+
         size_t typesRequired = alias->typeParams.size();
         size_t packsRequired = alias->typePackParams.size();
 
@@ -3045,11 +3583,20 @@ void TypeChecker2::visit(AstTypePackVariadic* tp)
 
 void TypeChecker2::visit(AstTypePackGeneric* tp)
 {
-    Scope* scope = findInnermostScope(tp->location);
+    Scope* scope = stack.back();
     LUAU_ASSERT(scope);
 
     if (std::optional<TypePackId> alias = scope->lookupPack(tp->genericName.value))
+    {
+        // Generic defaults should be resolved before the corresponding type parameter is added to the alias scope.
+        // At this point however, the parameter is present in the scope because of how `ConstraintGenerator` is set up.
+        // As a result, we can't use `scope->lookupPack` to check for the existence of the type pack, because it will find
+        // the parameter incorrectly, and thus accept a self-referece as a default value.
+        if (module->astTypePackReferenceLookupFailures.contains(tp))
+            return reportError(UnknownSymbol{tp->genericName.value, UnknownSymbol::Context::Type}, tp->location);
+
         return;
+    }
 
     if (scope->lookupType(tp->genericName.value))
         return reportError(
@@ -3083,7 +3630,7 @@ Reasonings TypeChecker2::explainReasonings_(TID subTy, TID superTy, Location loc
         return {};
 
     std::vector<std::string> reasons;
-    DenseHashSet2<std::string> seenReasons;
+    DenseHashSet<std::string> seenReasons;
     bool suppressed = true;
     for (const SubtypingReasoning& reasoning : r.reasoning)
     {
@@ -3093,12 +3640,8 @@ Reasonings TypeChecker2::explainReasonings_(TID subTy, TID superTy, Location loc
         TypePathRenderMetadata subMetadata;
         TypePathRenderMetadata superMetadata;
 
-        std::optional<TypeOrPack> optSubLeaf = (FFlag::LuauNewTypePathErrorMessages)
-                                                   ? traverse(subTy, reasoning.subPath, builtinTypes, subtyping->arena, &subMetadata)
-                                                   : traverse_DEPRECATED(subTy, reasoning.subPath, builtinTypes, subtyping->arena);
-        std::optional<TypeOrPack> optSuperLeaf = (FFlag::LuauNewTypePathErrorMessages)
-                                                     ? traverse(superTy, reasoning.superPath, builtinTypes, subtyping->arena, &superMetadata)
-                                                     : traverse_DEPRECATED(superTy, reasoning.superPath, builtinTypes, subtyping->arena);
+        std::optional<TypeOrPack> optSubLeaf = traverse(subTy, reasoning.subPath, builtinTypes, subtyping->arena, &subMetadata);
+        std::optional<TypeOrPack> optSuperLeaf = traverse(superTy, reasoning.superPath, builtinTypes, subtyping->arena, &superMetadata);
 
         if (!optSubLeaf || !optSuperLeaf)
         {
@@ -3143,48 +3686,11 @@ Reasonings TypeChecker2::explainReasonings_(TID subTy, TID superTy, Location loc
 
         std::stringstream reason;
 
-        if (FFlag::LuauPropertyModifierMismatchErrors && reasoning.isPropertyModifierViolation)
+        if (reasoning.isPropertyModifierViolation)
         {
-            // The leaf types at the end of the paths are the same type, so a
-            // plain "X is not a subtype of X" message would be misleading.
-            // Instead, explain that the mismatch is about the access modifier.
-            std::string propName = "a property";
-            bool isReadOnly = true;
-            bool renderedIndexerMismatch = false;
-            auto last = reasoning.subPath.last();
-
-            if (FFlag::LuauNewTypePathErrorMessages)
-            {
-                const TypePath::Property* property = last ? get_if<TypePath::Property>(&*last) : nullptr;
-                const TypePath::TypeField* typeField = last ? get_if<TypePath::TypeField>(&*last) : nullptr;
-                LUAU_ASSERT(property || (typeField && *typeField == TypePath::TypeField::IndexResult));
-
-                if (typeField && *typeField == TypePath::TypeField::IndexResult)
-                {
-                    reason << "the indexer is read-only in the latter type, but the former type requires a read-write indexer";
-                    renderedIndexerMismatch = true;
-                }
-            }
-
-            if (!renderedIndexerMismatch)
-            {
-                LUAU_ASSERT(last && get_if<TypePath::Property>(&*last));
-                if (last)
-                {
-                    if (auto* prop = get_if<TypePath::Property>(&*last))
-                    {
-                        propName = "`" + prop->name + "`";
-                        isReadOnly = prop->isRead;
-                    }
-                }
-
-                if (isReadOnly)
-                    reason << propName << " is a read-only property in the latter type, but the former type requires a read-write property";
-                else
-                    reason << propName << " is a write-only property in the latter type, but the former type requires a read-write property";
-            }
+            reason << explainPropertyModifierViolation(reasoning.subPath);
         }
-        else if (FFlag::LuauNewTypePathErrorMessages)
+        else
         {
             const RenderedTypePath subPath = renderTypePath(reasoning.subPath, subMetadata);
             const RenderedTypePath superPath = renderTypePath(reasoning.superPath, superMetadata);
@@ -3250,35 +3756,11 @@ Reasonings TypeChecker2::explainReasonings_(TID subTy, TID superTy, Location loc
             else
                 reason << superPath.prefix << "`" << superLeafAsString << "`, and " << baseReason;
         }
-        else if (reasoning.subPath == reasoning.superPath)
-        {
-            reason << toStringHuman_DEPRECATED(reasoning.subPath) << "`" << subLeafAsString << "` in the latter type and `" << superLeafAsString
-                   << "` in the former type, and " << baseReason;
-        }
-        else if (!reasoning.subPath.empty() && !reasoning.superPath.empty())
-        {
-            reason << toStringHuman_DEPRECATED(reasoning.subPath) << "`" << subLeafAsString << "` and "
-                   << toStringHuman_DEPRECATED(reasoning.superPath) << "`" << superLeafAsString << "`, and " << baseReason;
-        }
-        else if (!reasoning.subPath.empty())
-        {
-            reason << toStringHuman_DEPRECATED(reasoning.subPath) << "`" << subLeafAsString << "`, which is not " << relation << " `"
-                   << superLeafAsString << "`";
-        }
-        else
-        {
-            reason << toStringHuman_DEPRECATED(reasoning.superPath) << "`" << superLeafAsString << "`, and " << baseReason;
-        }
 
-        if (FFlag::LuauNewTypePathErrorMessages)
-        {
-            std::string renderedReason = reason.str();
-            // we'll only include this in the result if it's a new reason to avoid duplicate diagnostics
-            if (seenReasons.try_insert(renderedReason))
-                reasons.push_back(std::move(renderedReason));
-        }
-        else
-            reasons.push_back(reason.str());
+        std::string renderedReason = reason.str();
+        // we'll only include this in the result if it's a new reason to avoid duplicate diagnostics
+        if (seenReasons.try_insert(renderedReason))
+            reasons.push_back(std::move(renderedReason));
 
         // if we haven't already proved this isn't suppressing, we have to keep checking.
         if (suppressed)
@@ -3349,35 +3831,56 @@ void TypeChecker2::explainError(TypePackId subTy, TypePackId superTy, Location l
 
 bool TypeChecker2::testLiteralOrAstTypeIsSubtype(AstExpr* expr, TypeId expectedType)
 {
-    NotNull<Scope> scope{findInnermostScope(expr->location)};
-    auto exprTy = lookupType(expr);
+    NotNull<Scope> scope{stack.back()};
+    TypeId exprTy = follow(lookupType(expr));
 
-    SubtypingResult r;
+    expectedType = follow(expectedType);
 
-    if (FFlag::LuauImproveUniqueTableWidthSubtyping && !FFlag::LuauBidirectionalInferenceSimplifyTables)
+    // If a generic type comes from an enclosing scope, then we must type check its use more strictly because...
+    //
+    // HACK(CLI-225132): this is a really limited scope solution to much larger problems that exist in `Subtyping`.
+    //
+    // `Subtyping` does not appropriately deal with generic types and their scopes, leading us to consistently more permissive
+    // behavior in generic function bodies than should ever be allowed. This hack makes the simplest cases of that unsoundness
+    // raise errors to the user, but does not do anything about compositional instances of the same pattern. Doing more of that
+    // here would amount to reimplementing subtyping altogether.
+    //
+    // In general, we need to revisit our implementation subtyping to solve this problem at its heart, but, as of the time of
+    // writing this, we have not been making good headway into those problems, and this hack feels like it at least will help people
+    // avoid the problem some of the time (and hopefully enough to be worth it).
+    if (auto generic = get<GenericType>(expectedType); generic && subsumes(generic->scope, scope))
     {
-        DenseHashSet2<TypeId> uniqueTypes;
-        findUniqueTypes(NotNull{&uniqueTypes}, std::vector{expr}, NotNull{&module->astTypes});
+        // If our type is already the generic type, we can proceed normally without this check.
+        // If our type is free or `never`, then it is sound to treat it as the generic type.
+        if (exprTy != expectedType && !is<FreeType, NeverType>(exprTy))
+        {
+            // We need to look at intersections for the sake of refinements.
+            // If we have a refinement like `T & ~nil`, we don't want to claim it's not `T`.
+            bool isExpectedPartOfIntersection = false;
+            if (auto intersection = get<IntersectionType>(exprTy))
+            {
+                for (TypeId part : intersection)
+                {
+                    if (follow(part) == expectedType)
+                    {
+                        isExpectedPartOfIntersection = true;
+                        break;
+                    }
+                }
+            }
 
-        // We create a separate `Subtyping` instance here because, in this
-        // particular context, we have knowledge that any table literals are
-        // unique references to their types.  Because we know that no other
-        // references to those values can exist, we can safely test those table
-        // types covariantly.
-        //
-        // These same TypeIds must _not_ be considered to be unique references
-        // if they occur in any other context, and so we need to separate the
-        // caches.
+            if (!isExpectedPartOfIntersection)
+            {
+                if (isErrorSuppressing(expr->location, exprTy, expr->location, expectedType))
+                    return true;
 
-        Subtyping st{builtinTypes, NotNull{module->internalTypes.get()}, NotNull{&normalizer}, typeFunctionRuntime, ice};
-        st.uniqueTypes = &uniqueTypes;
-
-        r = st.isSubtype(exprTy, expectedType, scope);
+                maybeReportSubtypingError(exprTy, expectedType, expr->location);
+                return false;
+            }
+        }
     }
-    else
-    {
-        r = subtyping->isSubtype(exprTy, expectedType, scope);
-    }
+
+    SubtypingResult r = subtyping->isSubtype(exprTy, expectedType, scope);
 
     if (r.isSubtype)
         return true;
@@ -3385,10 +3888,28 @@ bool TypeChecker2::testLiteralOrAstTypeIsSubtype(AstExpr* expr, TypeId expectedT
     return testPotentialLiteralIsSubtype(expr, expectedType);
 }
 
+std::optional<bool> TypeChecker2::testSetMetatableCallIsSubtype(AstExpr* expr, TypeId expectedType)
+{
+    AstExprCall* call = expr->as<AstExprCall>();
+    if (!call || !matchSetMetatable(*call))
+        return std::nullopt;
+
+    const MetatableType* expectedMetatable = get<MetatableType>(follow(expectedType));
+    if (!expectedMetatable)
+        return std::nullopt;
+
+    bool passes = testLiteralOrAstTypeIsSubtype(call->args.data[0], expectedMetatable->table);
+    passes &= testLiteralOrAstTypeIsSubtype(call->args.data[1], expectedMetatable->metatable);
+    return passes;
+}
+
 bool TypeChecker2::testPotentialLiteralIsSubtype(AstExpr* expr, TypeId expectedType)
 {
     auto exprType = follow(lookupType(expr));
     expectedType = follow(expectedType);
+
+    if (std::optional<bool> result = testSetMetatableCallIsSubtype(expr, expectedType))
+        return *result;
 
     if (auto group = expr->as<AstExprGroup>())
     {
@@ -3427,16 +3948,8 @@ bool TypeChecker2::testPotentialLiteralIsSubtype(AstExpr* expr, TypeId expectedT
     {
         if (auto utv = get<UnionType>(expectedType))
         {
-            if (FFlag::LuauBidirectionalInferenceSimplifyTables)
-            {
-                if (auto tt = extractMatchingTableType(utv, exprType, builtinTypes, NotNull{module->internalTypes.get()}))
-                    return testLiteralOrAstTypeIsSubtype(expr, *tt);
-            }
-            else
-            {
-                if (auto tt = extractMatchingTableType_DEPRECATED(utv, exprType, builtinTypes))
-                    return testLiteralOrAstTypeIsSubtype(expr, *tt);
-            }
+            if (auto tt = extractMatchingTableType(utv, exprType, builtinTypes, NotNull{module->internalTypes.get()}))
+                return testLiteralOrAstTypeIsSubtype(expr, *tt);
         }
 
         if (auto itv = get<IntersectionType>(expectedType))
@@ -3453,7 +3966,7 @@ bool TypeChecker2::testPotentialLiteralIsSubtype(AstExpr* expr, TypeId expectedT
         return testIsSubtype(exprType, expectedType, expr->location);
     }
 
-    Set<std::optional<std::string>> missingKeys;
+    DenseHashSet<std::optional<std::string>> missingKeys;
     for (const auto& [name, prop] : expectedTableType->props)
     {
         if (prop.readTy)
@@ -3466,7 +3979,7 @@ bool TypeChecker2::testPotentialLiteralIsSubtype(AstExpr* expr, TypeId expectedT
     bool isArrayLike = false;
     if (expectedTableType->indexer)
     {
-        NotNull<Scope> scope{findInnermostScope(expr->location)};
+        NotNull<Scope> scope{stack.back()};
 
         auto result = subtyping->isSubtype(/* subTy */ builtinTypes->numberType, /* superTy */ expectedTableType->indexer->indexType, scope);
         isArrayLike = result.isSubtype || isErrorSuppressing(expr->location, expectedTableType->indexer->indexType);
@@ -3493,7 +4006,8 @@ bool TypeChecker2::testPotentialLiteralIsSubtype(AstExpr* expr, TypeId expectedT
                     isSubtype &= testIsSubtype(inferredKeyType, expectedTableType->indexer->indexType, item.key->location);
                     isSubtype &= testPotentialLiteralIsSubtype(item.value, expectedTableType->indexer->indexResultType);
                 }
-                // If there's not an indexer, then by width subtyping we can just do nothing :)
+
+                // If there's no indexer, by width subtyping we do nothing
             }
             else
             {
@@ -3546,7 +4060,7 @@ bool TypeChecker2::testPotentialLiteralIsSubtype(AstExpr* expr, TypeId expectedT
 
 bool TypeChecker2::testIsSubtype(TypeId subTy, TypeId superTy, Location location)
 {
-    NotNull<Scope> scope{findInnermostScope(location)};
+    NotNull<Scope> scope{stack.back()};
     SubtypingResult r = subtyping->isSubtype(subTy, superTy, scope);
 
     if (r.isErrorSuppressing)
@@ -3567,7 +4081,7 @@ bool TypeChecker2::testIsSubtype(TypeId subTy, TypeId superTy, Location location
 
 bool TypeChecker2::testIsSubtype(TypePackId subTy, TypePackId superTy, Location location)
 {
-    NotNull<Scope> scope{findInnermostScope(location)};
+    NotNull<Scope> scope{stack.back()};
     SubtypingResult r = subtyping->isSubtype(subTy, superTy, scope, {});
 
     if (!isErrorSuppressing(location, subTy))
@@ -3610,7 +4124,7 @@ void TypeChecker2::testIsSubtypeForInStat(const TypeId iterFunc, const TypeId pr
 
     const Location& iterFuncLocation = forInStat.values.data[0]->location;
 
-    const NotNull<Scope> scope{findInnermostScope(iterFuncLocation)};
+    const NotNull<Scope> scope{stack.back()};
     SubtypingResult r = subtyping->isSubtype(iterFunc, prospectiveFunc, scope);
 
     if (!isErrorSuppressing(iterFuncLocation, iterFunc))
@@ -3683,7 +4197,7 @@ PropertyTypes TypeChecker2::lookupProp(
         if (result != NormalizationResult::True)
             return;
 
-        DenseHashSet2<TypeId> seen;
+        DenseHashSet<TypeId> seen;
         PropertyType res = hasIndexTypeFromType(ty, prop, context, location, seen, astIndexExprType, errors);
 
         if (res.present == NormalizationResult::HitLimits)
@@ -3737,7 +4251,7 @@ PropertyTypes TypeChecker2::lookupProp(
             if (result != NormalizationResult::True)
                 continue;
 
-            DenseHashSet2<TypeId> seen;
+            DenseHashSet<TypeId> seen;
             PropertyType res = hasIndexTypeFromType(ty, prop, context, location, seen, astIndexExprType, errors);
 
             if (res.present == NormalizationResult::HitLimits)
@@ -3758,7 +4272,7 @@ PropertyTypes TypeChecker2::lookupProp(
             if (result != NormalizationResult::True)
                 continue;
 
-            DenseHashSet2<TypeId> seen;
+            DenseHashSet<TypeId> seen;
             PropertyType res = hasIndexTypeFromType(ty, prop, context, location, seen, astIndexExprType, errors);
 
             if (res.present == NormalizationResult::HitLimits)
@@ -3848,6 +4362,23 @@ PropertyTypes TypeChecker2::lookupProp(
     return {std::move(typesOfProp), std::move(typesMissingTheProp)};
 }
 
+// Helper method to generate IllegalPrivateAccess error from a private-looking access
+static std::optional<IllegalPrivateAccess> privateAccessOutsideMethodError(const ExternType* et, const std::string& prop)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+    if (!et->relation || prop[0] != '_' || prop[1] == '_')
+        return std::nullopt;
+
+    if (classHasPrivateProp(et, prop))
+        return IllegalPrivateAccess{et->name, prop, IllegalPrivateAccess::Reasoning::NonMethodContext};
+
+    return IllegalPrivateAccess{
+        et->name,
+        prop,
+        et->relation->get_if<Klass>() ? IllegalPrivateAccess::Reasoning::UnknownPropOnInstance : IllegalPrivateAccess::Reasoning::UnknownPropOnClass
+    };
+}
 
 void TypeChecker2::checkIndexTypeFromType(
     TypeId tableTy,
@@ -3888,7 +4419,16 @@ void TypeChecker2::checkIndexTypeFromType(
                 reportError(NotATable{tableTy}, location);
             else if (auto et = get<ExternType>(tableTy))
             {
-                if (et->indexer)
+                if (FFlag::DebugLuauUserDefinedClasses)
+                {
+                    if (std::optional<IllegalPrivateAccess> privateErr = privateAccessOutsideMethodError(et, prop))
+                        reportError(*privateErr, location);
+                    else if (et->indexer)
+                        reportError(UnknownProperty{tableTy, prop}, location);
+                    else
+                        reportError(PropertyAccessViolation{tableTy, prop, PropertyAccessViolation::CannotWrite}, location);
+                }
+                else if (et->indexer)
                     reportError(UnknownProperty{tableTy, prop}, location);
                 else
                     reportError(PropertyAccessViolation{tableTy, prop, PropertyAccessViolation::CannotWrite}, location);
@@ -3901,6 +4441,17 @@ void TypeChecker2::checkIndexTypeFromType(
             const auto rvPropTypes = lookupProp(norm.get(), prop, ValueContext::LValue, location, astIndexExprType, dummy);
             if (rvPropTypes.foundOneProp() && rvPropTypes.noneMissingProp())
                 reportError(PropertyAccessViolation{tableTy, prop, PropertyAccessViolation::CannotRead}, location);
+            else if (FFlag::DebugLuauUserDefinedClasses)
+            {
+                std::optional<IllegalPrivateAccess> privateErr;
+                if (const ExternType* et = get<ExternType>(tableTy))
+                    privateErr = privateAccessOutsideMethodError(et, prop);
+
+                if (privateErr)
+                    reportError(std::move(*privateErr), location);
+                else
+                    reportError(UnknownProperty{tableTy, prop}, location);
+            }
             else
                 reportError(UnknownProperty{tableTy, prop}, location);
         }
@@ -3914,7 +4465,7 @@ PropertyType TypeChecker2::hasIndexTypeFromType(
     const std::string& prop,
     ValueContext context,
     const Location& location,
-    DenseHashSet2<TypeId>& seen,
+    DenseHashSet<TypeId>& seen,
     TypeId astIndexExprType,
     std::vector<TypeError>& errors
 )
@@ -4049,7 +4600,7 @@ void TypeChecker2::suggestAnnotations(AstExprFunction* expr, TypeId ty)
     LUAU_ASSERT(inferredFtv);
 
     VecDeque<TypeId> workList;
-    DenseHashSet2<TypeId> seen;
+    DenseHashSet<TypeId> seen;
 
     TypeFunctionReductionGuesser guesser{NotNull{module->internalTypes.get()}, builtinTypes, NotNull{&normalizer}};
     for (TypeId retTy : inferredFtv->retTypes)

@@ -89,7 +89,7 @@ local function continueLocals()
 		local a1, a2, a3, a4, a5, a6
 	until pcall(
 		function()
-			print("1")
+			print("1" .. x)
 			print("2")
 		end, nil
 	) or true
@@ -98,5 +98,126 @@ end
 breakpoint(93)
 
 pcall(continueLocals, nil) -- prevent inlining
+
+-- coroutine.finally (debugger can be in the coroutine and in the callback)
+local function cofinallytest()
+	local co = coroutine.create(function(arg)
+		print(arg)
+		return arg * 2
+	end)
+
+	local fres
+	coroutine.finally(co, function(status, value)
+		assert(status == "finished")
+		fres = value
+	end)
+
+	local s, r = coroutine.resume(co, 21)
+	assert(s)
+	assert(r == 42)
+	assert(fres == 42)
+end
+
+breakpoint(105)
+breakpoint(106)
+breakpoint(111)
+
+pcall(cofinallytest, nil) -- prevent inlining
+
+-- coroutine.finally (coverage for wrapped coroutine error after breakpoint resume)
+local function cowrapfinallytest()
+	local co
+	local wrapped = coroutine.wrap(function(arg)
+		co = coroutine.running()
+		coroutine.yield()
+		return arg * 2
+	end)
+
+	wrapped(21)
+
+	coroutine.finally(co, function() assert(false) end)
+
+	local s, r = pcall(wrapped)
+	assert(not s)
+	assert(r == "cannot run finalizers from a wrapped coroutine")
+end
+
+breakpoint(131)
+breakpoint(132)
+
+pcall(cowrapfinallytest, nil) -- prevent inlining
+
+local function protectedErrors()
+	errexchange(0) -- reset recorded error count
+
+	do
+		local calls = 0
+		local ok, result = coroutine.wrap(function()
+			return xpcall(error, function(err)
+				calls += 1
+				return "handled; " .. err
+			end, "original", 0)
+		end)()
+		assert(not ok)
+		assert(result == "handled; original")
+		assert(calls == 1)
+		assert(errexchange(0) == 1)
+	end
+
+	do
+		local calls = 0
+		local ok, result = xpcall(function()
+			error("original", 0)
+		end, function()
+			calls += 1
+			error()
+		end)
+		assert(not ok)
+		assert(result == "error in error handling")
+		assert(calls == 1)
+		assert(errexchange(0) == 1)
+	end
+
+	do
+		local ok, result = xpcall(table.create, function(err)
+			return err
+		end, 1e6)
+		assert(not ok)
+		assert(result == "not enough memory")
+		assert(errexchange(0) == 1)
+	end
+
+	do
+		local calls = 0
+		failnextdebugerror()
+		local ok, result = xpcall(error, function()
+			calls += 1
+			return "handled"
+		end, "original", 0)
+		assert(not ok)
+		assert(result == "error in error handling")
+		assert(calls == 0)
+		assert(errexchange(0) == 1)
+	end
+
+	do
+		local calls = 0
+		failnextdebugerror()
+		local ok, result = xpcall(function()
+			error("original", 0)
+		end, function()
+			calls += 1
+			return "handled"
+		end)
+		assert(not ok)
+		assert(result == "error in error handling")
+		assert(calls == 0)
+		assert(errexchange(0) == 1)
+	end
+end
+
+protectedErrors()
+setfenv(protectedErrors, getfenv())
+protectedErrors()
 
 return 'OK'

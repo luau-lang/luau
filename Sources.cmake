@@ -1,3 +1,5 @@
+# This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
+
 # Luau.Common Sources
 target_sources(Luau.Common PRIVATE
     Common/include/Luau/Common.h
@@ -49,6 +51,7 @@ target_sources(Luau.Bytecode PRIVATE
     Bytecode/include/Luau/BytecodeDump.h
     Bytecode/include/Luau/BytecodeGraph.h
     Bytecode/include/Luau/BytecodeOps.h
+    Bytecode/include/Luau/BytecodeSlotAllocation.h
     Bytecode/include/Luau/BytecodeValidation.h
     Bytecode/include/Luau/Sccp.h
 
@@ -250,6 +253,7 @@ target_sources(Luau.Analysis PRIVATE
     Analysis/include/Luau/NonStrictTypeChecker.h
     Analysis/include/Luau/Normalize.h
     Analysis/include/Luau/OverloadResolver.h
+    Analysis/include/Luau/OrderedDenseHashMap.h
     Analysis/include/Luau/Polarity.h
     Analysis/include/Luau/Predicate.h
     Analysis/include/Luau/Quantify.h
@@ -257,12 +261,11 @@ target_sources(Luau.Analysis PRIVATE
     Analysis/include/Luau/Refinement.h
     Analysis/include/Luau/RequireTracer.h
     Analysis/include/Luau/Scope.h
-    Analysis/include/Luau/Set.h
     Analysis/include/Luau/Simplify.h
+    Analysis/include/Luau/StackPusher.h
     Analysis/include/Luau/StructuralTypeEquality.h
     Analysis/include/Luau/Substitution.h
     Analysis/include/Luau/Subtyping.h
-    Analysis/include/Luau/SubtypingUnifier.h
     Analysis/include/Luau/SubtypingVariance.h
     Analysis/include/Luau/Symbol.h
     Analysis/include/Luau/TableLiteralInference.h
@@ -349,7 +352,6 @@ target_sources(Luau.Analysis PRIVATE
     Analysis/src/StructuralTypeEquality.cpp
     Analysis/src/Substitution.cpp
     Analysis/src/Subtyping.cpp
-    Analysis/src/SubtypingUnifier.cpp
     Analysis/src/Symbol.cpp
     Analysis/src/TableLiteralInference.cpp
     Analysis/src/ToDot.cpp
@@ -414,11 +416,9 @@ target_sources(Luau.VM PRIVATE
     VM/src/ludata.cpp
     VM/src/lutf8lib.cpp
     VM/src/lveclib.cpp
-    VM/src/lintlib.cpp
     VM/src/lvmexecute.cpp
     VM/src/lclass.cpp
     VM/src/lclasslib.cpp
-    VM/src/lvector.cpp
     VM/src/lvmload.cpp
     VM/src/lvmutils.cpp
 
@@ -440,7 +440,6 @@ target_sources(Luau.VM PRIVATE
     VM/src/ltable.h
     VM/src/ltm.h
     VM/src/ludata.h
-    VM/src/lvector.h
     VM/src/lvm.h
 )
 
@@ -508,8 +507,8 @@ if(TARGET Luau.UnitTest)
         tests/BuiltinDefinitions.test.cpp
         tests/BytecodeCallInliner.test.cpp
         tests/BytecodeCompiler.test.cpp
-        tests/ClassFixture.cpp
-        tests/ClassFixture.h
+        tests/ExternTypeFixture.cpp
+        tests/ExternTypeFixture.h
         tests/CodeAllocator.test.cpp
         tests/Compiler.test.cpp
         tests/Config.test.cpp
@@ -539,6 +538,7 @@ if(TARGET Luau.UnitTest)
         tests/NonStrictTypeChecker.test.cpp
         tests/Normalize.test.cpp
         tests/NotNull.test.cpp
+        tests/OrderedDenseHashMap.test.cpp
         tests/OverloadResolver.test.cpp
         tests/Parser.test.cpp
         tests/PrettyPrinter.test.cpp
@@ -549,7 +549,6 @@ if(TARGET Luau.UnitTest)
         tests/Sccp.test.cpp
         tests/ScopedFlags.h
         tests/Simplify.test.cpp
-        tests/Set.test.cpp
         tests/StringUtils.test.cpp
         tests/Subtyping.test.cpp
         tests/Symbol.test.cpp
@@ -575,7 +574,7 @@ if(TARGET Luau.UnitTest)
         tests/TypeInfer.loops.test.cpp
         tests/TypeInfer.modules.test.cpp
         tests/TypeInfer.negations.test.cpp
-        tests/TypeInfer.oop.test.cpp
+        tests/TypeInfer.metatableOOP.test.cpp
         tests/TypeInfer.operators.test.cpp
         tests/TypeInfer.primitives.test.cpp
         tests/TypeInfer.provisional.test.cpp
@@ -598,9 +597,26 @@ if(TARGET Luau.UnitTest)
         tests/main.cpp)
 endif()
 
+if(TARGET Luau.PropTest)
+    file(GLOB_RECURSE LUAU_RAPIDCHECK_SOURCES CONFIGURE_DEPENDS "extern/rapidcheck/src/*.cpp")
+    target_sources(Luau.PropTest PRIVATE
+        ${LUAU_RAPIDCHECK_SOURCES}
+        tests/main.cpp
+        tests/RegisterCallbacks.cpp
+        tests/RegisterCallbacks.h
+        tests/property/TypeGenerators.cpp
+        tests/property/TypeGenerators.h
+        tests/property/SubtypingPropertyFixture.cpp
+        tests/property/SubtypingPropertyFixture.h
+        tests/property/Generators.test.cpp
+        tests/property/Subtyping.test.cpp)
+endif()
+
 if(TARGET Luau.Conformance)
     # Luau.Conformance Sources
     target_sources(Luau.Conformance PRIVATE
+        tests/BufferCage.h
+        tests/BufferCage.cpp
         tests/RegisterCallbacks.h
         tests/RegisterCallbacks.cpp
         tests/ConformanceIrHooks.h
@@ -626,6 +642,8 @@ if(TARGET Luau.CLI.Test)
         CLI/src/Repl.cpp
         CLI/src/ReplRequirer.cpp
 
+        tests/ReplWithPathFixture.h
+        tests/ReplWithPathFixture.cpp
         tests/RegisterCallbacks.h
         tests/RegisterCallbacks.cpp
         tests/Repl.test.cpp

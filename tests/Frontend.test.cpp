@@ -2,7 +2,7 @@
 #include "Luau/AstQuery.h"
 #include "Luau/BuiltinDefinitions.h"
 #include "Luau/Common.h"
-#include "Luau/DenseHash2.h"
+#include "Luau/DenseHash.h"
 #include "Luau/Frontend.h"
 #include "Luau/Parser.h"
 #include "Luau/RequireTracer.h"
@@ -21,13 +21,10 @@ LUAU_FASTFLAG(DebugLuauFreezeArena)
 LUAU_FASTFLAG(DebugLuauMagicTypes)
 LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauExportValueTypecheck)
-LUAU_FASTFLAG(LuauSubtypingMissingPropertiesAsNil)
-LUAU_FASTFLAG(LuauBidirectionalInferenceSimplifyTables)
-LUAU_FASTFLAG(LuauFrontendSourceNodeErase)
 LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
-LUAU_FASTINT(LuauCyclicSccWarningThreshold)
 LUAU_FASTFLAG(LuauExportAnnotationBinding)
 LUAU_FASTFLAG(LuauCyclicRequireTopLevelAccessError)
+LUAU_FASTFLAG(LuauCyclicRequireClearTypeGraphs)
 
 namespace
 {
@@ -91,7 +88,7 @@ struct FrontendFixture : BuiltinsFixture
 
     TypeId parseType(std::string_view src)
     {
-        return getFrontend().parseType(allocator, nameTable, NotNull{&getFrontend().iceHandler}, TypeCheckLimits{}, arena, src);
+        return getFrontend().parseType(allocator, nameTable, NotNull{&ice}, TypeCheckLimits{}, arena, src);
     }
 };
 
@@ -908,7 +905,7 @@ local _ = 0x10000000000000000
 
 TEST_CASE_FIXTURE(FrontendFixture, "discard_type_graphs")
 {
-    Frontend fe{&fileResolver, &configResolver, {false}};
+    Frontend fe{SolverMode::New, &fileResolver, &configResolver, {false}};
 
     fileResolver.source["Module/A"] = R"(
         local a = {1,2,3,4,5}
@@ -1194,7 +1191,7 @@ TEST_CASE("check_without_builtin_next")
 {
     TestFileResolver fileResolver;
     TestConfigResolver configResolver;
-    Frontend frontend(&fileResolver, &configResolver);
+    Frontend frontend{SolverMode::New, &fileResolver, &configResolver};
     fileResolver.source["Module/A"] = "for k,v in 2 do end";
     fileResolver.source["Module/B"] = "return next";
 
@@ -1371,7 +1368,7 @@ TEST_CASE_FIXTURE(FrontendFixture, "clearModules_cleans_up_reverse_dependency_ed
     LUAU_REQUIRE_NO_ERRORS(getFrontend().check("game/Gui/Modules/B"));
 
     // Before clearing: A has B as a dependent
-    CHECK(getFrontend().sourceNodes["game/Gui/Modules/A"]->dependents.count("game/Gui/Modules/B") == 1);
+    CHECK(getFrontend().sourceNodes["game/Gui/Modules/A"]->dependents.contains("game/Gui/Modules/B"));
 
     getFrontend().clearModules({"game/Gui/Modules/B"});
 
@@ -1379,7 +1376,7 @@ TEST_CASE_FIXTURE(FrontendFixture, "clearModules_cleans_up_reverse_dependency_ed
     CHECK(getFrontend().sourceNodes.count("game/Gui/Modules/B") == 0);
 
     // A should no longer list B as a dependent
-    CHECK(getFrontend().sourceNodes["game/Gui/Modules/A"]->dependents.count("game/Gui/Modules/B") == 0);
+    CHECK(!getFrontend().sourceNodes["game/Gui/Modules/A"]->dependents.contains("game/Gui/Modules/B"));
 }
 
 TEST_CASE_FIXTURE(FrontendFixture, "clearModules_nonexistent_module_is_noop")
@@ -1762,7 +1759,7 @@ TEST_CASE_FIXTURE(FrontendFixture, "test_dependents_stored_on_node_as_graph_upda
 
     auto validateMatchesRequireLists = [&](const std::string& message)
     {
-        DenseHashMap2<ModuleName, std::vector<ModuleName>> dependents;
+        DenseHashMap<ModuleName, std::vector<ModuleName>> dependents;
         for (const auto& module : getFrontend().sourceNodes)
         {
             for (const auto& dep : module.second->requireSet)
@@ -1771,9 +1768,9 @@ TEST_CASE_FIXTURE(FrontendFixture, "test_dependents_stored_on_node_as_graph_upda
 
         for (const auto& module : getFrontend().sourceNodes)
         {
-            Set<ModuleName>& dependentsForModule = module.second->dependents;
+            DenseHashSet<ModuleName>& dependentsForModule = module.second->dependents;
             for (const auto& dep : dependents[module.first])
-                CHECK_MESSAGE(1 == dependentsForModule.count(dep), "Mismatch in dependents for " << module.first << ": " << message);
+                CHECK_MESSAGE(dependentsForModule.contains(dep), "Mismatch in dependents for " << module.first << ": " << message);
         }
     };
 
@@ -1781,7 +1778,7 @@ TEST_CASE_FIXTURE(FrontendFixture, "test_dependents_stored_on_node_as_graph_upda
     {
         SourceNode& fromNode = *getFrontend().sourceNodes[from];
         CHECK_MESSAGE(
-            fromNode.dependents.count(to) == int(expected),
+            fromNode.dependents.contains(to) == expected,
             "Expected " << from << " to " << (expected ? std::string() : std::string("not ")) << "have a reverse dependency on " << to
         );
     };
@@ -2051,11 +2048,6 @@ TEST_CASE_FIXTURE(FrontendFixture, "generic_P_widening_with_cross_module_recursi
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();
 
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauSubtypingMissingPropertiesAsNil, true},
-        {FFlag::LuauBidirectionalInferenceSimplifyTables, true},
-    };
-
     // Module A: exports a recursive type and a component that uses it.
     fileResolver.source["game/Gui/Modules/A"] = R"(
         --!strict
@@ -2082,13 +2074,12 @@ TEST_CASE_FIXTURE(FrontendFixture, "generic_P_widening_with_cross_module_recursi
     )";
 
     CheckResult result = getFrontend().check("game/Gui/Modules/B");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_CASE_FIXTURE(FrontendFixture, "deleted_source_is_evicted_on_recheck")
 {
-    ScopedFastFlag luauFrontendSourceNodeErase{FFlag::LuauFrontendSourceNodeErase, true};
-
     fileResolver.source["game/A"] = R"(
         export type Props = { name: string, value: number, label: string? }
         local function make(p: Props): Props
@@ -2162,6 +2153,85 @@ TEST_CASE_FIXTURE(FrontendFixture, "scc_detection_identifies_cycle")
     REQUIRE(sccA);
     CHECK(sccA == sccB);
     CHECK(sccA->members.size() == 2);
+}
+
+TEST_CASE_FIXTURE(FrontendFixture, "scc_discard_type_graphs")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauCyclicRequireTypeInference, true},
+        {FFlag::LuauCyclicRequireClearTypeGraphs, true},
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::LuauExportValueTypecheck, true},
+    };
+
+    getFrontend().options.retainFullTypeGraphs = false;
+
+    fileResolver.source["game/A"] = R"(
+        local b = require(game.B)
+        export local a = {1, 2, 3}
+    )";
+    fileResolver.source["game/B"] = R"(
+        local a = require(game.A)
+        export local b = {4, 5, 6}
+    )";
+
+    getFrontend().check("game/A");
+
+    for (const char* name : {"game/A", "game/B"})
+    {
+        CAPTURE(name);
+        ModulePtr module = getFrontend().moduleResolver.getModule(name);
+        REQUIRE(module);
+
+        CHECK_EQ(0, module->internalTypes->types.size());
+        CHECK_EQ(0, module->internalTypes->typePacks.size());
+        CHECK_EQ(0, module->astTypes.size());
+        CHECK_EQ(0, module->astResolvedTypes.size());
+        CHECK_EQ(0, module->astResolvedTypePacks.size());
+        CHECK(module->scopes.empty());
+    }
+}
+
+TEST_CASE_FIXTURE(FrontendFixture, "scc_errors_and_interface_survive_discarding_type_graphs")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauCyclicRequireTypeInference, true},
+        {FFlag::LuauCyclicRequireClearTypeGraphs, true},
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::LuauExportValueTypecheck, true},
+    };
+
+    getFrontend().options.retainFullTypeGraphs = false;
+
+    fileResolver.source["game/A"] = R"(
+        local b = require(game.B)
+        local x: string = 1
+        export local a = 1
+    )";
+    fileResolver.source["game/B"] = R"(
+        local a = require(game.A)
+        export local b = 2
+    )";
+    fileResolver.source["game/C"] = R"(
+        local A = require(game.A)
+        local s: string = A.a
+    )";
+
+    getFrontend().check("game/C");
+
+    ModulePtr moduleA = getFrontend().moduleResolver.getModule("game/A");
+    REQUIRE(moduleA);
+    REQUIRE(moduleA->internalTypes->types.empty());
+    REQUIRE_EQ(1, moduleA->errors.size());
+    CHECK_EQ("Expected this to be 'string', but got 'number'", toString(moduleA->errors[0]));
+
+    // C is checked against A's public interface after A's internal types are gone.
+    ModulePtr moduleC = getFrontend().moduleResolver.getModule("game/C");
+    REQUIRE(moduleC);
+    REQUIRE_EQ(1, moduleC->errors.size());
+    CHECK_EQ("Expected this to be 'string', but got 'number'", toString(moduleC->errors[0]));
 }
 
 TEST_CASE_FIXTURE(FrontendFixture, "scc_non_export_cycle_reports_errors")
@@ -2662,40 +2732,6 @@ TEST_CASE_FIXTURE(FrontendFixture, "scc_markdirty_propagates_to_peers")
     CHECK(getFrontend().isDirty("game/B"));
     CHECK(std::find(markedDirty.begin(), markedDirty.end(), "game/A") != markedDirty.end());
     CHECK(std::find(markedDirty.begin(), markedDirty.end(), "game/B") != markedDirty.end());
-}
-
-TEST_CASE_FIXTURE(FrontendFixture, "scc_large_cycle_warning")
-{
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauCyclicRequireTypeInference, true},
-        {FFlag::DebugLuauForceOldSolver, false},
-        {FFlag::LuauExportValueSyntax, true},
-        {FFlag::LuauExportValueTypecheck, true},
-    };
-
-    fileResolver.source["game/A"] = R"(
-        local c = require(game.C)
-        export local a = 1
-    )";
-    fileResolver.source["game/B"] = R"(
-        local a = require(game.A)
-        export local b = 2
-    )";
-    fileResolver.source["game/C"] = R"(
-        local b = require(game.B)
-        export local c = 3
-    )";
-
-    ScopedFastInt sfi{FInt::LuauCyclicSccWarningThreshold, 2};
-    CheckResult result = getFrontend().check("game/A");
-
-    bool foundWarning = false;
-    for (const TypeError& e : result.errors)
-    {
-        if (get<CyclicModuleGraphTooLarge>(e))
-            foundWarning = true;
-    }
-    CHECK(foundWarning);
 }
 
 TEST_CASE_FIXTURE(FrontendFixture, "scc_old_solver_independent")
@@ -3424,13 +3460,13 @@ TEST_CASE_FIXTURE(FrontendFixture, "scc_deferred_field_access_ok")
     fileResolver.source["game/A"] = R"(
         local b = require(game.B)
         export local a_val = 1
-        export function getB()
+        export function getB(): number
             return b.b_val
         end
     )";
     fileResolver.source["game/B"] = R"(
         local a = require(game.A)
-        export function getA()
+        export function getA(): number
             return a.a_val
         end
         export local b_val = 42

@@ -6,6 +6,7 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "lmem.h"
+#include "ltable.h"
 #include "lvm.h"
 
 #if LUA_USE_LONGJMP
@@ -17,8 +18,7 @@
 
 #include <string.h>
 
-LUAU_FASTFLAGVARIABLE(LuauXpcallFixMessageYieldPath)
-LUAU_FASTFLAG(LuauFastpcall)
+LUAU_FASTFLAGVARIABLE(LuauProtectedErrorBeforeHandler)
 
 // keep max stack allocation request under 1GB
 #define MAX_STACK_SIZE (int(1024 / sizeof(TValue)) * 1024 * 1024)
@@ -270,15 +270,14 @@ static void performcall(lua_State* L, StkId func, int nresults, bool preparereen
         }
         else
         {
-            ptrdiff_t basecioffset = FFlag::LuauFastpcall ? saveci(L, L->ci - 1) : 0;
+            ptrdiff_t basecioffset = saveci(L, L->ci - 1);
 
             luau_execute(L);
 
             // process continuations up to the caller frame
             // this is needed because even when 'preparereentry' is false, current thread might be yieldable
             // in that case, luau_execute might exit with unfinished C continuation frames (e.g. pcall)
-            if (FFlag::LuauFastpcall)
-                resume_continue(L, basecioffset);
+            resume_continue(L, basecioffset);
         }
 
         if (!oldactive)
@@ -294,31 +293,14 @@ bool luaD_performcally(lua_State* L, StkId func, int nresults)
 
     L->baseCcalls++; // Allow yielding across this C call
 
-    if (FFlag::LuauFastpcall)
-    {
-        L->ci->flags |= LUA_CALLINFO_OPYIELD;
+    L->ci->flags |= LUA_CALLINFO_OPYIELD;
 
-        performcall(L, func, nresults, /* preparereentry */ false);
+    performcall(L, func, nresults, /* preparereentry */ false);
 
-        if (L->status != LUA_OK)
-            return true;
+    if (L->status != LUA_OK)
+        return true;
 
-        L->ci->flags &= ~LUA_CALLINFO_OPYIELD;
-    }
-    else
-    {
-        ptrdiff_t cioffset = saveci(L, L->ci);
-
-        performcall(L, func, nresults, /* preparereentry */ false);
-
-        if (L->status != LUA_OK)
-        {
-            CallInfo* caller = restoreci(L, cioffset);
-
-            caller->flags |= LUA_CALLINFO_OPYIELD;
-            return true;
-        }
-    }
+    L->ci->flags &= ~LUA_CALLINFO_OPYIELD;
 
     L->baseCcalls--;
     L->nCcalls--;
@@ -429,10 +411,79 @@ void luaD_seterrorobj(lua_State* L, int errcode, StkId oldtop)
     L->top = oldtop + 1;
 }
 
+void luaD_preparefinalizestate(lua_State* L, lua_State* co, FinallyResult finresult)
+{
+    LUAU_ASSERT(co->finalizers);
+
+    sethvalue(L, L->top, co->finalizers);
+    L->top++;
+    setnvalue(L->top, double(luaH_getn(co->finalizers)));
+    L->top++;
+    setnvalue(L->top, double(finresult));
+    L->top++;
+
+    co->finalizers = nullptr; // we have taken the list for processing
+}
+
+void luaD_preparefinalize(lua_State* L, lua_State* co, FinallyResult finresult)
+{
+    int nres = finresult == FinallyResult::Finished ? cast_int(co->top - co->base) : 1;
+
+    if (!lua_checkstack(L, nres + 3))
+        luaG_runerror(L, "too many results to invoke finalizer");
+
+    luaD_preparefinalizestate(L, co, finresult);
+    lua_xmove(co, L, nres);
+}
+
+int luaD_runfinalizers(lua_State* L, bool returnstatus)
+{
+    int results = lua_gettop(L) - 4;
+    int position = lua_tointeger(L, 3);
+    int status = lua_tointeger(L, 4);
+
+    if (position != 0)
+    {
+        if (!lua_checkstack(L, results + 2))
+        {
+            lua_pushstring(L, "too many results to invoke finalizer");
+            lua_error(L);
+        }
+
+        // decrement the position
+        lua_pushinteger(L, position - 1);
+        lua_replace(L, 3);
+
+        // take the finalizer from the end of the table
+        lua_rawgeti(L, 2, position);
+
+        // push status string
+        lua_pushstring(L, status == FinallyResult::Cancelled ? "cancelled" : (status == FinallyResult::Finished ? "finished" : "error"));
+
+        // copy results over
+        for (int i = 0; i < results; i++)
+            lua_pushvalue(L, 5 + i);
+
+        // pcall with no errfunc makes ourselves the handler for any errors
+        return lua_pcallyieldable(L, results + 1, 0, 0);
+    }
+
+    if (returnstatus)
+    {
+        setbvalue(L->base + (4 - 1), status != FinallyResult::Error); // Replace numerical status with a boolean
+        return results + 1;
+    }
+
+    if (status == FinallyResult::Error)
+        lua_error(L);
+
+    return results;
+}
+
 static void resume_continue(lua_State* L, ptrdiff_t basecioffset)
 {
     // unroll Luau/C combined stack, processing continuations
-    while ((L->status == LUA_OK || L->status == SCHEDULED_REENTRY) && L->ci > (FFlag::LuauFastpcall ? restoreci(L, basecioffset) : L->base_ci))
+    while ((L->status == LUA_OK || L->status == SCHEDULED_REENTRY) && L->ci > restoreci(L, basecioffset))
     {
         LUAU_ASSERT(L->baseCcalls == L->nCcalls);
 
@@ -445,7 +496,7 @@ static void resume_continue(lua_State* L, ptrdiff_t basecioffset)
             LUAU_ASSERT(cl->c.cont);
 
             // fast continuation path for the synthetic pcall/xpcall frame
-            if (FFlag::LuauFastpcall && (L->ci->flags & LUA_CALLINFO_PCALL) != 0)
+            if ((L->ci->flags & LUA_CALLINFO_PCALL) != 0)
             {
                 luau_pospcallsuccess(L);
                 continue;
@@ -582,6 +633,11 @@ static void callerrfunc(lua_State* L, void* ud)
     luaD_callny(L, L->top - 2, 1);
 }
 
+static void calldebugprotectedbreak(lua_State* L, void*)
+{
+    L->global->cb.debugprotectederror(L);
+}
+
 static void resume_handle(lua_State* L, void* ud)
 {
     CallInfo* ci = (CallInfo*)ud;
@@ -600,7 +656,7 @@ static void resume_handle(lua_State* L, void* ud)
     L->status = LUA_OK;
 
     // push error object to stack top if it's not already there
-    if (status != LUA_ERRRUN)
+    if (!FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
         luaD_seterrorobj(L, status, L->top);
 
     // call user-defined error function
@@ -611,12 +667,6 @@ static void resume_handle(lua_State* L, void* ud)
 
         // if errfunc fails, we fail with "error in error handling" or "not enough memory"
         int err = luaD_rawrunprotected(L, callerrfunc, ci->base + (ci->errfunc - 1));
-
-        if (!FFlag::LuauXpcallFixMessageYieldPath)
-        {
-            // restore nCcalls to base if errfunc itself errored
-            L->nCcalls = L->baseCcalls;
-        }
 
         // in general we preserve the status, except for cases when the error handler fails
         // out of memory is treated specially because it's common for it to be cascading, in which case we preserve the code
@@ -633,11 +683,8 @@ static void resume_handle(lua_State* L, void* ud)
         ci->errfunc = 0;
     }
 
-    if (FFlag::LuauXpcallFixMessageYieldPath)
-    {
-        // restore nCcalls to base for the continuation
-        L->nCcalls = L->baseCcalls;
-    }
+    // restore nCcalls to base for the continuation
+    L->nCcalls = L->baseCcalls;
 
     // restore the stack frame to the frame with continuation
     L->ci = ci;
@@ -652,6 +699,13 @@ static void resume_handle(lua_State* L, void* ud)
     restore_stack_limit(L);
 
     int n = cl->c.cont(L, status);
+
+    if (L->status == SCHEDULED_REENTRY)
+    {
+        // continuation scheduled a reentry into a nested call
+        resume_continue(L, /* basecioffset */ 0);
+        return;
+    }
 
     if (L->status != LUA_OK)
         return;
@@ -696,29 +750,42 @@ static int resume_finish(lua_State* L, int status, int oldnCcalls)
     CallInfo* ch = NULL;
     while (status != LUA_OK && (ch = resume_findhandler(L)) != NULL)
     {
+        if (FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
+            luaD_seterrorobj(L, status, L->top);
+
         if (lua_isyieldable(L) != 0 && L->global->cb.debugprotectederror)
         {
-            L->global->cb.debugprotectederror(L);
-
-            // debug hook is only allowed to break
-            if (L->status == LUA_BREAK)
+            if (FFlag::LuauProtectedErrorBeforeHandler)
             {
-                status = LUA_OK;
-                break;
+                int err = luaD_rawrunprotected(L, calldebugprotectedbreak, nullptr);
+
+                if (err != LUA_OK) // debug hook error causes an error in error handling
+                {
+                    status = LUA_ERRERR;
+                    ch->errfunc = 0;
+                    luaD_seterrorobj(L, status, L->top);
+                }
+                else if (L->status == LUA_BREAK) // debug hook is only allowed to break
+                {
+                    status = LUA_OK;
+                    break;
+                }
+            }
+            else
+            {
+                L->global->cb.debugprotectederror(L);
+
+                // debug hook is only allowed to break
+                if (L->status == LUA_BREAK)
+                {
+                    status = LUA_OK;
+                    break;
+                }
             }
         }
 
-        if (FFlag::LuauXpcallFixMessageYieldPath)
-        {
-            // restore the baseline we established in resume_start
-            L->baseCcalls = oldnCcalls;
-        }
-        else
-        {
-            // restore the baseline we established in resume_start
-            L->nCcalls = oldnCcalls;
-            L->baseCcalls = L->nCcalls;
-        }
+        // restore the baseline we established in resume_start
+        L->baseCcalls = oldnCcalls;
 
         L->status = cast_byte(status);
         status = luaD_rawrunprotected(L, resume_handle, ch);
@@ -819,7 +886,8 @@ int lua_break(lua_State* L)
 
 int lua_isyieldable(lua_State* L)
 {
-    return (L->nCcalls <= L->baseCcalls);
+    LUAU_ASSERT(L->nCcalls >= L->baseCcalls);
+    return L->nCcalls == L->baseCcalls;
 }
 
 int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t ef)
@@ -833,11 +901,32 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
     {
         int errstatus = status;
 
+        if (FFlag::LuauProtectedErrorBeforeHandler)
+        {
+            if (status != LUA_ERRRUN)
+                luaD_seterrorobj(L, status, L->top);
+
+            if (lua_isyieldable(L) && L->global->cb.debugprotectederror)
+            {
+                int err = luaD_rawrunprotected(L, calldebugprotectedbreak, nullptr);
+
+                if (err != LUA_OK) // debug hook error causes an error in error handling
+                {
+                    status = errstatus = LUA_ERRERR;
+                    ef = 0;
+                }
+                else if (L->status == LUA_BREAK) // debug hook is only allowed to break
+                {
+                    return 0;
+                }
+            }
+        }
+
         // call user-defined error function (used in xpcall)
         if (ef)
         {
             // push error object to stack top if it's not already there
-            if (status != LUA_ERRRUN)
+            if (!FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
                 luaD_seterrorobj(L, status, L->top);
 
             // if errfunc fails, we fail with "error in error handling" or "not enough memory"
@@ -857,14 +946,14 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
         if (!oldactive)
             L->isactive = false;
 
-        bool yieldable = L->nCcalls <= L->baseCcalls; // Inlined logic from 'lua_isyieldable' to avoid potential for an out of line call.
+        bool yieldable = lua_isyieldable(L);
 
         // restore nCcalls and baseCcalls before calling the debugprotectederror callback which may rely on the proper value to have been restored.
         L->nCcalls = oldnCcalls;
         L->baseCcalls = oldbaseCcalls;
 
         // an error occurred, check if we have a protected error callback
-        if (yieldable && L->global->cb.debugprotectederror)
+        if (!FFlag::LuauProtectedErrorBeforeHandler && yieldable && L->global->cb.debugprotectederror)
         {
             L->global->cb.debugprotectederror(L);
 

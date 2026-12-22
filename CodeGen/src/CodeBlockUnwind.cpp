@@ -36,7 +36,10 @@
 extern "C" void __register_frame(const void*) REGISTER_FRAME_WEAK;
 extern "C" void __deregister_frame(const void*) REGISTER_FRAME_WEAK;
 
+#if defined(__linux__)
 extern "C" void __unw_add_dynamic_fde() __attribute__((weak));
+#endif
+
 #endif
 
 #if defined(__APPLE__) && defined(CODEGEN_TARGET_A64)
@@ -86,10 +89,13 @@ static void visitFdeEntries(char* pos, void (*cb)(const void*))
 {
     // When using glibc++ unwinder, we need to call __register_frame/__deregister_frame on the entire .eh_frame data
     // When using libc++ unwinder (libunwind), each FDE has to be handled separately
-    // libc++ unwinder is the macOS unwinder, but on Linux the unwinder depends on the library the executable is linked with
+    // On Linux the unwinder depends on the library the executable is linked with
     // __unw_add_dynamic_fde is specific to libc++ unwinder, as such we determine the library based on its existence
+    // On macOS, libc++ unwinder is the official one, but older version did not expose __unw_add_dynamic_fde for detection
+#if defined(__linux__)
     if (__unw_add_dynamic_fde == nullptr)
         return cb(pos);
+#endif
 
     for (;;)
     {

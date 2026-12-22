@@ -1,0 +1,31 @@
+[flags-on]
+strict = '''
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau(4,7): TypeError: Unknown global 'n0'; consider assigning to it first
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau(5,90): TableLiteral: Table field 'n0' is a duplicate; previously defined at line 5
+'''
+nonstrict = '''
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau(4,7): TypeError: Unknown global 'n0'; consider assigning to it first
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau(5,90): TableLiteral: Table field 'n0' is a duplicate; previously defined at line 5
+'''
+runtime = '''
+Warning: unrecognized flag 'LuauSimplifyDisjointReadProps'.
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau:5: attempt to index nil with 'lt'
+stacktrace:
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau:5
+'''
+
+[flags-off]
+strict = '''
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau(4,7): TypeError: Unknown global 'n0'; consider assigning to it first
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau(5,90): TableLiteral: Table field 'n0' is a duplicate; previously defined at line 5
+'''
+nonstrict = '''
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau(4,7): TypeError: Unknown global 'n0'; consider assigning to it first
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau(5,90): TableLiteral: Table field 'n0' is a duplicate; previously defined at line 5
+'''
+runtime = '''
+Warning: unrecognized flag 'LuauSimplifyDisjointReadProps'.
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau:5: attempt to index nil with 'lt'
+stacktrace:
+./analysis/fuzzer/fuzzer_nested_ifelse_expr.luau:5
+'''

@@ -19,11 +19,11 @@
 #include <initializer_list>
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauImproveUniqueTableWidthSubtyping)
-LUAU_FASTFLAG(LuauSubtypingMissingPropertiesAsNil)
-LUAU_FASTFLAG(LuauBidirectionalInferenceSimplifyTables)
-LUAU_FASTFLAG(LuauNewTypePathErrorMessages)
 LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
+LUAU_FASTFLAG(LuauReworkSubtypingSubstitutions2)
+LUAU_FASTFLAG(LuauSubtypingSkipUnreadReasoning)
+LUAU_FASTFLAG(LuauSubtypingSharedIterationCount)
+LUAU_FASTINT(LuauSubtypingIterationLimit)
 
 using namespace Luau;
 
@@ -52,7 +52,7 @@ std::ostream& operator<<(std::ostream& lhs, const SubtypingReasoning& reasoning)
     return lhs << toString(reasoning.subPath) << " </: " << toString(reasoning.superPath) << " (" << reasoning.variance << ")";
 }
 
-bool operator==(const DenseHashSet2<SubtypingReasoning, SubtypingReasoningHash>& set, const std::vector<SubtypingReasoning>& items)
+bool operator==(const DenseHashSet<SubtypingReasoning, SubtypingReasoningHash>& set, const std::vector<SubtypingReasoning>& items)
 {
     if (items.size() != set.size())
         return false;
@@ -741,6 +741,31 @@ TEST_CASE_FIXTURE(SubtypeFixture, "<T>(T) -> T <!: (number) -> string")
     CHECK_IS_NOT_SUBTYPE(genericTToTType, numberToStringType);
 }
 
+TEST_CASE_FIXTURE(SubtypeFixture, "generic_bound_finalization_iteration_limit")
+{
+    ScopedFastFlag stagedBindings{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    ScopedFastFlag sharedIterationCount{FFlag::LuauSubtypingSharedIterationCount, true};
+
+    // The identity must relate the distinct bounds "hello" <: T <: string.
+    TypeId hello = arena.addType(SingletonType{StringSingleton{"hello"}});
+    TypeId target = fn({hello}, {getBuiltins()->stringType});
+
+    {
+        // The function, its argument, and its return consume three iterations before finalization.
+        ScopedFastInt iterationLimit{FInt::LuauSubtypingIterationLimit, 4};
+        const SubtypingResult result = isSubtype(genericTToTType, target);
+        CHECK_FALSE(result.isSubtype);
+        CHECK(result.normalizationTooComplex);
+    }
+
+    {
+        ScopedFastInt iterationLimit{FInt::LuauSubtypingIterationLimit, 6};
+        const SubtypingResult result = mkSubtyping().isSubtype(genericTToTType, target, NotNull{rootScope.get()});
+        CHECK(result.isSubtype);
+        CHECK_FALSE(result.normalizationTooComplex);
+    }
+}
+
 TEST_CASE_FIXTURE(SubtypeFixture, "(number) -> () <!: <T>(T) -> ()")
 {
     CHECK_IS_NOT_SUBTYPE(numberToNothingType, genericTToNothingType);
@@ -1077,6 +1102,35 @@ TEST_CASE_FIXTURE(SubtypeFixture, "Classes are subtypes of themselves")
     TypeId b = userDefinedCls("B");
     CHECK_IS_SUBTYPE(a, a);
     CHECK_IS_SUBTYPE(b, b);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "user-defined class inheritance: grandchild <: grandparent")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+    TypeId grandparent = userDefinedCls("Grandparent");
+    TypeId parent = userDefinedCls("Parent", grandparent);
+    TypeId child = userDefinedCls("Child", parent);
+
+    CHECK_IS_SUBTYPE(child, parent);
+    CHECK_IS_SUBTYPE(child, grandparent);
+    CHECK_IS_SUBTYPE(parent, grandparent);
+
+    CHECK_IS_NOT_SUBTYPE(parent, child);
+    CHECK_IS_NOT_SUBTYPE(grandparent, parent);
+    CHECK_IS_NOT_SUBTYPE(grandparent, child);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "user-defined class inheritance: siblings are not subtypes of each other")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+    TypeId parent = userDefinedCls("Parent");
+    TypeId childOne = userDefinedCls("ChildOne", parent);
+    TypeId childTwo = userDefinedCls("ChildTwo", parent);
+
+    CHECK_IS_SUBTYPE(childOne, parent);
+    CHECK_IS_SUBTYPE(childTwo, parent);
+    CHECK_IS_NOT_SUBTYPE(childOne, childTwo);
+    CHECK_IS_NOT_SUBTYPE(childTwo, childOne);
 }
 
 TEST_CASE_FIXTURE(SubtypeFixture, "Child & AnotherChild <: number")
@@ -1518,12 +1572,8 @@ TEST_CASE_FIXTURE(SubtypeFixture, "subtyping_reasonings_to_follow_a_reduced_type
         TypePathRenderMetadata subMetadata;
         TypePathRenderMetadata superMetadata;
 
-        std::optional<TypeOrPack> optSubLeaf = (FFlag::LuauNewTypePathErrorMessages)
-                                                   ? traverse(subTy, reasoning.subPath, getBuiltins(), NotNull{&arena}, &subMetadata)
-                                                   : traverse_DEPRECATED(subTy, reasoning.subPath, getBuiltins(), NotNull{&arena});
-        std::optional<TypeOrPack> optSuperLeaf = (FFlag::LuauNewTypePathErrorMessages)
-                                                     ? traverse(superTy, reasoning.superPath, getBuiltins(), NotNull{&arena}, &superMetadata)
-                                                     : traverse_DEPRECATED(superTy, reasoning.superPath, getBuiltins(), NotNull{&arena});
+        std::optional<TypeOrPack> optSubLeaf = traverse(subTy, reasoning.subPath, getBuiltins(), NotNull{&arena}, &subMetadata);
+        std::optional<TypeOrPack> optSuperLeaf = traverse(superTy, reasoning.superPath, getBuiltins(), NotNull{&arena}, &superMetadata);
 
         if (!optSubLeaf || !optSuperLeaf)
             CHECK(false);
@@ -1639,6 +1689,190 @@ TEST_CASE_FIXTURE(SubtypeFixture, "<A...>(A...) -> (<A...>(A...) -> ()) <: (stri
     CHECK_IS_SUBTYPE(f1, f2);
 }
 
+TEST_CASE_FIXTURE(SubtypeFixture, "commit_frame_projects_transitive_lower_bounds")
+{
+    ScopedFastFlag _{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    SubtypingEnvironment env;
+    TypeId outer = arena.addType(GenericType{moduleScope.get(), "Outer"});
+    TypeId number = getBuiltins()->numberType;
+
+    env.pushFrame({outer}, {});
+    env.pushFrame({genericT, genericU}, {});
+
+    // Add the concrete bound last so it must travel through both inner generics.
+    env.bindGeneric(genericU, outer);
+    env.bindGeneric(genericT, genericU);
+    env.bindGeneric(number, genericT);
+    env.commitFrame();
+    env.popFrame();
+
+    const auto bounds = env.getBounds(outer);
+    REQUIRE(bounds);
+    CHECK(bounds->lowerBound.contains(number));
+    CHECK_FALSE(bounds->lowerBound.contains(genericU));
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "commit_frame_preserves_relation_between_outer_generics")
+{
+    ScopedFastFlag _{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    SubtypingEnvironment env;
+    TypeId inner = arena.addType(GenericType{moduleScope.get(), "Inner"});
+
+    env.pushFrame({genericT, genericU}, {});
+    env.pushFrame({inner}, {});
+    env.bindGeneric(genericT, inner);
+    env.bindGeneric(inner, genericU);
+    env.commitFrame();
+    env.popFrame();
+
+    const auto left = env.getBounds(genericT);
+    const auto right = env.getBounds(genericU);
+    REQUIRE(left);
+    REQUIRE(right);
+    CHECK(left->upperBound.contains(genericU));
+    CHECK(right->lowerBound.contains(genericT));
+    CHECK_FALSE(left->upperBound.contains(inner));
+    CHECK_FALSE(right->lowerBound.contains(inner));
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "failed_subtype_intersection_arm_discards_generic_bounds")
+{
+    ScopedFastFlag stagedBindings{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    TypeId number = getBuiltins()->numberType;
+    TypeId string = getBuiltins()->stringType;
+    TypeId boolean = getBuiltins()->booleanType;
+
+    TypeId callback = fn({genericT}, {genericT, boolean});
+    TypeId wrapper = arena.addType(FunctionType{{genericT}, {}, pack({callback, genericT}), pack({})});
+
+    // Contravariance puts the intersection in subtype position. The first arm
+    // constrains T to string before its second return fails to match boolean.
+    TypeId rejected = fn({string}, {string, string});
+    TypeId accepted = fn({number}, {number, boolean});
+    TypeId overload = meet(rejected, accepted);
+
+    // The rejected arm's bounds must not leak, but the winning arm's number bounds must survive.
+    CHECK_IS_SUBTYPE(wrapper, fn({overload, number}, {}));
+    CHECK_IS_NOT_SUBTYPE(wrapper, fn({overload, string}, {}));
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "commit_frame_preserves_overlay_without_local_generics")
+{
+    ScopedFastFlag _{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    SubtypingEnvironment env;
+    TypeId number = getBuiltins()->numberType;
+    env.pushFrame({genericT}, {});
+
+    env.pushFrame({}, {});
+    env.bindGeneric(genericT, number);
+    env.popFrame();
+    const auto discarded = env.getBounds(genericT);
+    REQUIRE(discarded);
+    CHECK(discarded->upperBound.empty());
+
+    env.pushFrame({}, {});
+    env.bindGeneric(genericT, number);
+    env.commitFrame();
+    env.popFrame();
+    const auto committed = env.getBounds(genericT);
+    REQUIRE(committed);
+    CHECK(committed->upperBound.contains(number));
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "commit_frame_preserves_pack_binding_through_local_tail")
+{
+    ScopedFastFlag _{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    SubtypingEnvironment env;
+    TypePackId number = arena.addTypePack({getBuiltins()->numberType});
+    TypePackId prefix = arena.addTypePack(TypePack{{getBuiltins()->stringType}, genericBs});
+    env.pushFrame({}, {genericAs});
+    env.pushFrame({}, {genericBs});
+    REQUIRE(env.bindPack(genericAs, prefix));
+    REQUIRE(env.bindPack(genericBs, number));
+    env.commitFrame();
+    env.popFrame();
+
+    const auto assignment = env.getPackBounds(genericAs);
+    const auto* packId = get_if<TypePackId>(&assignment);
+    REQUIRE(packId);
+    const auto* pack = get<TypePack>(*packId);
+    REQUIRE(pack);
+    REQUIRE(pack->head.size() == 1);
+    CHECK(pack->head[0] == getBuiltins()->stringType);
+    CHECK(*packId == prefix);
+    CHECK(pack->tail == genericBs);
+    CHECK(env.isBound(genericBs));
+    const auto tail = env.getPackBounds(genericBs);
+    REQUIRE(get_if<TypePackId>(&tail));
+    CHECK(*get_if<TypePackId>(&tail) == number);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "pack_overlays_commit_one_frame_at_a_time")
+{
+    ScopedFastFlag _{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    SubtypingEnvironment env;
+    TypePackId number = arena.addTypePack({getBuiltins()->numberType});
+    env.pushFrame({}, {genericAs});
+    env.pushFrame({}, {});
+    env.pushFrame({}, {});
+    REQUIRE(env.bindPack(genericAs, number));
+    env.commitFrame();
+    env.popFrame();
+    const auto assignment = env.getPackBounds(genericAs);
+    const auto* pack = get_if<TypePackId>(&assignment);
+    REQUIRE(pack);
+    CHECK(*pack == number);
+
+    env.popFrame();
+    const auto discarded = env.getPackBounds(genericAs);
+    CHECK(get_if<MappedGenericEnvironment::Unmapped>(&discarded));
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "discarded_pack_assignment_does_not_affect_sibling")
+{
+    ScopedFastFlag _{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    SubtypingEnvironment env;
+    TypePackId number = arena.addTypePack({getBuiltins()->numberType});
+    TypePackId string = arena.addTypePack({getBuiltins()->stringType});
+    env.pushFrame({}, {genericAs});
+    env.pushFrame({}, {genericBs});
+    REQUIRE(env.bindPack(genericAs, genericBs));
+    REQUIRE(env.bindPack(genericBs, number));
+    env.popFrame();
+    CHECK_FALSE(env.isBound(genericBs));
+
+    env.pushFrame({}, {});
+    REQUIRE(env.bindPack(genericAs, string));
+    env.commitFrame();
+    env.popFrame();
+    const auto assignment = env.getPackBounds(genericAs);
+    REQUIRE(get_if<TypePackId>(&assignment));
+    CHECK(*get_if<TypePackId>(&assignment) == string);
+
+    env.pushFrame({}, {});
+    CHECK_FALSE(env.bindPack(genericAs, number));
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "commit_frame_preserves_unresolved_local_pack_identity")
+{
+    ScopedFastFlag _{FFlag::LuauReworkSubtypingSubstitutions2, true};
+    SubtypingEnvironment env;
+    env.pushFrame({}, {genericAs});
+    env.pushFrame({}, {genericBs});
+    REQUIRE(env.bindPack(genericAs, genericBs));
+    env.commitFrame();
+    env.popFrame();
+
+    const auto assignment = env.getPackBounds(genericAs);
+    const auto* alias = get_if<TypePackId>(&assignment);
+    REQUIRE(alias);
+    CHECK(*alias == genericBs);
+    CHECK(env.isBound(genericBs));
+    CHECK_FALSE(env.bindPack(genericBs, genericAs));
+    CHECK_FALSE(env.bindPack(genericBs, arena.addTypePack(TypePack{{getBuiltins()->numberType}, genericAs})));
+    CHECK(env.bindPack(genericBs, getBuiltins()->emptyTypePack));
+}
+
 TEST_CASE_FIXTURE(SubtypeFixture, "no_caching_type_function_instances_with_mapped_generics")
 {
     // (<U>(U) -> keyof<U>, <U>(U) -> keyof<U>) </: (({"a" : number}) -> "a", ({"b" : number}) -> "a")
@@ -1669,59 +1903,6 @@ TEST_CASE_FIXTURE(Fixture, "fuzzer_non_generics_in_function_generics")
         end
         _(_)
     )");
-}
-
-TEST_CASE_FIXTURE(SubtypeFixture, "unique_table_missing_optional_prop_is_subtype_of_intersection")
-{
-    ScopedFastFlag sff[] = {
-        {FFlag::DebugLuauForceOldSolver, false},
-        {FFlag::LuauSubtypingMissingPropertiesAsNil, true},
-        {FFlag::LuauImproveUniqueTableWidthSubtyping, true},
-        // Clip this test when this flag is clipped.
-        {FFlag::LuauBidirectionalInferenceSimplifyTables, false},
-    };
-
-    // { tag: string } <: ({ b1: number? } & { tag: string? })?
-    // should succeed when the sub table is in uniqueTypes (it's a fresh literal),
-    // and fail when it is not.
-
-    TypeId subTy = tbl({
-        {"tag", Property::rw(getBuiltins()->stringType)},
-    });
-
-    TypeId baseProps = tbl({
-        {"tag", Property::rw(getBuiltins()->optionalStringType)},
-    });
-
-    TypeId extraProps = tbl({
-        {"b1", Property::rw(getBuiltins()->optionalNumberType)},
-    });
-
-    TypeId superTy = opt(meet(baseProps, extraProps));
-
-    // We must use separate caches because a type might be unique or not
-    // depending on the specific context in which the subtype test is being
-    // conducted.  We need to keep the caches separate.
-
-    // Without uniqueTypes: should NOT be a subtype (invariant check fails
-    // because the sub table is missing b1)
-    {
-        Subtyping st = mkSubtyping();
-        SubtypingResult result = st.isSubtype(subTy, superTy, NotNull{rootScope.get()});
-        CHECK(!result.isSubtype);
-    }
-
-    // With uniqueTypes containing subTy: should be a subtype (covariant check
-    // permits missing optional props on a unique/fresh table).
-    {
-        DenseHashSet2<TypeId> uniqueTypes;
-        uniqueTypes.insert(subTy);
-
-        Subtyping st = mkSubtyping();
-        st.uniqueTypes = &uniqueTypes;
-        SubtypingResult result = st.isSubtype(subTy, superTy, NotNull{rootScope.get()});
-        CHECK(result.isSubtype);
-    }
 }
 
 TEST_SUITE_END();
@@ -1916,6 +2097,15 @@ TEST_CASE_FIXTURE(SubtypeFixture, "multiple_reasonings")
     );
 }
 
+TEST_CASE_FIXTURE(SubtypeFixture, "successful_subtyping_has_no_reasoning")
+{
+    ScopedFastFlag sff{FFlag::LuauSubtypingSkipUnreadReasoning, true};
+
+    SubtypingResult result = isSubtype(getBuiltins()->numberType, negate(getBuiltins()->stringType));
+    CHECK(result.isSubtype);
+    CHECK(result.reasoning.empty());
+}
+
 TEST_CASE_FIXTURE(SubtypeFixture, "substitute_a_generic_for_a_negation")
 {
     // <A, B>(x: A, y: B) -> (A & ~(false?)) | B
@@ -1949,7 +2139,7 @@ TEST_CASE_FIXTURE(SubtypeFixture, "free_types_might_be_subtypes")
 
     SubtypingResult result = isSubtype(getBuiltins()->stringType, argTy);
     CHECK(result.isSubtype);
-    REQUIRE(1 == result.assumedConstraints.size());
+    CHECK(result.assumingConstraints);
 }
 
 TEST_CASE_FIXTURE(Fixture, "variadic_any_pack_should_suppress_errors_during_overload_resolution")
@@ -2002,8 +2192,8 @@ TEST_CASE_FIXTURE(SubtypeFixture, "weird_cyclic_instantiation")
                      /* retTypes */ arena.addTypePack({genericT})}
     );
 
-    DenseHashMap2<TypeId, TypeId> genericSubstitutions;
-    DenseHashMap2<TypePackId, TypePackId> genericPackSubstitutions;
+    DenseHashMap<TypeId, TypeId> genericSubstitutions;
+    DenseHashMap<TypePackId, TypePackId> genericPackSubstitutions;
 
     TypeId freeTy = arena.freshType(getBuiltins(), &scope);
     FreeType* ft = getMutable<FreeType>(freeTy);

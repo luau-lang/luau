@@ -1,8 +1,7 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #pragma once
 
-#include "Luau/DenseHash2.h"
-#include "Luau/Set.h"
+#include "Luau/DenseHash.h"
 #include "Luau/SubtypingVariance.h"
 #include "Luau/TypeCheckLimits.h"
 #include "Luau/TypeFunction.h"
@@ -11,6 +10,7 @@
 #include "Luau/TypePairHash.h"
 #include "Luau/TypePath.h"
 
+#include <string>
 #include <vector>
 #include <optional>
 
@@ -54,8 +54,13 @@ struct SubtypingReasoningHash
     size_t operator()(const SubtypingReasoning& r) const;
 };
 
-using SubtypingReasonings = DenseHashSet2<SubtypingReasoning, SubtypingReasoningHash>;
+using SubtypingReasonings = DenseHashSet<SubtypingReasoning, SubtypingReasoningHash>;
 inline const SubtypingReasoning kEmptyReasoning = SubtypingReasoning{TypePath::kEmpty, TypePath::kEmpty, SubtypingVariance::Invalid};
+
+// The leaf types at the end of the paths are the same type, so a
+// plain "X is not a subtype of X" message would be misleading.
+// Instead, explain that the mismatch is about the access modifier.
+std::string explainPropertyModifierViolation(const Path& subPath);
 
 /*
  * When we encounter a generic pack over the course of a subtyping test, we need
@@ -71,11 +76,11 @@ struct MappedGenericEnvironment
 {
     struct MappedGenericFrame
     {
-        DenseHashMap2<TypePackId, std::optional<TypePackId>> mappings;
+        DenseHashMap<TypePackId, std::optional<TypePackId>> mappings;
         std::optional<size_t> parentScopeIndex; // nullopt if this is the root frame
-        DenseHashSet2<size_t> children;
+        DenseHashSet<size_t> children;
 
-        MappedGenericFrame(DenseHashMap2<TypePackId, std::optional<TypePackId>> mappings, std::optional<size_t> parentScopeIndex);
+        MappedGenericFrame(DenseHashMap<TypePackId, std::optional<TypePackId>> mappings, std::optional<size_t> parentScopeIndex);
     };
 
     std::vector<MappedGenericFrame> frames;
@@ -113,15 +118,14 @@ struct SubtypingResult
     bool normalizationTooComplex = false;
     bool isCacheable = true;
     bool isErrorSuppressing = false;
+    // If this subtype result required testing free types, we might be making
+    // assumptions about what the free type eventually resolves to.  If so,
+    // this is set.
+    bool assumingConstraints = false;
     ErrorVec errors;
     /// The reason for isSubtype to be false. May not be present even if
     /// isSubtype is false, depending on the input types.
     SubtypingReasonings reasoning;
-
-    // If this subtype result required testing free types, we might be making
-    // assumptions about what the free type eventually resolves to.  If so,
-    // those assumptions are recorded here.
-    std::vector<ConstraintV> assumedConstraints;
 
     /// If any generic bounds were invalid, report them here
     std::vector<GenericBoundsMismatch> genericBoundsMismatches;
@@ -144,12 +148,30 @@ struct SubtypingResult
     static SubtypingResult negate(const SubtypingResult& result);
 };
 
+struct MappingFrame;
+
 struct SubtypingEnvironment
 {
+    SubtypingEnvironment();
+
     struct GenericBounds
     {
         TypeIds lowerBound;
         TypeIds upperBound;
+
+        // If these bounds represent a fresh instantiation of the generic, `fresh` will be true. If
+        // it is false, then the generic was instantiated in an ancestor frame and these bounds are
+        // an additive overlay of those.
+        bool fresh = false;
+
+        // Generics with a distinct TypeId per instantiation can stay bindable after commit.
+        bool instantiated = false;
+    };
+
+    struct PackBinding
+    {
+        std::optional<TypePackId> binding;
+        bool fresh = false;
     };
 
     /* For nested subtyping relationship tests of mapped generic bounds, we keep the outer environment immutable */
@@ -170,8 +192,8 @@ struct SubtypingEnvironment
     bool containsMappedType(TypeId ty) const;
     bool containsMappedPack(TypePackId tp) const;
 
-    GenericBounds& getMappedTypeBounds(TypeId ty, NotNull<InternalErrorReporter> iceReporter);
-    MappedGenericEnvironment::LookupResult lookupGenericPack(TypePackId tp) const;
+    GenericBounds getMappedTypeBounds(TypeId ty, NotNull<InternalErrorReporter> iceReporter) const;
+    MappedGenericEnvironment::LookupResult DEPRECATED_lookupGenericPack(TypePackId tp) const;
 
     /*
      * When we encounter a generic over the course of a subtyping test, we need
@@ -179,9 +201,9 @@ struct SubtypingEnvironment
      * vector of bounds, since generics may be shadowed by nested types. The back
      * of each vector represents the current scope.
      */
-    DenseHashMap2<TypeId, std::vector<GenericBounds>> mappedGenerics;
+    DenseHashMap<TypeId, std::vector<GenericBounds>> DEPRECATED_mappedGenerics;
 
-    MappedGenericEnvironment mappedGenericPacks;
+    MappedGenericEnvironment DEPRECATED_mappedGenericPacks;
 
     /*
      * See the test cyclic_tables_are_assumed_to_be_compatible_with_extern_types for
@@ -189,15 +211,69 @@ struct SubtypingEnvironment
      *
      * An empty value is equivalent to a nonexistent key.
      */
-    DenseHashMap2<TypeId, TypeId> substitutions;
+    DenseHashMap<TypeId, TypeId> substitutions;
 
     // We use this cache to track pairs of subtypes that we tried to subtype, and found them to be in the seen set at the time.
     // In those situations, we return True, but mark the result as not cacheable, because we don't want to cache broader results which
     // led to the seen pair. However, those results were previously being cache in the ephemeralCache, and we still want to cache them somewhere
     // for performance reasons.
-    DenseHashMap2<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash> seenSetCache;
+    using SeenSetCache = DenseHashMap<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash>;
+    SeenSetCache seenSetCache;
 
-    int iterationCount = 0;
+    int* iterationCount = nullptr;
+
+    // Clip with LuauSubtypingSharedIterationCount
+    int iterationCount_DEPRECATED = 0;
+
+private:
+    std::vector<MappingFrame> frames;
+    DenseHashSet<TypeId> mappedTypes;
+
+    MappingFrame& currentFrame();
+    const MappingFrame& currentFrame() const;
+public:
+
+    // Set instantiated only if each generic has a new TypeId minted for this comparison.
+    void pushFrame(const TypeIds& types, const std::vector<TypePackId>& packs, bool instantiated = false);
+    void popFrame();
+    void commitFrame();
+
+    bool hasBindableTypes() const;
+    bool hasBindablePacks() const;
+
+    template <typename F>
+    void forEachLocalGeneric(F);
+
+    bool isBound(TypeId ty) const;
+    bool isBound(TypePackId ty) const;
+
+    std::optional<GenericBounds> getBounds(TypeId ty) const;
+
+    // Returns true if `ty` has ever been mapped to anything in any scope.
+    bool wasMappedType(TypeId ty) const;
+
+    // Packs don't have bounds, so we use this little tristate to talk about how a pack's binding status.
+    // TODO: We'll be clipping MappedGenericEnvironment when we clip
+    // LuauReworkSubtypingSubstitutions, so we'll need to fold its LookupResult into this type
+    // alias.
+    using Unmapped = MappedGenericEnvironment::Unmapped;
+    using NotBindable = MappedGenericEnvironment::NotBindable;
+    using LookupResult = MappedGenericEnvironment::LookupResult;
+
+    LookupResult getPackBounds(TypePackId tp) const;
+
+    void bindGeneric(TypeId subTy, TypeId superTy);
+    bool bindPack(TypePackId bindee, TypePackId binder);
+};
+
+struct MappingFrame
+{
+    DenseHashMap<TypeId, SubtypingEnvironment::GenericBounds> types;
+
+    // Packs do not have bounds, but we still need to talk about the idea of a generic pack that is
+    // open to mapping, but has yet to be mapped.  We encode this state by mapping the generic onto
+    // nullopt.
+    DenseHashMap<TypePackId, SubtypingEnvironment::PackBinding> packs;
 };
 
 struct TypeFunctionRuntime;
@@ -214,10 +290,10 @@ struct Subtyping
 
     // If a type is known to have a single unique reference, then we can perform
     // a covariant test where an invariant test would otherwise be required.
-    const DenseHashSet2<TypeId>* uniqueTypes = nullptr;
+    const DenseHashSet<TypeId>* uniqueTypes = nullptr;
 
-    using SeenSet = Set<std::pair<TypeId, TypeId>, TypePairHash>;
-    using SeenTypePackSet = Set<std::pair<TypePackId, TypePackId>, TypePairHash>;
+    using SeenSet = DenseHashSet<std::pair<TypeId, TypeId>, TypePairHash>;
+    using SeenTypePackSet = DenseHashSet<std::pair<TypePackId, TypePackId>, TypePairHash>;
 
     SeenSet seenTypes;
     SeenTypePackSet seenPacks;
@@ -237,7 +313,7 @@ struct Subtyping
     Subtyping& operator=(Subtyping&&) = default;
 
     // Only used by unit tests to test that the cache works.
-    const DenseHashMap2<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash>& peekCache() const
+    const DenseHashMap<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash>& peekCache() const
     {
         return resultCache;
     }
@@ -257,7 +333,7 @@ struct Subtyping
     );
 
 private:
-    DenseHashMap2<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash> resultCache;
+    DenseHashMap<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash> resultCache;
 
     SubtypingResult cache(SubtypingEnvironment& env, SubtypingResult res, TypeId subTy, TypeId superTy);
 
@@ -304,7 +380,6 @@ private:
         SubtypingEnvironment& env,
         const TableType* subTable,
         const TableType* superTable,
-        bool forceCovariantTest,
         NotNull<Scope> scope
     );
 
@@ -330,6 +405,12 @@ private:
         const FunctionType* superFunction,
         NotNull<Scope> scope
     );
+    SubtypingResult isCovariantWith_DEPRECATED(
+        SubtypingEnvironment& env,
+        const FunctionType* subFunction,
+        const FunctionType* superFunction,
+        NotNull<Scope> scope
+    );
     SubtypingResult isCovariantWith(SubtypingEnvironment& env, const MetatableType* subMt, const PrimitiveType* superPrim, NotNull<Scope> scope);
     SubtypingResult isCovariantWith(SubtypingEnvironment& env, const TableType* subTable, const PrimitiveType* superPrim, NotNull<Scope> scope);
     SubtypingResult isCovariantWith(SubtypingEnvironment& env, const PrimitiveType* subPrim, const TableType* superTable, NotNull<Scope> scope);
@@ -341,12 +422,19 @@ private:
         const TableIndexer& superIndexer,
         NotNull<Scope> scope
     );
+
+    SubtypingResult isCovariantWith_DEPRECATED(
+        SubtypingEnvironment& env,
+        const TableIndexer& subIndexer,
+        const TableIndexer& superIndexer,
+        NotNull<Scope> scope
+    );
+
     SubtypingResult isCovariantWith(
         SubtypingEnvironment& env,
         const Property& subProperty,
         const Property& superProperty,
         const std::string& name,
-        bool forceCovariantTest,
         NotNull<Scope> scope
     );
 
@@ -501,19 +589,14 @@ private:
 
     SubtypingResult trySemanticSubtyping(SubtypingEnvironment& env, TypeId subTy, TypeId superTy, NotNull<Scope> scope, SubtypingResult& original);
 
+    // Before we close a subtyping frame, we need to ensure that upper and lower bounds get related.
+    // Without this, something like number <: A <: B would lose the constraint number <: B
+    SubtypingResult finalizeFrame(SubtypingEnvironment& env, NotNull<Scope> scope);
     SubtypingResult checkGenericBounds(
         const SubtypingEnvironment::GenericBounds& bounds,
         SubtypingEnvironment& env,
         NotNull<Scope> scope,
         std::string_view genericName
-    );
-
-    static void maybeUpdateBounds(
-        TypeId here,
-        TypeId there,
-        TypeIds& boundsToUpdate,
-        const TypeIds& firstBoundsToCheck,
-        const TypeIds& secondBoundsToCheck
     );
 };
 

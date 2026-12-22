@@ -16,15 +16,15 @@
 #include "Luau/Unifier2.h"
 #include "Luau/UserDefinedTypeFunction.h"
 #include "Luau/VisitType.h"
+#include <algorithm>
+#include <string_view>
 
 LUAU_DYNAMIC_FASTINT(LuauTypeFamilyApplicationCartesianProductLimit)
 LUAU_DYNAMIC_FASTINTVARIABLE(LuauStepRefineRecursionLimit, 64)
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAG(LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier)
 LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
-LUAU_FASTFLAGVARIABLE(LuauDontBlockRefinementUnconditionally)
-LUAU_FASTFLAGVARIABLE(LuauSetmetatableOverrides)
+LUAU_FASTFLAG(LuauTraverseScopeToFunction)
 
 namespace Luau
 {
@@ -127,8 +127,7 @@ static std::optional<TypePackId> solveFunctionCall(NotNull<TypeFunctionContext> 
         ctx->builtins, ctx->arena, ctx->normalizer, ctx->typeFunctionRuntime, ctx->scope, ctx->ice, ctx->limits, location
     );
 
-    DenseHashSet2<TypeId> uniqueTypes;
-    OverloadResolution resolution = resolver->resolveOverload(fnTy, argsPack, location, NotNull{&uniqueTypes}, /* useFreeTypeBounds */ false);
+    OverloadResolution resolution = resolver->resolveOverload(fnTy, argsPack, location, /* useFreeTypeBounds */ false);
 
     if (resolution.ok.empty() && resolution.potentialOverloads.empty())
         return std::nullopt;
@@ -987,7 +986,7 @@ TypeFunctionReductionResult<TypeId> eqTypeFunction(
 // Collect types that prevent us from reducing a particular refinement.
 struct FindRefinementBlockers : TypeOnceVisitor
 {
-    DenseHashSet2<TypeId> found;
+    DenseHashSet<TypeId> found;
 
     FindRefinementBlockers()
         : TypeOnceVisitor("FindRefinementBlockers", /* skipBoundTypes */ true)
@@ -1163,7 +1162,7 @@ struct RefineTypeScrubber : public Substitution
     }
 };
 
-bool occurs(TypeId haystack, TypeId needle, DenseHashSet2<TypeId>& seen)
+bool occurs(TypeId haystack, TypeId needle, DenseHashSet<TypeId>& seen)
 {
     if (needle == haystack)
         return true;
@@ -1192,7 +1191,7 @@ bool occurs(TypeId haystack, TypeId needle, DenseHashSet2<TypeId>& seen)
 
 bool occurs(TypeId haystack, TypeId needle)
 {
-    DenseHashSet2<TypeId> seen;
+    DenseHashSet<TypeId> seen;
     return occurs(haystack, needle, seen);
 }
 
@@ -1271,17 +1270,6 @@ TypeFunctionReductionResult<TypeId> refineTypeFunction(
         }
     }
 
-    if (!FFlag::LuauDontBlockRefinementUnconditionally)
-    {
-        // If we have a blocked type in the target, we *could* potentially
-        // refine it, but more likely we end up with some type explosion in
-        // normalization.
-        FindRefinementBlockers frb;
-        frb.traverse(targetTy);
-        if (!frb.found.empty())
-            return {std::nullopt, Reduction::MaybeOk, {frb.found.begin(), frb.found.end()}, {}};
-    }
-
     int stepRefineCount = 0;
 
     // Refine a target type and a discriminant one at a time.
@@ -1307,6 +1295,26 @@ TypeFunctionReductionResult<TypeId> refineTypeFunction(
             if (auto primitive = get<PrimitiveType>(follow(negation->ty)); primitive && primitive->type == PrimitiveType::NilType)
             {
                 SimplifyResult result = simplifyIntersection(ctx->builtins, ctx->arena, target, discriminant);
+
+                std::vector<TypeId> blocked;
+                for (TypeId ty : result.blockedTypes)
+                {
+                    if (is<BlockedType, PendingExpansionType>(follow(ty)))
+                        blocked.push_back(ty);
+                }
+
+                if (auto ut = get<UnionType>(follow(target)))
+                {
+                    for (TypeId option : ut)
+                    {
+                        if (isBlockedOrUnsolvedType(follow(option)))
+                            blocked.push_back(option);
+                    }
+                }
+
+                if (!blocked.empty())
+                    return {nullptr, std::move(blocked)};
+
                 return {result.result, {}};
             }
         }
@@ -1349,21 +1357,17 @@ TypeFunctionReductionResult<TypeId> refineTypeFunction(
         if (!normIntersection || !normType)
             return {nullptr, {}};
 
-        if (FFlag::LuauDontBlockRefinementUnconditionally)
+        std::vector<TypeId> blockedTypes;
+
+        for (const auto& [ty, _] : normIntersection->tyvars)
         {
-            std::vector<TypeId> blockedTypes;
-
-            // Iteration through an unordered map. Not good!
-            for (const auto& [ty, _] : normIntersection->tyvars)
-            {
-                auto followed = follow(ty);
-                if (is<BlockedType>(followed))
-                    blockedTypes.emplace_back(followed);
-            }
-
-            if (!blockedTypes.empty())
-                return {nullptr, std::move(blockedTypes)};
+            auto followed = follow(ty);
+            if (is<BlockedType>(followed))
+                blockedTypes.emplace_back(followed);
         }
+
+        if (!blockedTypes.empty())
+            return {nullptr, std::move(blockedTypes)};
 
         TypeId resultTy = ctx->normalizer->typeFromNormal(*normIntersection);
         // include the error type if the target type is error-suppressing and the intersection we computed is not
@@ -1479,8 +1483,8 @@ TypeFunctionReductionResult<TypeId> singletonTypeFunction(
 struct CollectUnionTypeOptions : TypeOnceVisitor
 {
     NotNull<TypeFunctionContext> ctx;
-    DenseHashSet2<TypeId> options;
-    DenseHashSet2<TypeId> blockingTypes;
+    DenseHashSet<TypeId> options;
+    DenseHashSet<TypeId> blockingTypes;
 
     explicit CollectUnionTypeOptions(NotNull<TypeFunctionContext> ctx)
         : TypeOnceVisitor("CollectUnionTypeOptions", /* skipBoundTypes */ true)
@@ -1613,7 +1617,7 @@ TypeFunctionReductionResult<TypeId> intersectTypeFunction(
     // fold over the types with `simplifyIntersection`
     TypeId resultTy = ctx->builtins->unknownType;
     // collect types which caused intersection to return never
-    DenseHashSet2<TypeId> unintersectableTypes;
+    DenseHashSet<TypeId> unintersectableTypes;
     for (auto ty : types)
     {
         // skip any `*no-refine*` types.
@@ -1681,7 +1685,13 @@ namespace
  * `isRaw` parameter indicates whether or not we should follow __index metamethods
  * returns `false` if `result` should be ignored because the answer is "all strings"
  */
-bool computeKeysOf(TypeId ty, Set<std::optional<std::string>>& result, DenseHashSet2<TypeId>& seen, bool isRaw, NotNull<TypeFunctionContext> ctx)
+bool computeKeysOf(
+    TypeId ty,
+    DenseHashSet<std::optional<std::string>>& result,
+    DenseHashSet<TypeId>& seen,
+    bool isRaw,
+    NotNull<TypeFunctionContext> ctx
+)
 {
 
     // if the type is the top table type, the answer is just "all strings"
@@ -1746,8 +1756,8 @@ bool computeKeysOf(TypeId ty, Set<std::optional<std::string>>& result, DenseHash
                 res = res && computeKeysOf(*mmType, result, seen, isRaw, ctx);
         }
 
-        if (classTy->parent)
-            res = res && computeKeysOf(follow(*classTy->parent), result, seen, isRaw, ctx);
+        if (std::optional<TypeId> parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(classTy) : classTy->parent)
+            res = res && computeKeysOf(follow(*parent), result, seen, isRaw, ctx);
 
         return res;
     }
@@ -1792,7 +1802,7 @@ TypeFunctionReductionResult<TypeId> keyofFunctionImpl(
 
     // We're going to collect the keys in here, and we use optional strings
     // so that we can differentiate between the empty string and _no_ string.
-    Set<std::optional<std::string>> keys;
+    DenseHashSet<std::optional<std::string>> keys;
 
     // computing the keys for extern types
     if (normTy->hasExternTypes())
@@ -1800,7 +1810,7 @@ TypeFunctionReductionResult<TypeId> keyofFunctionImpl(
         LUAU_ASSERT(!normTy->hasTables());
 
         // seen set for key computation for extern types
-        DenseHashSet2<TypeId> seen;
+        DenseHashSet<TypeId> seen;
 
         auto externTypeIter = normTy->externTypes.ordering.begin();
         auto externTypeIterEnd = normTy->externTypes.ordering.end();
@@ -1815,18 +1825,22 @@ TypeFunctionReductionResult<TypeId> keyofFunctionImpl(
         {
             seen.clear(); // we'll reuse the same seen set
 
-            Set<std::optional<std::string>> localKeys;
+            DenseHashSet<std::optional<std::string>> localKeys;
 
             // we can skip to the next class if this one is a top type
             if (!computeKeysOf(*externTypeIter, localKeys, seen, isRaw, ctx))
                 continue;
 
+            std::vector<std::optional<std::string>> toDelete;
             for (auto& key : keys)
             {
                 // remove any keys that are not present in each class
                 if (!localKeys.contains(key))
-                    keys.erase(key);
+                    toDelete.emplace_back(key);
             }
+
+            for (auto& k : toDelete)
+                keys.erase(k);
         }
     }
 
@@ -1836,7 +1850,7 @@ TypeFunctionReductionResult<TypeId> keyofFunctionImpl(
         LUAU_ASSERT(!normTy->hasExternTypes());
 
         // seen set for key computation for tables
-        DenseHashSet2<TypeId> seen;
+        DenseHashSet<TypeId> seen;
 
         auto tablesIter = normTy->tables.begin();
         LUAU_ASSERT(tablesIter != normTy->tables.end()); // should be guaranteed by the `hasTables` check earlier
@@ -1850,18 +1864,22 @@ TypeFunctionReductionResult<TypeId> keyofFunctionImpl(
         {
             seen.clear(); // we'll reuse the same seen set
 
-            Set<std::optional<std::string>> localKeys;
+            DenseHashSet<std::optional<std::string>> localKeys;
 
             // we can skip to the next table if this one is the top table type
             if (!computeKeysOf(*tablesIter, localKeys, seen, isRaw, ctx))
                 continue;
 
+            std::vector<std::optional<std::string>> toDelete;
             for (auto& key : keys)
             {
                 // remove any keys that are not present in each table
                 if (!localKeys.contains(key))
                     keys.erase(key);
             }
+
+            for (auto& k : toDelete)
+                keys.erase(k);
         }
     }
 
@@ -1871,13 +1889,22 @@ TypeFunctionReductionResult<TypeId> keyofFunctionImpl(
 
     // everything is validated, we need only construct our big union of singletons now!
     std::vector<TypeId> singletons;
-    singletons.reserve(keys.size());
+
+    // but first, we'll sort it to keep the union at the end in lexicographic ordering
+    std::vector<std::string_view> sortedKeys;
+    sortedKeys.reserve(keys.size());
 
     for (const auto& key : keys)
     {
         if (key)
-            singletons.push_back(ctx->arena->addType(SingletonType{StringSingleton{*key}}));
+            sortedKeys.emplace_back(*key);
     }
+
+    std::stable_sort(sortedKeys.begin(), sortedKeys.end());
+    singletons.reserve(sortedKeys.size());
+
+    for (const auto& key : sortedKeys)
+        singletons.push_back(ctx->arena->addType(SingletonType{StringSingleton{std::string{key.data(), key.size()}}}));
 
     // If there's only one entry, we don't need a UnionType.
     // We can take straight take it from the first entry
@@ -1927,7 +1954,7 @@ bool searchPropsAndIndexer(
     TypeId ty,
     TableType::Props tblProps,
     std::optional<TableIndexer> tblIndexer,
-    DenseHashSet2<TypeId>& result,
+    DenseHashSet<TypeId>& result,
     NotNull<TypeFunctionContext> ctx
 )
 {
@@ -2001,8 +2028,8 @@ bool searchPropsAndIndexer(
 bool tblIndexInto(
     TypeId indexer,
     TypeId indexee,
-    DenseHashSet2<TypeId>& result,
-    DenseHashSet2<TypeId>& seenSet,
+    DenseHashSet<TypeId>& result,
+    DenseHashSet<TypeId>& seenSet,
     NotNull<TypeFunctionContext> ctx,
     bool isRaw
 )
@@ -2078,9 +2105,9 @@ bool tblIndexInto(
     return false;
 }
 
-bool tblIndexInto(TypeId indexer, TypeId indexee, DenseHashSet2<TypeId>& result, NotNull<TypeFunctionContext> ctx, bool isRaw)
+bool tblIndexInto(TypeId indexer, TypeId indexee, DenseHashSet<TypeId>& result, NotNull<TypeFunctionContext> ctx, bool isRaw)
 {
-    DenseHashSet2<TypeId> seenSet;
+    DenseHashSet<TypeId> seenSet;
     return tblIndexInto(indexer, indexee, result, seenSet, ctx, isRaw);
 }
 
@@ -2142,7 +2169,7 @@ TypeFunctionReductionResult<TypeId> indexFunctionImpl(
     else
         typesToFind = &singleType;
 
-    DenseHashSet2<TypeId> properties; // vector of types that will be returned
+    DenseHashSet<TypeId> properties; // vector of types that will be returned
 
     if (indexeeNormTy->hasExternTypes())
     {
@@ -2168,7 +2195,7 @@ TypeFunctionReductionResult<TypeId> indexFunctionImpl(
                 if (searchPropsAndIndexer(ty, externTy->props, externTy->indexer, properties, ctx))
                     continue; // Indexer was found in this class, so we can move on to the next
 
-                auto parent = externTy->parent;
+                auto parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(externTy) : externTy->parent;
                 bool foundInParent = false;
                 while (parent && !foundInParent)
                 {
@@ -2271,17 +2298,9 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
     TypeId targetTy = follow(typeParams.at(0));
     TypeId metatableTy = follow(typeParams.at(1));
 
-    if (FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier)
-    {
-        // Having the target type be a pending table does not block dispatch.
-        if (isPending(targetTy, ctx->solver) && !is<TableType>(targetTy))
-            return {std::nullopt, Reduction::MaybeOk, {targetTy}, {}};
-    }
-    else
-    {
-        if (isPending(targetTy, ctx->solver))
-            return {std::nullopt, Reduction::MaybeOk, {targetTy}, {}};
-    }
+    // Having the target type be a pending table does not block dispatch.
+    if (isPending(targetTy, ctx->solver) && !is<TableType>(targetTy))
+        return {std::nullopt, Reduction::MaybeOk, {targetTy}, {}};
 
 
     std::shared_ptr<const NormalizedType> targetNorm = ctx->normalizer->normalize(targetTy);
@@ -2300,17 +2319,9 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         targetNorm->hasExternTypes())
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-    if (FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier)
-    {
-        // Having the metatable type be a pending table does not block dispatch.
-        if (isPending(metatableTy, ctx->solver) && !is<TableType>(metatableTy))
-            return {std::nullopt, Reduction::MaybeOk, {metatableTy}, {}};
-    }
-    else
-    {
-        if (isPending(metatableTy, ctx->solver))
-            return {std::nullopt, Reduction::MaybeOk, {metatableTy}, {}};
-    }
+    // Having the metatable type be a pending table does not block dispatch.
+    if (isPending(metatableTy, ctx->solver) && !is<TableType>(metatableTy))
+        return {std::nullopt, Reduction::MaybeOk, {metatableTy}, {}};
 
     // if the supposed metatable is not a table, we will fail to reduce.
     if (!get<TableType>(metatableTy) && !get<MetatableType>(metatableTy))
@@ -2330,14 +2341,10 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         if (metatableMetamethod)
             return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-        if (FFlag::LuauSetmetatableOverrides)
-        {
-            // If there's already a metatable here then grab the underlying
-            // table instead.
-            if (auto mt = get<MetatableType>(table))
-                table = mt->table;
-            LUAU_ASSERT(get<TableType>(table));
-        }
+        // If there's already a metatable here then grab the underlying
+        // table instead.
+        if (auto mt = get<MetatableType>(table))
+            table = mt->table;
 
         TypeId withMetatable = ctx->arena->addType(MetatableType{table, metatableTy});
 
@@ -2358,14 +2365,10 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         if (metatableMetamethod)
             return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-        if (FFlag::LuauSetmetatableOverrides)
-        {
-            // If there's already a metatable here then grab the underlying
-            // table instead.
-            if (auto mt = get<MetatableType>(componentTy))
-                componentTy = mt->table;
-            LUAU_ASSERT(get<TableType>(componentTy));
-        }
+        // If there's already a metatable here then grab the underlying
+        // table instead.
+        if (auto mt = get<MetatableType>(componentTy))
+            componentTy = mt->table;
 
         TypeId withMetatable = ctx->arena->addType(MetatableType{componentTy, metatableTy});
         SimplifyResult simplified = simplifyUnion(ctx->builtins, ctx->arena, result, withMetatable);
@@ -2630,7 +2633,7 @@ BuiltinTypeFunctions::BuiltinTypeFunctions()
     , setmetatableFunc{"setmetatable", setmetatableTypeFunction}
     , getmetatableFunc{"getmetatable", getmetatableTypeFunction}
     , objectofFunc{"objectof", objectofTypeFunction}
-    , weakoptionalFunc{"weakoptional", weakoptionalTypeFunc}
+    , weakoptionalFunc{"weakoptional", weakoptionalTypeFunc, /* canReduceGenerics */ FFlag::LuauTraverseScopeToFunction}
 {
 }
 

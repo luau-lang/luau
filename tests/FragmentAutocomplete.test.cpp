@@ -23,11 +23,16 @@ using namespace Luau;
 LUAU_FASTINT(LuauParseErrorLimit)
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauExportValueSyntax)
+LUAU_FASTFLAG(LuauExportValueTypecheck)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
-LUAU_FASTFLAG(LuauAutocompleteMetatableInheritance)
-LUAU_FASTFLAG(LuauAutocompleteSkipErrorTypeInUnion)
-LUAU_FASTFLAG(LuauFragmentACEnableTypeFunctionEvaluation)
+LUAU_FASTFLAG(LuauAutocompleteIfSlurpsCond)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAG(LuauAutocompleteTypesGlobals)
 
 static std::optional<AutocompleteEntryMap> nullCallback(std::string tag, std::optional<const ExternType*> ptr, std::optional<std::string> contents)
 {
@@ -353,6 +358,13 @@ end
         return *frontend;
     }
 };
+
+#define AC_SEES_PROP(ac, name) \
+    do \
+    { \
+        REQUIRE_EQ((ac).entryMap.count(name), 1); \
+        CHECK_EQ((ac).entryMap.at(name).kind, AutocompleteEntryKind::Property); \
+    } while (false)
 
 TEST_SUITE_BEGIN("FragmentSelectionSpecTests");
 
@@ -1608,8 +1620,6 @@ tbl.
 
 TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "autocomplete_props_through_metatable_typed_metatable")
 {
-    ScopedFastFlag sff{FFlag::LuauAutocompleteMetatableInheritance, true};
-
     const std::string source = R"(
 local Base = { baseProp = 5 }
 local Meta = setmetatable({ __index = Base }, {})
@@ -2549,6 +2559,48 @@ end
             CHECK_EQ(2, frag.result->acResults.entryMap.size());
             CHECK(frag.result->acResults.entryMap.count("x"));
             CHECK(frag.result->acResults.entryMap.count("y"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "local_inside_of_function_parameter")
+{
+    const std::string source = R"(--!strict
+type Foo = { x: number, y: string }
+
+function t(body: Foo)
+    local bim: Foo = body
+
+    if bim then
+        return
+    end
+end
+)";
+
+    const std::string updated = R"(--!strict
+type Foo = { x: number, y: string }
+
+function t(body: Foo)
+    local bim: Foo = body
+    bim.@1
+
+    if bim then
+        return
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK_EQ(2, fragment.result->acResults.entryMap.size());
+            CHECK(fragment.result->acResults.entryMap.count("x"));
+            CHECK(fragment.result->acResults.entryMap.count("y"));
+            CHECK_EQ(AutocompleteContext::Property, fragment.result->acResults.context);
         }
     );
 }
@@ -4876,6 +4928,49 @@ TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "fragment_autocomplete_string_sin
     );
 }
 
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "fragment_autocomplete_tagged_union_discriminant_comparison")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteIfSlurpsCond, true};
+
+    const std::string source = R"(
+type Success = {Code: "Success", Success: true, Data: any}
+type Lock = {Code: "Locked", Success: false, Lock: string}
+type Error = {Code: "Error", Success: false, Message: string}
+
+local value = {} :: Success | Lock | Error
+
+if value.Code == "" then
+
+end
+)";
+
+    const std::string updated = R"(
+type Success = {Code: "Success", Success: true, Data: any}
+type Lock = {Code: "Locked", Success: false, Lock: string}
+type Error = {Code: "Error", Success: false, Message: string}
+
+local value = {} :: Success | Lock | Error
+
+if value.Code == "@1" then
+
+end
+)";
+
+    autocompleteFragmentInBothSolvers(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK_EQ(fragment.result->acResults.context, AutocompleteContext::String);
+            CHECK(fragment.result->acResults.entryMap.count("Success"));
+            CHECK(fragment.result->acResults.entryMap.count("Locked"));
+            CHECK(fragment.result->acResults.entryMap.count("Error"));
+        }
+    );
+}
+
 TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "fragment_autocomplete_table_insert")
 {
     std::string src = R"(
@@ -5443,12 +5538,912 @@ end
     );
 }
 
-TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "isinstance_refines_for_autocomplete")
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_inherited_members")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    const std::string source = R"(--!strict
+open class Base
+    public baseValue: number
+
+    function baseMethod(self): number
+        return self.baseValue
+    end
+end
+
+open class Middle extends Base
+    public middleValue: string
+
+    function middleMethod(self): string
+        return self.middleValue
+    end
+end
+
+class Derived extends Middle
+    public derivedValue: boolean
+
+    function derivedMethod(self)
+
+    end
+end
+
+local function inspect(base: Base, middle: Middle, derived: Derived)
+
+
+
+
+end
+)";
+
+    const std::string dest = R"(--!strict
+open class Base
+    public baseValue: number
+
+    function baseMethod(self): number
+        return self.baseValue
+    end
+end
+
+open class Middle extends Base
+    public middleValue: string
+
+    function middleMethod(self): string
+        return self.middleValue
+    end
+end
+
+class Derived extends Middle
+    public derivedValue: boolean
+
+    function derivedMethod(self)
+       self.@5
+    end
+end
+
+local function inspect(base: Base, middle: Middle, derived: Derived)
+    local a = base.@1;
+    local b = middle.@2;
+    local c = derived.@3;
+    derived:@4
+end
+)";
+
+
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            AC_SEES_PROP(ac, "baseValue");
+            AC_SEES_PROP(ac, "baseMethod");
+            CHECK_EQ(ac.entryMap.count("middleValue"), 0);
+            CHECK_EQ(ac.entryMap.count("middleMethod"), 0);
+            CHECK_EQ(ac.entryMap.count("derivedValue"), 0);
+            CHECK_EQ(ac.entryMap.count("derivedMethod"), 0);
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            AC_SEES_PROP(ac, "baseValue");
+            AC_SEES_PROP(ac, "baseMethod");
+            AC_SEES_PROP(ac, "middleValue");
+            AC_SEES_PROP(ac, "middleMethod");
+            CHECK_EQ(ac.entryMap.count("derivedValue"), 0);
+            CHECK_EQ(ac.entryMap.count("derivedMethod"), 0);
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '3',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            for (const char* name : {"baseValue", "baseMethod", "middleValue", "middleMethod", "derivedValue", "derivedMethod"})
+                AC_SEES_PROP(ac, name);
+
+            std::optional<TypeId> ty = ac.entryMap.at("baseValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "number");
+            ty = ac.entryMap.at("middleValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "string");
+            ty = ac.entryMap.at("derivedValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "boolean");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '5',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            for (const char* name : {"baseValue", "baseMethod", "middleValue", "middleMethod", "derivedValue", "derivedMethod"})
+                AC_SEES_PROP(ac, name);
+
+            std::optional<TypeId> ty = ac.entryMap.at("baseValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "number");
+            ty = ac.entryMap.at("middleValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "string");
+            ty = ac.entryMap.at("derivedValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "boolean");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '4',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            for (const char* name : {"baseMethod", "middleMethod", "derivedMethod"})
+            {
+                AC_SEES_PROP(ac, name);
+                const AutocompleteEntry& entry = ac.entryMap.at(name);
+                CHECK(entry.indexedWithSelf);
+                CHECK_FALSE(entry.wrongIndexType);
+            }
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_overridden_method")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    const std::string source = R"(--!strict
+open class Base
+    function identify(self): string | number
+        return 0
+    end
+end
+
+class Derived extends Base
+    function identify(self): string
+        return "derived"
+    end
+end
+
+local function inspect(base: Base, derived: Derived)
+
+
+end
+)";
+
+    const std::string dest = R"(--!strict
+open class Base
+    function identify(self): string | number
+        return 0
+    end
+end
+
+class Derived extends Base
+    function identify(self): string
+        return "derived"
+    end
+end
+
+local function inspect(base: Base, derived: Derived)
+    base:@1;
+    derived:@2
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            AC_SEES_PROP(ac, "identify");
+            std::optional<TypeId> ty = ac.entryMap.at("identify").type;
+            REQUIRE(ty);
+            const FunctionType* baseMethod = get<FunctionType>(follow(*ty));
+            REQUIRE(baseMethod);
+            CHECK_EQ(toString(baseMethod->retTypes), "number | string");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            AC_SEES_PROP(ac, "identify");
+            std::optional<TypeId> ty = ac.entryMap.at("identify").type;
+            REQUIRE(ty);
+            const FunctionType* derivedMethod = get<FunctionType>(follow(*ty));
+            REQUIRE(derivedMethod);
+            CHECK_EQ(toString(derivedMethod->retTypes), "string");
+            CHECK(ac.entryMap.at("identify").indexedWithSelf);
+            CHECK_FALSE(ac.entryMap.at("identify").wrongIndexType);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_class_object_inherited_methods")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    const std::string source = R"(--!strict
+open class Base
+    public baseValue: number
+
+    function baseMethod(self): number
+        return self.baseValue
+    end
+
+    function baseStatic(): string
+        return "base"
+    end
+end
+
+class Derived extends Base
+    public derivedValue: string
+
+    function derivedMethod(self): string
+        return self.derivedValue
+    end
+
+    function derivedStatic(): string
+        return "derived"
+    end
+end
+)";
+
+    const std::string dest = R"(--!strict
+open class Base
+    public baseValue: number
+
+    function baseMethod(self): number
+        return self.baseValue
+    end
+
+    function baseStatic(): string
+        return "base"
+    end
+end
+
+class Derived extends Base
+    public derivedValue: string
+
+    function derivedMethod(self): string
+        return self.derivedValue
+    end
+
+    function derivedStatic(): string
+        return "derived"
+    end
+end
+
+local a = Derived.@1
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(frag.result->acResults.context, AutocompleteContext::Property);
+            for (const char* name : {"baseMethod", "baseStatic", "derivedMethod", "derivedStatic"})
+                AC_SEES_PROP(ac, name);
+
+            // Instance fields are not properties of the class object
+            CHECK_EQ(ac.entryMap.count("baseValue"), 0);
+            CHECK_EQ(ac.entryMap.count("derivedValue"), 0);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_private_fields_inside_methods")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    const std::string source = R"(--!strict
+class Counter
+    public value: number
+    private _count: number
+    private _label: string
+
+    function inspect(self, other: Counter)
+
+
+    end
+end
+)";
+
+    const std::string dest = R"(--!strict
+class Counter
+    public value: number
+    private _count: number
+    private _label: string
+
+    function inspect(self, other: Counter)
+        local a = self.@1;
+        local b = other.@2;
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "value");
+            AC_SEES_PROP(ac, "_count");
+            AC_SEES_PROP(ac, "_label");
+
+            std::optional<TypeId> ty = ac.entryMap.at("_count").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "number");
+            ty = ac.entryMap.at("_label").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "string");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "value");
+            AC_SEES_PROP(ac, "_count");
+            AC_SEES_PROP(ac, "_label");
+
+            std::optional<TypeId> ty = ac.entryMap.at("_count").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "number");
+            ty = ac.entryMap.at("_label").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "string");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_private_fields_in_nested_class")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    const std::string source = R"(--!strict
+class Outer
+    public outerValue: number
+    private _outerValue: number
+
+    function makeInner(self)
+        local outer = self
+
+        local class Inner
+            public innerValue: string
+            private _innerValue: string
+
+            function inspect(self, peer: Inner, outerPeer: Outer)
+
+
+
+            
+            end
+        end
+
+        return Inner
+    end
+end
+)";
+
+    const std::string dest = R"(--!strict
+class Outer
+    public outerValue: number
+    private _outerValue: number
+
+    function makeInner(self)
+        local outer = self
+
+        local class Inner
+            public innerValue: string
+            private _innerValue: string
+
+            function inspect(self, peer: Inner, outerPeer: Outer)
+                local a = self.@1;
+                local b = peer.@2;
+                local c = outer.@3;
+                local d = outerPeer.@4;
+            end
+        end
+
+        return Inner
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "innerValue");
+            CHECK_EQ(ac.entryMap.count("_outerValue"), 0);
+            AC_SEES_PROP(ac, "_innerValue");
+            std::optional<TypeId> ty = ac.entryMap.at("_innerValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "string");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "innerValue");
+            CHECK_EQ(ac.entryMap.count("_outerValue"), 0);
+            AC_SEES_PROP(ac, "_innerValue");
+            std::optional<TypeId> ty = ac.entryMap.at("_innerValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "string");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '3',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "outerValue");
+            CHECK_EQ(ac.entryMap.count("_innerValue"), 0);
+            AC_SEES_PROP(ac, "_outerValue");
+            std::optional<TypeId> ty = ac.entryMap.at("_outerValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "number");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '4',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "outerValue");
+            CHECK_EQ(ac.entryMap.count("_innerValue"), 0);
+            AC_SEES_PROP(ac, "_outerValue");
+            std::optional<TypeId> ty = ac.entryMap.at("_outerValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "number");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_excludes_parent_private_fields")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    const std::string source = R"(--!strict
+open class Base
+    public baseValue: number
+    private _baseValue: number
+end
+
+class Derived extends Base
+    public derivedValue: string
+    private _derivedValue: string
+
+    function inspect(self, base: Base)
+
+
+    end
+end
+)";
+
+    const std::string dest = R"(--!strict
+open class Base
+    public baseValue: number
+    private _baseValue: number
+end
+
+class Derived extends Base
+    public derivedValue: string
+    private _derivedValue: string
+
+    function inspect(self, base: Base)
+        local a = self.@1;
+        local c = base.@2;
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "baseValue");
+            CHECK_EQ(ac.entryMap.count("_baseValue"), 0);
+            AC_SEES_PROP(ac, "_derivedValue");
+            std::optional<TypeId> ty = ac.entryMap.at("_derivedValue").type;
+            REQUIRE(ty);
+            CHECK_EQ(toString(*ty), "string");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "baseValue");
+            CHECK_EQ(ac.entryMap.count("_baseValue"), 0);
+            CHECK_EQ(ac.entryMap.count("_derivedValue"), 0);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_excludes_private_fields_outside_methods")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    const std::string source = R"(--!strict
+class Counter
+    public value: number
+    private _count: number
+
+    function __init(self, count: number)
+        self.value = count
+        self._count = count
+    end
+end
+
+local function inspect(counter: Counter)
+
+end
+
+local counter = Counter(0)
+)";
+
+    const std::string dest = R"(--!strict
+class Counter
+    public value: number
+    private _count: number
+
+    function __init(self, count: number)
+        self.value = count
+        self._count = count
+    end
+end
+
+local function inspect(counter: Counter)
+    local a = counter.@1;
+end
+
+local counter = Counter(0)
+local b = counter.@2;
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "value");
+            CHECK_EQ(ac.entryMap.count("_count"), 0);
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "value");
+            CHECK_EQ(ac.entryMap.count("_count"), 0);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_includes_base_private_fields_on_derived_inside_base_method")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::DebugLuauUserDefinedClasses, true},
+    };
+
+    const std::string source = R"(--!strict
+        open class Base
+            public baseValue: number
+            private _baseValue: number
+
+            function inspect(self)
+                local class Derived extends Base
+                    public derivedValue: string
+                end
+
+                local function peek(derived: Derived)
+
+
+                end
+            end
+        end
+)";
+
+    const std::string dest = R"(--!strict
+        open class Base
+            public baseValue: number
+            private _baseValue: number
+
+            function inspect(self)
+                local class Derived extends Base
+                    public derivedValue: string
+                end
+
+                local function peek(derived: Derived)
+                    local a = self.@1;
+                    local b = derived.@2;
+                end
+            end
+        end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "baseValue");
+            AC_SEES_PROP(ac, "_baseValue");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "baseValue");
+            AC_SEES_PROP(ac, "derivedValue");
+            AC_SEES_PROP(ac, "_baseValue");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "class_fragment_autocomplete_includes_base_private_statics_on_derived_class_object_inside_base_method")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
+
+    const std::string source = R"(--!strict
+open class Base
+    function baseStatic(): string
+        return "base"
+    end
+
+    private function _helper(): number
+        return 0
+    end
+
+    function inspect(self)
+        local class Derived extends Base
+            function derivedStatic(): string
+                return "derived"
+            end
+        end
+
+
+    end
+end
+)";
+
+    const std::string dest = R"(--!strict
+open class Base
+    function baseStatic(): string
+        return "base"
+    end
+
+    private function _helper(): number
+        return 0
+    end
+
+    function inspect(self)
+        local class Derived extends Base
+            function derivedStatic(): string
+                return "derived"
+            end
+        end
+        local a = Base.@1;
+        local b = Derived.@2;
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "baseStatic");
+            AC_SEES_PROP(ac, "_helper");
+            CHECK_EQ(ac.entryMap.count("derivedStatic"), 0);
+        }
+    );
+
+    // Intended: inside Base's body, Base's private statics are offered through a derived class object too.
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "baseStatic");
+            AC_SEES_PROP(ac, "derivedStatic");
+            AC_SEES_PROP(ac, "_helper");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "class_fragment_autocomplete_excludes_private_fields_of_imported_class_at_same_location")
 {
     ScopedFastFlag sffs[] = {
         {FFlag::DebugLuauUserDefinedClasses, true},
-        {FFlag::LuauAllowGlobalDeclarationToBeCalledClass, true},
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::LuauExportValueTypecheck, true},
     };
+
+    // Thing and Other start at the same position in their respective modules, so a location-only
+    // comparison would mistake Other's body for Thing's.
+    fileResolver.source["game/A"] = R"(--!strict
+
+export class Thing
+    public shown: number
+    private _secret: number
+end
+)";
+
+    const std::string source = R"(--!strict
+local A = require(game.A)
+export class Other
+    public otherShown: number
+    private _otherSecret: number
+
+    function inspect(self)
+        local thing: A.Thing = A.Thing { shown = 0 }
+
+
+    end
+end
+)";
+
+    const std::string dest = R"(--!strict
+local A = require(game.A)
+export class Other
+    public otherShown: number
+    private _otherSecret: number
+
+    function inspect(self)
+        local thing: A.Thing = A.Thing { shown = 0 }
+        local a = thing.@1;
+        local b = self.@2;
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "shown");
+            CHECK_EQ(ac.entryMap.count("_secret"), 0);
+            CHECK_EQ(ac.entryMap.count("_otherSecret"), 0);
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '2',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            const AutocompleteResult& ac = frag.result->acResults;
+            CHECK_EQ(ac.context, AutocompleteContext::Property);
+            AC_SEES_PROP(ac, "otherShown");
+            AC_SEES_PROP(ac, "_otherSecret");
+            CHECK_EQ(ac.entryMap.count("_secret"), 0);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "isa_refines_for_autocomplete")
+{
+    ScopedFastFlag sff{FFlag::DebugLuauUserDefinedClasses, true};
 
     const std::string source = R"(
 class Point
@@ -5457,7 +6452,7 @@ class Point
 end
 
 local function f(v: Point | string)
-    if class.isinstance(v, Point) then
+    if class.isa(v, Point) then
 
     end
 end
@@ -5470,7 +6465,7 @@ class Point
 end
 
 local function f(v: Point | string)
-    if class.isinstance(v, Point) then
+    if class.isa(v, Point) then
         v.@1
     end
 end
@@ -5491,8 +6486,6 @@ end
 
 TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "fragment_ac_on_nonexistent_table")
 {
-    ScopedFastFlag _{FFlag::LuauAutocompleteSkipErrorTypeInUnion, true};
-
     const std::string source = R"(
         local mygame = {}
 
@@ -5528,16 +6521,162 @@ TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "fragment_ac_on_nonexistent_table
     );
 }
 
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "type_function_types_library_members")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteTypesGlobals, true};
+
+    const std::string source = R"(
+type function test(t: type)
+    return types
+end
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return types.@1
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("singleton"), 1);
+            CHECK_EQ(frag.result->acResults.entryMap.count("unionof"), 1);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "type_function_types_library_members_typed_fresh")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteTypesGlobals, true};
+
+    const std::string source = R"(
+type function test(t: type)
+    return
+end
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return types.@1
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("singleton"), 1);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "type_function_types_global")
+{
+    const std::string source = R"(
+type function test(t: type)
+    return
+end
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return typ@1
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("types"), 1);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "types_global_not_suggested_outside_type_function")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteTypesGlobals, true};
+
+    const std::string source = R"(
+type function test(t: type)
+    return types.number
+end
+
+local x =
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return types.number
+end
+
+local x = typ@1
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("types"), 0);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "types_library_members_not_suggested_outside_type_function")
+{
+    ScopedFastFlag sff{FFlag::LuauAutocompleteTypesGlobals, true};
+
+    const std::string source = R"(
+type function test(t: type)
+    return types.number
+end
+
+local x = types
+)";
+
+    const std::string dest = R"(
+type function test(t: type)
+    return types.number
+end
+
+local x = types.@1
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        dest,
+        '1',
+        [](FragmentAutocompleteStatusResult& frag)
+        {
+            REQUIRE(frag.result);
+            CHECK_EQ(frag.result->acResults.entryMap.count("singleton"), 0);
+            CHECK_EQ(frag.result->acResults.entryMap.count("unionof"), 0);
+        }
+    );
+}
+
 TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "fragment_autocomplete_type_function_string_singleton_union")
 {
-    ScopedFastFlag sff{FFlag::LuauFragmentACEnableTypeFunctionEvaluation, true};
-
     const std::string source = R"(--!strict
 type function test(ty: type)
     return types.unionof(types.singleton("test"), types.singleton("test2"))
 end
 
-local a: test<number> = 
+local a: test<number> =
 )";
 
     const std::string dest = R"(--!strict
@@ -5561,6 +6700,602 @@ local a: test<number> = "@1"
             CHECK(frag.result->acResults.entryMap.count("test2") == 1);
         },
         Position{7, 19}
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "if_local_optional_binding_member_completion_in_then_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local myTest = getTester() then
+
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local myTest = getTester() then
+        myTest.@1
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("name"));
+            CHECK(fragment.result->acResults.entryMap.count("age"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "if_local_optional_binding_is_in_scope_in_then_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local myTest = getTester() then
+
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local myTest = getTester() then
+        @1
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("myTest"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "if_local_and_elseif_local_bindings_are_scoped_to_their_own_branch")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local thenBinding = getTester() then
+
+    elseif local elseifBinding = getTester() then
+
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local thenBinding = getTester() then
+        @1
+    elseif local elseifBinding = getTester() then
+        @2
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("thenBinding"));
+            LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "elseifBinding");
+        }
+    );
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '2',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("elseifBinding"));
+            LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "thenBinding");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "elseif_local_binding_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if false then
+    elseif local myTest = getTester() then
+
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if false then
+    elseif local myTest = getTester() then
+        myTest.@1
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("name"));
+            CHECK(fragment.result->acResults.entryMap.count("age"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "nested_if_local_bindings_are_both_in_scope")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local outer = getTester() then
+        if local inner = getTester() then
+
+        end
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local outer = getTester() then
+        if local inner = getTester() then
+            @1
+        end
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("outer"));
+            CHECK(fragment.result->acResults.entryMap.count("inner"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "if_local_binding_is_not_in_scope_in_else_branch")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local myTest = getTester() then
+    else
+
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local myTest = getTester() then
+    else
+        @1
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "myTest");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "if_local_binding_is_not_in_scope_after_if_statement")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local myTest = getTester() then
+    end
+
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if local myTest = getTester() then
+    end
+    @1
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "myTest");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "if_const_binding_offers_member_completion")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if const myTest = getTester() then
+
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    if const myTest = getTester() then
+        myTest.@1
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("name"));
+            CHECK(fragment.result->acResults.entryMap.count("age"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "fragment_autocomplete_function_statement_with_index_1")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
+
+    const std::string source = R"(
+local tbl: { onHeartbeat: (number) -> (), onSimulate: (number) -> (), everyFrame: () -> () } = {}
+)";
+
+    const std::string updated = R"(
+local tbl: { onHeartbeat: (number) -> (), onSimulate: (number) -> (), everyFrame: () -> () } = {}
+
+function tbl.on@1
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("onHeartbeat"));
+            CHECK(fragment.result->acResults.entryMap.count("onSimulate"));
+            CHECK(fragment.result->acResults.entryMap.count("everyFrame"));
+            CHECK(fragment.result->acResults.entryMap["everyFrame"].typeCorrect == TypeCorrectKind::None);
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "fragment_autocomplete_function_statement_with_index_2")
+{
+    ScopedFastFlag _{FFlag::LuauRefactorAutocompleteAncestry, true};
+
+    const std::string source = R"(
+local tbl = { abs = math.abs }
+)";
+
+    const std::string updated = R"(
+local tbl = { abs = math.abs }
+
+function tbl.a@1
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("abs"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "while_local_optional_binding_member_completion_in_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    while local myTest = getTester() do
+
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    while local myTest = getTester() do
+        myTest.@1
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("name"));
+            CHECK(fragment.result->acResults.entryMap.count("age"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "while_local_optional_binding_is_in_scope_in_body")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    while local myTest = getTester() do
+
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    while local myTest = getTester() do
+        @1
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("myTest"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "nested_while_local_bindings_are_both_in_scope")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    while local outer = getTester() do
+        while local inner = getTester() do
+
+        end
+    end
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    while local outer = getTester() do
+        while local inner = getTester() do
+            @1
+        end
+    end
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            CHECK(fragment.result->acResults.entryMap.count("outer"));
+            CHECK(fragment.result->acResults.entryMap.count("inner"));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "while_local_binding_is_not_in_scope_after_while_statement")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalWhileLocalAnalysis, true}};
+
+    const std::string source = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    while local myTest = getTester() do
+    end
+
+end
+)";
+    const std::string updated = R"(
+type Test = {name: string, age: number}
+local function getTester(): Test? return nil end
+local function sample()
+    while local myTest = getTester() do
+    end
+    @1
+end
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "myTest");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "while_condition_offers_local_and_const")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    const std::string source = R"(
+local function sample()
+end
+)";
+
+    for (const char* updated :
+         {"\nlocal function sample()\n    while @1\nend\n",
+          "\nlocal function sample()\n    while l@1\nend\n",
+          "\nlocal function sample()\n    while l@1 do\n    end\nend\n"})
+    {
+        autocompleteFragmentInBothSolvers(
+            source,
+            updated,
+            '1',
+            [](FragmentAutocompleteStatusResult& fragment)
+            {
+                REQUIRE(fragment.result);
+                LUAU_CHECK_HAS_KEY(fragment.result->acResults.entryMap, "local");
+                LUAU_CHECK_HAS_KEY(fragment.result->acResults.entryMap, "const");
+            }
+        );
+    }
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "if_and_elseif_condition_offers_local_and_const")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    const std::string source = R"(
+local function sample()
+end
+)";
+
+    for (const char* updated :
+         {"\nlocal function sample()\n    if @1\nend\n",
+          "\nlocal function sample()\n    if l@1 then\n    end\nend\n",
+          "\nlocal function sample()\n    if false then\n    elseif l@1 then\n    end\nend\n"})
+    {
+        autocompleteFragmentInBothSolvers(
+            source,
+            updated,
+            '1',
+            [](FragmentAutocompleteStatusResult& fragment)
+            {
+                REQUIRE(fragment.result);
+                LUAU_CHECK_HAS_KEY(fragment.result->acResults.entryMap, "local");
+                LUAU_CHECK_HAS_KEY(fragment.result->acResults.entryMap, "const");
+            }
+        );
+    }
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "while_condition_subexpression_does_not_offer_local_or_const")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauExperimentalIfLocalSyntax, true}};
+
+    const std::string source = R"(
+local function sample()
+    local x = true
+end
+)";
+    const std::string updated = R"(
+local function sample()
+    local x = true
+    while x and @1 do
+    end
+end
+)";
+
+    autocompleteFragmentInBothSolvers(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "local");
+            LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "const");
+        }
     );
 }
 

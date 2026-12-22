@@ -3,6 +3,8 @@
 
 #include "Luau/IrBuilder.h"
 
+#include "lua.h"
+
 static const char* kUserdataRunTypes[] = {"extra", "color", "vec2", "mat3", "vertex", nullptr};
 
 constexpr uint8_t kUserdataExtra = 0;
@@ -386,10 +388,12 @@ inline bool userdataAccess(
     size_t memberLength,
     int resultReg,
     int sourceReg,
-    int pcpos
+    int pcpos,
+    int directAccessSlot
 )
 {
     using namespace Luau::CodeGen;
+    (void)directAccessSlot;
 
     switch (typeToUserdataIndex(type))
     {
@@ -713,7 +717,7 @@ inline bool userdataNamecall(
     case kUserdataColor:
         break;
     case kUserdataVec2:
-        if (compareMemberName(member, memberLength, "Dot"))
+        if (compareMemberName(member, memberLength, "Dot") && params == 2 && results <= 1)
         {
             IrOp udata1 = build.inst(IrCmd::LOAD_POINTER, build.vmReg(sourceReg));
             build.inst(IrCmd::CHECK_USERDATA_TAG, udata1, build.constInt(kTagVec2), build.vmExit(pcpos));
@@ -751,7 +755,7 @@ inline bool userdataNamecall(
             return true;
         }
 
-        if (compareMemberName(member, memberLength, "Min"))
+        if (compareMemberName(member, memberLength, "Min") && params == 2 && results <= 1)
         {
             IrOp udata1 = build.inst(IrCmd::LOAD_POINTER, build.vmReg(sourceReg));
             build.inst(IrCmd::CHECK_USERDATA_TAG, udata1, build.constInt(kTagVec2), build.vmExit(pcpos));

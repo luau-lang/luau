@@ -3,12 +3,15 @@
 
 #include "Luau/Bytecode.h"
 #include "Luau/Common.h"
-#include "Luau/DenseHash2.h"
+#include "Luau/DenseHash.h"
 
 #include "ConstantFolding.h"
 #include "Utils.h"
 
 #include <limits.h>
+
+LUAU_FASTFLAG(LuauCompileConstantRecordFix)
+LUAU_FASTFLAGVARIABLE(LuauCompileConstantModelIife)
 
 namespace Luau
 {
@@ -98,13 +101,13 @@ struct Cost
 
 struct CostVisitor : AstVisitor
 {
-    const DenseHashMap2<AstExprCall*, int>& builtins;
-    const DenseHashMap2<AstExpr*, Constant>& constants;
+    const DenseHashMap<AstExprCall*, int>& builtins;
+    const DenseHashMap<AstExpr*, Constant>& constants;
 
-    DenseHashMap2<AstLocal*, uint64_t> vars;
+    DenseHashMap<AstLocal*, uint64_t> vars;
     Cost result;
 
-    CostVisitor(const DenseHashMap2<AstExprCall*, int>& builtins, const DenseHashMap2<AstExpr*, Constant>& constants)
+    CostVisitor(const DenseHashMap<AstExprCall*, int>& builtins, const DenseHashMap<AstExpr*, Constant>& constants)
         : builtins(builtins)
         , constants(constants)
     {
@@ -112,15 +115,23 @@ struct CostVisitor : AstVisitor
 
     Cost model(AstExpr* node)
     {
-        if (const Constant* c = constants.find(node))
-            return Cost(0, Cost::kLiteral);
+        if (FFlag::LuauCompileConstantRecordFix)
+        {
+            if (const Constant* constant = constants.find(node); constant && constant->type != Constant::Type_Unknown)
+                return Cost(0, Cost::kLiteral);
+        }
+        else
+        {
+            if (constants.contains(node))
+                return Cost(0, Cost::kLiteral);
+        }
 
         if (AstExprGroup* expr = node->as<AstExprGroup>())
         {
             return model(expr->expr);
         }
         else if (node->is<AstExprConstantNil>() || node->is<AstExprConstantBool>() || node->is<AstExprConstantNumber>() ||
-                 node->is<AstExprConstantString>() || node->is<AstExprConstantInteger>())
+                 node->is<AstExprConstantString>())
         {
             return Cost(0, Cost::kLiteral);
         }
@@ -158,6 +169,17 @@ struct CostVisitor : AstVisitor
                 cost += ac.model == 0 && !builtinShort ? Cost(1) : ac;
             }
 
+            if (FFlag::LuauCompileConstantModelIife)
+            {
+                // IIFE are force-inlined, so we need to include their cost into the caller
+                if (AstExprFunction* func = unwrapExprOfType<AstExprFunction>(expr->func))
+                {
+                    CostVisitor inner{builtins, constants};
+                    func->body->visit(&inner);
+                    cost += inner.result;
+                }
+            }
+
             return cost;
         }
         else if (AstExprIndexName* expr = node->as<AstExprIndexName>())
@@ -168,7 +190,7 @@ struct CostVisitor : AstVisitor
         {
             return model(expr->expr) + model(expr->index) + 1;
         }
-        else if (AstExprFunction* expr = node->as<AstExprFunction>())
+        else if (node->is<AstExprFunction>())
         {
             return 10; // high baseline cost due to allocation
         }
@@ -203,7 +225,13 @@ struct CostVisitor : AstVisitor
         }
         else if (AstExprIfElse* expr = node->as<AstExprIfElse>())
         {
-            return model(expr->condition) + model(expr->trueExpr) + model(expr->falseExpr) + 2;
+            Cost cond = model(expr->condition);
+
+            // propagate constant mask from condition to the local variable if it exists
+            if (expr->conditionLocal && cond.constant != 0)
+                vars[expr->conditionLocal] = cond.constant;
+
+            return cond + model(expr->trueExpr) + model(expr->falseExpr) + 2;
         }
         else if (AstExprInterpString* expr = node->as<AstExprInterpString>())
         {
@@ -285,6 +313,9 @@ struct CostVisitor : AstVisitor
     {
         Cost condition = model(node->condition);
 
+        if (node->conditionLocal && condition.constant != 0)
+            vars[node->conditionLocal] = condition.constant;
+
         loop(node->body, condition);
         return false;
     }
@@ -299,6 +330,14 @@ struct CostVisitor : AstVisitor
 
     bool visit(AstStatIf* node) override
     {
+        if (node->conditionLocal)
+        {
+            Cost arg = model(node->condition);
+
+            if (arg.constant != 0)
+                vars[node->conditionLocal] = arg.constant;
+        }
+
         if (isConstantFalse(constants, node->condition))
         {
             if (node->elsebody)
@@ -412,8 +451,8 @@ uint64_t modelCost(
     AstNode* root,
     AstLocal* const* vars,
     size_t varCount,
-    const DenseHashMap2<AstExprCall*, int>& builtins,
-    const DenseHashMap2<AstExpr*, Constant>& constants
+    const DenseHashMap<AstExprCall*, int>& builtins,
+    const DenseHashMap<AstExpr*, Constant>& constants
 )
 {
     CostVisitor visitor{builtins, constants};
@@ -427,8 +466,8 @@ uint64_t modelCost(
 
 uint64_t modelCost(AstNode* root, AstLocal* const* vars, size_t varCount)
 {
-    DenseHashMap2<AstExprCall*, int> builtins;
-    DenseHashMap2<AstExpr*, Constant> constants;
+    DenseHashMap<AstExprCall*, int> builtins;
+    DenseHashMap<AstExpr*, Constant> constants;
 
     return modelCost(root, vars, varCount, builtins, constants);
 }

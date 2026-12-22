@@ -1,0 +1,27 @@
+[flags-on]
+strict = '''
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,32): TypeError: Recursive type being used with different parameters.
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,21): TypeError: Duplicate type parameter 'A'
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,32): TypeError: Generic type 't0<A..., A...>' expects 2 type pack arguments, but only 1 is specified
+'''
+nonstrict = '''
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,21): TypeError: Duplicate type parameter 'A'
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,32): TypeError: Generic type 't0<A..., A...>' expects 2 type pack arguments, but only 1 is specified
+'''
+runtime = '''
+Warning: unrecognized flag 'LuauInfiniteTypeFinderSaturatesArguments'.
+'''
+
+[flags-off]
+strict = '''
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,32): TypeError: Recursive type being used with different parameters.
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,21): TypeError: Duplicate type parameter 'A'
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,32): TypeError: Generic type 't0<A..., A...>' expects 2 type pack arguments, but only 1 is specified
+'''
+nonstrict = '''
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,21): TypeError: Duplicate type parameter 'A'
+./analysis/fuzzer/fuzzer_recursive_alias_saturated_pack_argument.luau(2,32): TypeError: Generic type 't0<A..., A...>' expects 2 type pack arguments, but only 1 is specified
+'''
+runtime = '''
+Warning: unrecognized flag 'LuauInfiniteTypeFinderSaturatesArguments'.
+'''

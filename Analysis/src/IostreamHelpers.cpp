@@ -28,6 +28,22 @@ std::ostream& operator<<(std::ostream& stream, const AstName& name)
         return stream << "<empty>";
 }
 
+static std::ostream& operator<<(std::ostream& stream, InvalidClassExtension::Context ctx)
+{
+    switch (ctx)
+    {
+    case InvalidClassExtension::ClassIsNotOpen:
+        return stream << "ClassIsNotOpen";
+    case InvalidClassExtension::NotAClass:
+        return stream << "NotAClass";
+    case InvalidClassExtension::BaseIsClassInstance:
+        return stream << "BaseIsClassInstance";
+    default:
+        LUAU_ASSERT(0);
+        return stream << "???";
+    }
+}
+
 template<typename T>
 static void errorToString(std::ostream& stream, const T& err)
 {
@@ -145,8 +161,6 @@ static void errorToString(std::ostream& stream, const T& err)
 
         stream << "}";
     }
-    else if constexpr (std::is_same_v<T, CyclicModuleGraphTooLarge>)
-        stream << "CyclicModuleGraphTooLarge { moduleCount = " << err.moduleCount << " }";
     else if constexpr (std::is_same_v<T, CyclicModuleTopLevelAccess>)
         stream << "CyclicModuleTopLevelAccess { cyclicModuleName = " << err.cyclicModuleName << ", localName = " << err.localName
                << ", propName = " << err.propName << " }";
@@ -308,6 +322,46 @@ static void errorToString(std::ostream& stream, const T& err)
         stream << "UnappliedTypeFunction {}";
     else if constexpr (std::is_same_v<T, AmbiguousFunctionCall>)
         stream << "AmbiguousFunctionCall { " << toString(err.function) << ", " << toString(err.arguments) << " }";
+    else if constexpr (std::is_same_v<T, UninitializedFieldAccess>)
+        stream << "UninitializedFieldAccess { " << (err.fieldName ? *err.fieldName : "self") << " }";
+    else if constexpr (std::is_same_v<T, ConstructorsShouldNotReturnAnything>)
+        stream << "ConstructorsShouldNotReturnAnything {}";
+    else if constexpr (std::is_same_v<T, InvalidClassExtension>)
+        stream << "InvalidExtension { ctx = " << err.context << ", ty = " << toString(err.baseClass) << " }";
+    else if constexpr (std::is_same_v<T, IncompatibleClassMethodOverride>)
+        stream << "IncompatibleClassMethodOverride { method = " << err.method << ", className = " << err.className
+               << ", superName = " << err.superName << " }";
+    else if constexpr (std::is_same_v<T, IllegalClassPropertyOverride>)
+        stream << "IllegalClassPropertyOverride { property = " << err.property << ", className = " << err.className
+               << ", superName = " << err.superName << " }";
+    else if constexpr (std::is_same_v<T, MissingConstructor>)
+        stream << "MissingConstructor { className = " << err.className << ", superName = " << err.superName
+               << ", neededForPrivateProps = " << err.neededForPrivateProps << "}";
+    else if constexpr (std::is_same_v<T, NotIterable>)
+        stream << "NotIterable { " << toString(err.ty) << " }";
+    else if constexpr (std::is_same_v<T, IllegalPrivateAccess>)
+    {
+        stream << "IllegalPrivateAccess { className = " << err.className << ", propName = " << err.propName << ", reasoning = ";
+        switch (err.reasoning)
+        {
+        case IllegalPrivateAccess::Reasoning::UnknownProp:
+            stream << "UnknownProp";
+            break;
+        case IllegalPrivateAccess::Reasoning::NonMethodContext:
+            stream << "NonMethodContext";
+            break;
+        case IllegalPrivateAccess::Reasoning::NotAClass:
+            stream << "NotAClass";
+            break;
+        case IllegalPrivateAccess::Reasoning::UnknownPropOnClass:
+            stream << "UnknownPropOnClass";
+            break;
+        case IllegalPrivateAccess::Reasoning::UnknownPropOnInstance:
+            stream << "UnknownPropOnInstance";
+            break;
+        }
+        stream << "}";
+    }
     else
         static_assert(always_false_v<T>, "Non-exhaustive type switch");
 }
@@ -318,6 +372,8 @@ std::ostream& operator<<(std::ostream& stream, const CannotAssignToNever::Reason
     {
     case CannotAssignToNever::Reason::PropertyNarrowed:
         return stream << "PropertyNarrowed";
+    case Luau::CannotAssignToNever::Reason::IndexerNarrowed:
+        return stream << "IndexerNarrowed";
     default:
         return stream << "UnknownReason";
     }

@@ -333,7 +333,6 @@ TEST_CASE_FIXTURE(Fixture, "dont_unify_operands_if_one_of_the_operand_is_never_i
         end
     )");
 
-
     LUAU_REQUIRE_NO_ERRORS(result);
     if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("(nil, nil & ~nil) -> boolean", toString(requireType("ord")));

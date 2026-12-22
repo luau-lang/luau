@@ -2,6 +2,7 @@
 #include "Luau/Compiler.h"
 
 #include "Luau/Ast.h"
+#include "Luau/Bytecode.h"
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/Common.h"
 #include "Luau/Parser.h"
@@ -20,8 +21,10 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <limits>
 
 #include <math.h>
+#include <stdlib.h>
 
 LUAU_FASTINTVARIABLE(LuauCompileLoopUnrollThreshold, 25)
 LUAU_FASTINTVARIABLE(LuauCompileLoopUnrollThresholdMaxBoost, 300)
@@ -30,32 +33,26 @@ LUAU_FASTINTVARIABLE(LuauCompileInlineThreshold, 25)
 LUAU_FASTINTVARIABLE(LuauCompileInlineThresholdMaxBoost, 300)
 LUAU_FASTINTVARIABLE(LuauCompileInlineDepth, 5)
 
-LUAU_FASTFLAGVARIABLE(LuauCompileIifeInline)
 LUAU_FASTFLAG(LuauExportValueSyntax)
-LUAU_FASTFLAGVARIABLE(LuauCompileMoveElision)
-LUAU_FASTFLAG(LuauIntegerType2)
-LUAU_FASTFLAGVARIABLE(LuauCompileStringInterpTargetTop)
-LUAU_FASTFLAGVARIABLE(LuauCompileConcatTargetTop)
-LUAU_FASTFLAG(DebugLuauNoInline)
-LUAU_FASTFLAG(LuauEmitCallFeedback)
+LUAU_FASTFLAG(LuauNoInline)
 LUAU_FASTFLAGVARIABLE(LuauOptimizeExportTable)
-LUAU_FASTFLAG(LuauCompileFastpcall)
 LUAU_FASTFLAGVARIABLE(LuauExportedTypesParticipateInScc)
-LUAU_FLAGVERSION(LuauExportedTypesParticipateInScc, 2)
+LUAU_FLAGVERSION(LuauExportedTypesParticipateInScc, 3)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
+LUAU_FASTFLAGVARIABLE(LuauCompileRequireNoInline)
+LUAU_FASTFLAG(LuauCompileConstantRecordFix)
+LUAU_FASTFLAG(LuauCompileNoOverflows)
 
 namespace Luau
 {
 
 using namespace Luau::Compile;
 
-static const uint32_t kMaxRegisterCount = 255;
-static const uint32_t kMaxUpvalueCount = 200;
-static const uint32_t kMaxLocalCount = 200;
-static const uint32_t kMaxInstructionCount = 1'000'000'000;
-
-static const uint8_t kInvalidReg = 255;
-
 static const uint32_t kDefaultAllocPc = ~0u;
+static AstLocal* kInvalidUpvalue = nullptr;
+static const size_t kMaxClassNest = 256;
 
 void escapeAndAppend(std::string& buffer, const char* str, size_t len)
 {
@@ -166,18 +163,11 @@ struct Compiler
 
         if (v && v->written)
         {
-            if (FFlag::LuauCompileMoveElision)
-            {
-                Local& l = locals[local];
-                l.captured = true;
+            Local& l = locals[local];
+            l.captured = true;
 
-                if (l.allocated)
-                    regCaptured[l.reg] = true;
-            }
-            else
-            {
-                locals[local].captured = true;
-            }
+            if (l.allocated)
+                regCaptured[l.reg] = true;
         }
 
         upvals.push_back(local);
@@ -361,7 +351,7 @@ struct Compiler
 
             return getFunctionExpr(lv->init);
         }
-        else if (AstExprIndexName* expr = node->as<AstExprIndexName>())
+        else if (AstExprIndexName* expr = node->as<AstExprIndexName>(); expr && (FFlag::DebugLuauUserDefinedClasses ? !expr->privateAccess : true))
         {
             if (AstExpr* value = tryIndexConstantTable(expr))
                 return getFunctionExpr(value);
@@ -383,7 +373,7 @@ struct Compiler
         LUAU_ASSERT(currentFunction);
 
         AstExprFunction* locNode = currentFunction;
-        int8_t tableReg;
+        uint8_t tableReg;
 
         if (!exports.isEmpty())
         {
@@ -444,17 +434,28 @@ struct Compiler
         if (tableCid < 0)
             CompileError::raise(locNode->location, "Exceeded constant limit; simplify the code to compile");
 
-        uint32_t iid = BytecodeBuilder::getImportId(tableCid, freezeCid);
-        int32_t cid = bytecode.addImport(iid);
-
-        if (cid >= 0 && cid < 32768)
+        // Note: GETIMPORT encoding is limited to 10 bits per object id component
+        // otherwise we can fallback to getglobal
+        bool getGlobalFallback = true;
+        if (tableCid < 1024 && freezeCid < 1024)
         {
-            bytecode.emitAD(LOP_GETIMPORT, freezeReg, int16_t(cid));
-            bytecode.emitAux(iid);
+            uint32_t iid = BytecodeBuilder::getImportId(tableCid, freezeCid);
+            int32_t cid = bytecode.addImport(iid);
+            if (cid >= 0 && cid < 32768)
+            {
+                bytecode.emitAD(LOP_GETIMPORT, freezeReg, int16_t(cid));
+                bytecode.emitAux(iid);
+                getGlobalFallback = false;
+            }
         }
-        else
+
+        if (getGlobalFallback)
         {
-            CompileError::raise(locNode->location, "Exceeded constant limit; simplify the code to compile");
+            bytecode.emitABC(LOP_GETGLOBAL, freezeReg, 0, uint8_t(BytecodeBuilder::getStringHash(sref(tableName))));
+            bytecode.emitAux(tableCid);
+
+            bytecode.emitABC(LOP_GETTABLEKS, freezeReg, freezeReg, uint8_t(BytecodeBuilder::getStringHash(sref(freezeName))));
+            bytecode.emitAux(freezeCid);
         }
 
         bytecode.emitABC(LOP_MOVE, uint8_t(freezeReg + 1), tableReg, 0);
@@ -473,11 +474,21 @@ struct Compiler
 
         LUAU_ASSERT(!functions.contains(func));
         LUAU_ASSERT(regTop == 0 && stackSize == 0 && localStack.empty() && upvals.empty());
+        LUAU_ASSERT(activeLocals == 0);
+
         if (FFlag::LuauExportValueSyntax)
             currentFunction = func;
 
         if (FFlag::LuauExportValueSyntax && FFlag::LuauOptimizeExportTable && atTopLevel())
             buildExportTableShape();
+
+        // For methods with private access nested in N classes, the first N upvalues are the enclosing classes, so push dummy values back so that
+        // other upvalue indexes still agree for "normal" upvalues
+        if (FFlag::DebugLuauUserDefinedClasses)
+        {
+            if (std::vector<AstStatClass*>* classes = enclosingClasses.find(func))
+                upvals.insert(upvals.end(), classes->size(), kInvalidUpvalue);
+        }
 
         RegScope rs(this);
 
@@ -505,12 +516,12 @@ struct Compiler
         Location terminationLocation;
         currentFunction = func;
 
-        if (FFlag::DebugLuauUserDefinedClasses && atTopLevel())
-            preallocateHoistedClasses(stat);
-
         for (size_t i = 0; i < stat->body.size; ++i)
         {
             AstStat* bodyStat = stat->body.data[i];
+
+            popStatLocals(stat, bodyStat, 0u);
+
             compileStat(bodyStat);
 
             if (alwaysTerminates(bodyStat))
@@ -530,7 +541,7 @@ struct Compiler
             {
                 compileExportTable();
             }
-            else if (FFlag::LuauExportedTypesParticipateInScc && exports.hasTypeExports && !terminatesEarly && atTopLevel())
+            else if (FFlag::LuauExportedTypesParticipateInScc && exports.hasTypeExports && !exports.hasModuleReturn && atTopLevel())
             {
                 compileExportTable();
             }
@@ -555,10 +566,6 @@ struct Compiler
             }
         }
 
-        // constant folding may remove some upvalue refs from bytecode, so this puts them back
-        if (options.optimizationLevel >= 1 && options.debugLevel >= 2)
-            gatherConstUpvals(func);
-
         bytecode.setDebugFunctionLineDefined(func->location.begin.line + 1);
 
         if (options.debugLevel >= 1 && func->debugname.value)
@@ -566,8 +573,26 @@ struct Compiler
 
         if (options.debugLevel >= 2 && !upvals.empty())
         {
-            for (AstLocal* l : upvals)
-                bytecode.pushDebugUpval(sref(l->name));
+            if (FFlag::DebugLuauUserDefinedClasses)
+            {
+                std::vector<AstStatClass*>* classes = enclosingClasses.find(func);
+                for (size_t i = 0; i < upvals.size(); ++i)
+                {
+                    const AstLocal* l = upvals[i];
+                    if (l == kInvalidUpvalue)
+                    {
+                        LUAU_ASSERT(classes);
+                        bytecode.pushDebugUpval(sref((*classes)[i]->getName()));
+                    }
+                    else
+                        bytecode.pushDebugUpval(sref(l->name));
+                }
+            }
+            else
+            {
+                for (AstLocal* l : upvals)
+                    bytecode.pushDebugUpval(sref(l->name));
+            }
         }
 
         if (options.typeInfoLevel >= 1)
@@ -586,7 +611,11 @@ struct Compiler
         if (options.optimizationLevel >= 1)
             bytecode.foldJumps();
 
-        bytecode.expandJumps();
+        bool hasLongJumpError = false;
+        bytecode.expandJumps(hasLongJumpError);
+
+        if (hasLongJumpError)
+            CompileError::raise(func->location, "Exceeded jump distance limit; simplify the code to compile");
 
         popLocals(0);
 
@@ -607,12 +636,19 @@ struct Compiler
         if (FFlag::LuauExportValueSyntax && !exports.isEmpty() && func->functionDepth == 0)
             protoflags |= LPF_USES_EXPORT;
 
-        if (FFlag::LuauExportedTypesParticipateInScc && exports.hasTypeExports && !terminatesEarly && func->functionDepth == 0)
+        if (FFlag::LuauExportedTypesParticipateInScc && exports.hasTypeExports && !exports.hasModuleReturn && func->functionDepth == 0)
             protoflags |= LPF_USES_EXPORT;
 
         bool isInlinable = !hasMultiRet && !getfenvUsed && !setfenvUsed;
+        // Add to line above on flag removal.
+        if (FFlag::LuauCompileRequireNoInline && hasRequire)
+            isInlinable = false;
+
+        if (FFlag::LuauNoInline && func->hasAttribute(AstAttr::Type::NoInline))
+            isInlinable = false;
+
         uint64_t costModel = 0;
-        if (FFlag::LuauEmitCallFeedback && isInlinable && upvals.empty())
+        if (isInlinable && upvals.empty())
         {
             protoflags |= LPF_INLINABLE;
             costModel = modelCost(func->body, func->args.data, func->args.size, builtins, constants);
@@ -627,7 +663,7 @@ struct Compiler
         // record information for inlining
         if (options.optimizationLevel >= 2 && !func->vararg && !func->self && !getfenvUsed && !setfenvUsed)
         {
-            if (FFlag::DebugLuauNoInline && func->hasAttribute(AstAttr::Type::DebugNoinline))
+            if (FFlag::LuauNoInline && func->hasAttribute(AstAttr::Type::NoInline))
             {
                 f.canInline = false;
             }
@@ -644,17 +680,13 @@ struct Compiler
                 ReturnVisitor returnVisitor(this, func);
                 stat->visit(&returnVisitor);
                 f.returnsOne = returnVisitor.returnsOne;
+                f.returnKind = returnVisitor.returnKind;
+                f.returnLocal = returnVisitor.returnLocal;
 
-                if (FFlag::LuauCompileMoveElision)
+                if (f.returnLocal)
                 {
-                    f.returnKind = returnVisitor.returnKind;
-                    f.returnLocal = returnVisitor.returnLocal;
-
-                    if (f.returnLocal)
-                    {
-                        if (Local* lc = locals.find(f.returnLocal); lc && lc->captured)
-                            f.returnLocalCaptured = true;
-                    }
+                    if (Local* lc = locals.find(f.returnLocal); lc && lc->captured)
+                        f.returnLocalCaptured = true;
                 }
             }
         }
@@ -662,10 +694,13 @@ struct Compiler
         upvals.clear(); // note: instead of std::move above, we copy & clear to preserve capacity for future pushes
         stackSize = 0;
 
+        freeLocalRegs.clear();
+
         argCount = 0;
 
         hasLoops = false;
         hasMultiRet = false;
+        hasRequire = false;
         currentFunction = nullptr;
 
         return fid;
@@ -855,16 +890,9 @@ struct Compiler
             {
                 args[i] = uint8_t(regs + 1 + i);
 
-                if (FFlag::LuauCompileMoveElision)
-                {
-                    // We temporarily swap out regTop to have targetTop work correctly here, see compileExprTempTop for info
-                    RegScope rs(this, args[i] + 1);
-                    args[i] = compileExprAutoTemp(expr->args.data[i], uint8_t(args[i]));
-                }
-                else
-                {
-                    compileExprTempTop(expr->args.data[i], uint8_t(args[i]));
-                }
+                // We temporarily swap out regTop to have targetTop work correctly here, see compileExprTempTop for info
+                RegScope rs(this, args[i] + 1);
+                args[i] = compileExprAutoTemp(expr->args.data[i], uint8_t(args[i]));
             }
         }
 
@@ -950,6 +978,21 @@ struct Compiler
                 return false;
             }
 
+        // The inlined body resolves private fields against the callee's enclosing classes but reads class objects from the caller's class
+        // upvalues, which only agree when the callee's classes are a prefix of the caller's. Lexical scoping guarantees this for local functions.
+        if (FFlag::DebugLuauUserDefinedClasses)
+        {
+            if (std::vector<AstStatClass*>* calleeClasses = enclosingClasses.find(func))
+            {
+                if (currClasses == nullptr || calleeClasses->size() > currClasses->size() ||
+                    !std::equal(calleeClasses->begin(), calleeClasses->end(), currClasses->begin()))
+                {
+                    bytecode.addDebugRemark("inlining failed: mismatched enclosing classes");
+                    return false;
+                }
+            }
+        }
+
         // we can't inline multret functions because the caller expects L->top to be adjusted:
         // - inlined return compiles to a JUMP, and we don't have an instruction that adjusts L->top arbitrarily
         // - even if we did, right now all L->top adjustments are immediately consumed by the next instruction, and for now we want to preserve that
@@ -994,24 +1037,12 @@ struct Compiler
         int inlineProfit = (inlinedCost == 0) ? thresholdMaxBoost : std::min(thresholdMaxBoost, 100 * baselineCost / inlinedCost);
 
         int threshold = thresholdBase * inlineProfit / 100;
+        bool isIife = unwrapExprOfType<AstExprFunction>(expr->func) != nullptr;
 
-        if (FFlag::LuauCompileIifeInline)
+        if (inlinedCost > threshold && !isIife)
         {
-            bool isIife = unwrapExprOfType<AstExprFunction>(expr->func) != nullptr;
-
-            if (inlinedCost > threshold && !isIife)
-            {
-                bytecode.addDebugRemark("inlining failed: too expensive (cost %d, profit %.2fx)", inlinedCost, double(inlineProfit) / 100);
-                return false;
-            }
-        }
-        else
-        {
-            if (inlinedCost > threshold)
-            {
-                bytecode.addDebugRemark("inlining failed: too expensive (cost %d, profit %.2fx)", inlinedCost, double(inlineProfit) / 100);
-                return false;
-            }
+            bytecode.addDebugRemark("inlining failed: too expensive (cost %d, profit %.2fx)", inlinedCost, double(inlineProfit) / 100);
+            return false;
         }
 
         bytecode.addDebugRemark(
@@ -1044,8 +1075,14 @@ struct Compiler
         }
 
         // fold constant values updated above into expressions in the function body, recording changes for undo
-        exprChanges.clear();
-        localChanges.clear();
+        size_t exprChangeSize = exprChanges.size();
+        size_t localChangesSize = localChanges.size();
+
+        if (!FFlag::LuauCompileConstantRecordFix)
+        {
+            exprChanges.clear();
+            localChanges.clear();
+        }
 
         foldConstants(
             constants,
@@ -1072,8 +1109,8 @@ struct Compiler
                 var->type = Constant::Type_Unknown;
         }
 
-        Compile::undoChanges(constants, exprChanges);
-        Compile::undoChanges(locstants, localChanges);
+        Compile::undoChanges(constants, exprChanges, exprChangeSize);
+        Compile::undoChanges(locstants, localChanges, localChangesSize);
 
         return cost;
     }
@@ -1099,11 +1136,15 @@ struct Compiler
         bool used = false;
     };
 
-    bool isRegisterUsedInCallArguments(AstExprCall* expr, size_t startArg, uint8_t reg)
+    bool isRegisterUsedInCallArguments(AstExprCall* expr, AstExpr* arg, size_t startArg, uint8_t reg)
     {
         FindRegisterUseByLocal visitor(this, reg);
 
-        for (size_t i = startArg; i < expr->args.size && !visitor.used; ++i)
+        // Allow direct use of the target register in the current argument
+        if (arg && getExprLocalReg(arg) != reg)
+            expr->args.data[startArg]->visit(&visitor);
+
+        for (size_t i = startArg + 1; i < expr->args.size && !visitor.used; ++i)
             expr->args.data[i]->visit(&visitor);
 
         return visitor.used;
@@ -1111,15 +1152,27 @@ struct Compiler
 
     void compileInlinedCall(AstExprCall* expr, AstExprFunction* func, uint8_t target, uint8_t targetCount)
     {
-        Function* fi = FFlag::LuauCompileMoveElision ? functions.find(func) : nullptr;
+        Function* fi = functions.find(func);
+
+        RegScope rs(this);
+
+        uint8_t originalTarget = target;
+
+        // If some target register is captured, inlined code might write to it before its last use
+        for (size_t i = 0; i < targetCount; i++)
+        {
+            if (regCaptured[target + i])
+            {
+                target = allocReg(expr, unsigned(targetCount));
+                break;
+            }
+        }
 
         // We try to write result directly to the target register when possible, but there are a few blockers
         // - function captures a reference to the local that is being returned and might close it
         // - there might not be a target register (return value is unused)
         // - target register is captured and might be read before inlined function completes
-        bool noTargetMoveElision = FFlag::LuauCompileMoveElision && (fi->returnLocalCaptured || targetCount == 0 || regCaptured[target]);
-
-        RegScope rs(this);
+        bool noTargetMoveElision = fi->returnLocalCaptured || targetCount == 0 || regCaptured[target];
 
         size_t oldLocals = localStack.size();
 
@@ -1132,8 +1185,7 @@ struct Compiler
         {
             AstLocal* var = func->args.data[i];
             AstExpr* arg = i < expr->args.size ? expr->args.data[i] : nullptr;
-            bool canUseParameterTarget =
-                FFlag::LuauCompileMoveElision && fi->returnKind == ReturnKind::Parameter && fi->returnLocal == var && !noTargetMoveElision;
+            bool canUseParameterTarget = fi->returnKind == ReturnKind::Parameter && fi->returnLocal == var && !noTargetMoveElision;
 
             if (i + 1 == expr->args.size && func->args.size > expr->args.size && isExprMultRet(arg))
             {
@@ -1157,7 +1209,7 @@ struct Compiler
             }
             else if (Variable* vv = variables.find(var); vv && vv->written)
             {
-                if (canUseParameterTarget && !isRegisterUsedInCallArguments(expr, i + 1, target))
+                if (canUseParameterTarget && !isRegisterUsedInCallArguments(expr, arg, i, target))
                 {
                     if (arg)
                         compileExprTemp(arg, target);
@@ -1200,7 +1252,7 @@ struct Compiler
                 {
                     args.push_back({var, uint8_t(reg), {Constant::Type_Unknown}, kDefaultAllocPc, lv ? lv->init : nullptr});
                 }
-                else if (canUseParameterTarget && !isRegisterUsedInCallArguments(expr, i + 1, target))
+                else if (canUseParameterTarget && !isRegisterUsedInCallArguments(expr, arg, i, target))
                 {
                     compileExprTemp(arg, target);
 
@@ -1211,10 +1263,7 @@ struct Compiler
                     uint8_t temp = allocReg(arg, 1u);
                     uint32_t allocpc = bytecode.getDebugPC();
 
-                    if (FFlag::LuauCompileMoveElision)
-                        temp = compileExprAutoTemp(arg, temp, target);
-                    else
-                        compileExprTemp(arg, temp);
+                    temp = compileExprAutoTemp(arg, temp, target);
 
                     args.push_back({var, temp, {Constant::Type_Unknown}, allocpc, arg});
                 }
@@ -1245,8 +1294,7 @@ struct Compiler
             }
         }
 
-        AstLocal* resultLocal =
-            FFlag::LuauCompileMoveElision && fi->returnKind == ReturnKind::Local && !noTargetMoveElision ? fi->returnLocal : nullptr;
+        AstLocal* resultLocal = fi->returnKind == ReturnKind::Local && !noTargetMoveElision ? fi->returnLocal : nullptr;
 
         // the inline frame will be used to compile return statements as well as to reject recursive inlining attempts
         inlineFrames.push_back({func, oldLocals, target, targetCount, resultLocal});
@@ -1272,8 +1320,14 @@ struct Compiler
         }
 
         // fold constant values updated above into expressions in the function body, recording changes for undo
-        exprChanges.clear();
-        localChanges.clear();
+        size_t exprChangeSize = exprChanges.size();
+        size_t localChangesSize = localChanges.size();
+
+        if (!FFlag::LuauCompileConstantRecordFix)
+        {
+            exprChanges.clear();
+            localChanges.clear();
+        }
 
         foldConstants(
             constants,
@@ -1292,9 +1346,19 @@ struct Compiler
 
         bool terminatesEarly = false;
 
+        std::vector<AstStatClass*>* callerClasses = currClasses;
+        if (FFlag::DebugLuauUserDefinedClasses)
+        {
+            if (std::vector<AstStatClass*>* calleeClasses = enclosingClasses.find(func))
+                currClasses = calleeClasses;
+        }
+
         for (size_t i = 0; i < func->body->body.size; ++i)
         {
             AstStat* stat = func->body->body.data[i];
+
+            popStatLocals(func->body, stat, oldLocals);
+
             compileStat(stat);
 
             if (alwaysTerminates(stat))
@@ -1312,6 +1376,8 @@ struct Compiler
             }
         }
 
+        currClasses = callerClasses;
+
         // for the fallthrough path we need to ensure we clear out target registers
         if (!terminatesEarly)
         {
@@ -1327,6 +1393,12 @@ struct Compiler
         patchJumps(expr, inlineFrames.back().returnJumps, returnLabel);
 
         inlineFrames.pop_back();
+
+        if (target != originalTarget)
+        {
+            for (size_t i = 0; i < targetCount; ++i)
+                bytecode.emitABC(LOP_MOVE, uint8_t(originalTarget + i), uint8_t(target + i), 0);
+        }
 
         // clean up constant state for future inlining attempts
         for (size_t i = 0; i < func->args.size; ++i)
@@ -1348,8 +1420,8 @@ struct Compiler
             inlineBuiltinsBackup.clear();
         }
 
-        Compile::undoChanges(constants, exprChanges);
-        Compile::undoChanges(locstants, localChanges);
+        Compile::undoChanges(constants, exprChanges, exprChangeSize);
+        Compile::undoChanges(locstants, localChanges, localChangesSize);
     }
 
     void compileExprCall(AstExprCall* expr, uint8_t target, uint8_t targetCount, bool targetTop = false, bool multRet = false)
@@ -1358,6 +1430,12 @@ struct Compiler
         LUAU_ASSERT(!targetTop || unsigned(target + targetCount) == regTop);
 
         setDebugLine(expr); // normally compileExpr sets up line info, but compileExprCall can be called directly
+
+        if (FFlag::LuauCompileRequireNoInline && !expr->self)
+        {
+            if (AstExprGlobal* g = expr->func->as<AstExprGlobal>(); g && g->name == "require")
+                hasRequire = true;
+        }
 
         // try inlining the function
         if (options.optimizationLevel >= 2 && !expr->self)
@@ -1437,7 +1515,8 @@ struct Compiler
             int fi = fc.type == Constant::Type_Number ? int(fc.valueNumber) : -1;
             int wi = wc.type == Constant::Type_Number ? int(wc.valueNumber) : -1;
 
-            if (fi >= 0 && wi > 0 && fi + wi <= 32)
+            // Cast to unsigned to avoid a signed integer overflow
+            if (fi >= 0 && wi > 0 && (FFlag::LuauCompileNoOverflows ? unsigned(fi) + wi <= 32 : fi + wi <= 32))
             {
                 int fwp = fi | ((wi - 1) << 5);
                 int32_t cid = bytecode.addConstantNumber(fwp);
@@ -1482,7 +1561,7 @@ struct Compiler
 
         // Optimization: pcall/xpcall functions have a special fastcall instruction
         int fastPcallId = -1;
-        if (FFlag::LuauCompileFastpcall && options.optimizationLevel >= 1 && !expr->self)
+        if (options.optimizationLevel >= 1 && !expr->self)
         {
             if (AstExprGlobal* g = expr->func->as<AstExprGlobal>(); g && canImport(g))
             {
@@ -1513,18 +1592,35 @@ struct Compiler
                 compileExprTempTop(fi->expr, selfreg);
             }
         }
-        else if (bfid < 0 && (!FFlag::LuauCompileFastpcall || fastPcallId < 0))
+        else if (bfid < 0 && fastPcallId < 0)
         {
             compileExprTempTop(expr->func, regs);
         }
 
         bool multCall = false;
+        bool constructCall = false;
 
-        for (size_t i = 0; i < expr->args.size; ++i)
-            if (i + 1 == expr->args.size)
-                multCall = compileExprTempMultRet(expr->args.data[i], uint8_t(regs + 1 + expr->self + i));
-            else
-                compileExprTempTop(expr->args.data[i], uint8_t(regs + 1 + expr->self + i));
+        if (FFlag::DebugLuauUserDefinedClasses && !expr->self && expr->tableCall && bfid < 0 && fastPcallId < 0)
+        {
+            LUAU_ASSERT(expr->args.size == 1);
+            LUAU_ASSERT(expr->args.data[0]->is<AstExprTable>());
+
+            uint8_t arg = regs + 1;
+
+            RegScope rs(this, arg + 1);
+            compileExprTable(expr->args.data[0]->as<AstExprTable>(), arg, true, regs);
+            constructCall = true;
+        }
+        else
+        {
+            for (size_t i = 0; i < expr->args.size; ++i)
+            {
+                if (i + 1 == expr->args.size)
+                    multCall = compileExprTempMultRet(expr->args.data[i], uint8_t(regs + 1 + expr->self + i));
+                else
+                    compileExprTempTop(expr->args.data[i], uint8_t(regs + 1 + expr->self + i));
+            }
+        }
 
         setDebugLineEnd(expr->func);
 
@@ -1535,21 +1631,26 @@ struct Compiler
 
             setDebugLine(fi->indexLocation);
 
-            BytecodeBuilder::StringRef iname = sref(fi->index);
-            int32_t cid = bytecode.addConstantString(iname);
-            if (cid < 0)
-                CompileError::raise(fi->location, "Exceeded constant limit; simplify the code to compile");
+            if (FFlag::DebugLuauUserDefinedClasses && fi->privateAccess)
+                compilePrivateFieldAccess(fi, regs, selfreg, true);
+            else
+            {
+                BytecodeBuilder::StringRef iname = sref(fi->index);
+                int32_t cid = bytecode.addConstantString(iname);
+                if (cid < 0)
+                    CompileError::raise(fi->location, "Exceeded constant limit; simplify the code to compile");
 
-            bytecode.emitABC(LOP_NAMECALL, regs, selfreg, uint8_t(BytecodeBuilder::getStringHash(iname)));
-            bytecode.emitAux(cid);
+                bytecode.emitABC(LOP_NAMECALL, regs, selfreg, uint8_t(BytecodeBuilder::getStringHash(iname)));
+                bytecode.emitAux(cid);
 
-            hintTemporaryExprRegType(fi->expr, selfreg, LBC_TYPE_TABLE, /* instLength */ 2);
+                hintTemporaryExprRegType(fi->expr, selfreg, LBC_TYPE_TABLE, /* instLength */ 2);
+            }
         }
-        else if (bfid >= 0 || (FFlag::LuauCompileFastpcall && fastPcallId >= 0))
+        else if (bfid >= 0 || fastPcallId >= 0)
         {
             size_t fastcallLabel = bytecode.emitLabel();
 
-            if (FFlag::LuauCompileFastpcall && fastPcallId >= 0)
+            if (fastPcallId >= 0)
             {
                 uint8_t explicitArgs = uint8_t(expr->args.size - (multCall ? 1 : 0));
                 bytecode.emitABC(LOP_FASTPCALL, uint8_t(fastPcallId), explicitArgs, 0);
@@ -1571,18 +1672,34 @@ struct Compiler
                 CompileError::raise(expr->func->location, "Exceeded jump distance limit; simplify the code to compile");
         }
 
+        size_t jumpLabel = bytecode.emitLabel();
+
+        if (constructCall)
+        {
+            LUAU_ASSERT(!expr->self);
+            bytecode.emitABC(LOP_FINCONSTRUCT, regs + 1, 0, 0);
+        }
+
+        size_t callLabel = bytecode.emitLabel();
+
         // Without deoptimization we cannot break VARARG sequences.
         // So VARARG producer or consumer cannot be inlined, because it creates a diamond(with slow path).
         bool canInline = currentFunction->functionDepth != 0 && !multCall && !multRet;
-        if (FFlag::LuauEmitCallFeedback && (bfid < 0 && (!FFlag::LuauCompileFastpcall || fastPcallId < 0)) && canInline)
+        if ((bfid < 0 && fastPcallId < 0) && canInline && !constructCall)
         {
-            uint32_t fbSlot = bytecode.addFbSlot(LuauFeedbackType::LFT_CALLTARGET);
+            uint32_t fbSlot = bytecode.addCallTargetSlot(uint32_t(bytecode.getInstructionCount()));
             bytecode.emitABC(LOP_CALLFB, regs, multCall ? 0 : uint8_t(expr->self + expr->args.size + 1), multRet ? 0 : uint8_t(targetCount + 1));
             bytecode.emitAux(fbSlot);
         }
         else
         {
             bytecode.emitABC(LOP_CALL, regs, multCall ? 0 : uint8_t(expr->self + expr->args.size + 1), multRet ? 0 : uint8_t(targetCount + 1));
+        }
+
+        if (constructCall)
+        {
+            if (!bytecode.patchSkipC(jumpLabel, callLabel))
+                CompileError::raise(expr->location, "Exceeded jump distance limit; simplify the code to compile");
         }
 
         // if we didn't output results directly to target, we need to move them
@@ -1597,6 +1714,10 @@ struct Compiler
     {
         const Function* f = functions.find(func);
         if (!f)
+            return false;
+
+        // Functions with private field accesses capture classes by value so they can't share closures
+        if (FFlag::DebugLuauUserDefinedClasses && enclosingClasses.contains(func))
             return false;
 
         for (AstLocal* uv : f->upvals)
@@ -1628,7 +1749,7 @@ struct Compiler
         return true;
     }
 
-    void compileExprFunction(AstExprFunction* expr, uint8_t target)
+    void compileExprFunction(AstExprFunction* expr, uint8_t target, uint8_t classReg = kInvalidReg)
     {
         RegScope rs(this);
 
@@ -1646,35 +1767,95 @@ struct Compiler
         captures.clear();
         captures.reserve(f->upvals.size());
 
-        for (AstLocal* uv : f->upvals)
+        if (FFlag::DebugLuauUserDefinedClasses)
         {
-            LUAU_ASSERT(uv->functionDepth < expr->functionDepth);
-
-            if (int reg = getLocalReg(uv); reg >= 0)
+            size_t i = 0;
+            if (std::vector<AstStatClass*>* classes = enclosingClasses.find(expr))
             {
-                // note: we can't check if uv is an upvalue in the current frame because inlining can migrate from upvalues to locals
-                Variable* ul = variables.find(uv);
-                bool immutable = !ul || !ul->written;
+                i = classes->size();
 
-                captures.push_back({immutable ? LCT_VAL : LCT_REF, uint8_t(reg)});
+                // Each class is always stored at the same upvalue index
+                for (size_t j = 0; j < classes->size() - 1; ++j)
+                    captures.push_back({LCT_UPVAL, static_cast<uint8_t>(j)});
+
+                // If we're directly compiling a method, then the class defining it is in a register specified by classReg
+                captures.push_back(
+                    classReg != kInvalidReg ? Capture{LCT_VAL, classReg} : Capture{LCT_UPVAL, static_cast<uint8_t>(classes->size() - 1)}
+                );
             }
-            else if (const Constant* uc = locstants.find(uv); uc && uc->type != Constant::Type_Unknown)
-            {
-                // inlining can result in an upvalue capture of a constant, in which case we can't capture without a temporary register
-                uint8_t reg = allocReg(expr, 1u);
-                compileExprConstant(expr, uc, reg);
 
-                captures.push_back({LCT_VAL, reg});
+            for (; i < f->upvals.size(); ++i)
+            {
+                AstLocal* uv = f->upvals[i];
+                LUAU_ASSERT(uv->functionDepth < expr->functionDepth);
+
+                if (int reg = getLocalReg(uv); reg >= 0)
+                {
+                    // note: we can't check if uv is an upvalue in the current frame because inlining can migrate from upvalues to locals
+                    Variable* ul = variables.find(uv);
+                    bool immutable = !ul || !ul->written;
+
+                    captures.push_back({immutable ? LCT_VAL : LCT_REF, uint8_t(reg)});
+                }
+                else if (const Constant* uc = locstants.find(uv); uc && uc->type != Constant::Type_Unknown)
+                {
+                    // inlining can result in an upvalue capture of a constant, in which case we can't capture without a temporary register
+                    uint8_t reg = allocReg(expr, 1u);
+                    compileExprConstant(expr, uc, reg);
+
+                    captures.push_back({LCT_VAL, reg});
+                }
+                else
+                {
+                    LUAU_ASSERT(uv->functionDepth < expr->functionDepth - 1);
+
+                    // get upvalue from parent frame
+                    // note: this will add uv to the current upvalue list if necessary
+                    uint8_t uid = getUpval(uv);
+
+                    captures.push_back({LCT_UPVAL, uid});
+                }
             }
-            else
+
+            if (captures.size() >= kMaxUpvalueCount)
             {
-                LUAU_ASSERT(uv->functionDepth < expr->functionDepth - 1);
+                CompileError::raise(
+                    expr->location, "Out of upvalue registers when trying to allocate %s: exceeded limit %d", expr->debugname.value, kMaxUpvalueCount
+                );
+            }
+        }
+        else
+        {
+            for (AstLocal* uv : f->upvals)
+            {
+                LUAU_ASSERT(uv->functionDepth < expr->functionDepth);
 
-                // get upvalue from parent frame
-                // note: this will add uv to the current upvalue list if necessary
-                uint8_t uid = getUpval(uv);
+                if (int reg = getLocalReg(uv); reg >= 0)
+                {
+                    // note: we can't check if uv is an upvalue in the current frame because inlining can migrate from upvalues to locals
+                    Variable* ul = variables.find(uv);
+                    bool immutable = !ul || !ul->written;
 
-                captures.push_back({LCT_UPVAL, uid});
+                    captures.push_back({immutable ? LCT_VAL : LCT_REF, uint8_t(reg)});
+                }
+                else if (const Constant* uc = locstants.find(uv); uc && uc->type != Constant::Type_Unknown)
+                {
+                    // inlining can result in an upvalue capture of a constant, in which case we can't capture without a temporary register
+                    uint8_t reg = allocReg(expr, 1u);
+                    compileExprConstant(expr, uc, reg);
+
+                    captures.push_back({LCT_VAL, reg});
+                }
+                else
+                {
+                    LUAU_ASSERT(uv->functionDepth < expr->functionDepth - 1);
+
+                    // get upvalue from parent frame
+                    // note: this will add uv to the current upvalue list if necessary
+                    uint8_t uid = getUpval(uv);
+
+                    captures.push_back({LCT_UPVAL, uid});
+                }
             }
         }
 
@@ -1705,7 +1886,7 @@ struct Compiler
         }
     }
 
-    void compileClassDeclaration(AstStatClass* decl)
+    void compileClassObject(AstStatClass* decl, uint8_t dest)
     {
         LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
 
@@ -1717,20 +1898,6 @@ struct Compiler
         //  end
         //
         // ... properties and methods need to share a namespace.
-
-        AstLocal** classLocal = classLocals.find(decl->name->name);
-        LUAU_ASSERT(classLocal);
-        int destReg = getLocalReg(*classLocal);
-        LUAU_ASSERT(destReg >= 0);
-        uint8_t dest = uint8_t(destReg);
-
-        if (FFlag::LuauExportValueSyntax && decl->exported)
-        {
-            // we want to eagerly insert into the exported classes map, as the class may be referenced by one of its methods
-            ensureExportTable(decl);
-            exports.exportedClasses[decl->name] = dest;
-        }
-
         RegScope _(this);
 
         // The bottom bit of the C slot indicates whether the class is open.
@@ -1753,17 +1920,15 @@ struct Compiler
         else // The range of valid registers is 0-254, so we use 0xFF (255) to indicate the absence of a superclass.
             bytecode.emitABC(LOP_NEWCLASS, dest, kInvalidReg, instrCVal);
 
-        // We want to load the class constant up front, but in order to load
-        // the class constant we need to build it first. To avoid a second
-        // pass, we start by emitting the LOADKX bytecode and a dummy
-        // constant (0xDEADBEEF), which we will patch later once we
-        // have added the class constant to the constant table.
+        // We want to load the class constant up front, but in order to load the class constant we need to build it first. To avoid a second pass, we
+        // start by emitting the NEWCLASS bytecode and a dummy constant (0xDEADBEEF), which we will patch later once we have added the class constant
+        // to the constant table.
         size_t auxOffset = bytecode.emitLabel();
         bytecode.emitAux(0xDEADBEEF);
 
         BytecodeBuilder::ClassShape shape;
-        shape.className = bytecode.addConstantString(sref(decl->name->name));
-        checkConstant(shape.className, decl->name->location);
+        shape.className = bytecode.addConstantString(sref(decl->getName()));
+        checkConstant(shape.className, decl->getNameLocation());
 
         // We use this as temporary storage while we make all of the closures
         // associated with this particular class. Another option would be to
@@ -1779,10 +1944,19 @@ struct Compiler
                 overloaded{
                     [&](const AstClassProperty& prop)
                     {
-                        // Properties we only need to store the name, for now.
-                        int propNameCid = bytecode.addConstantString(sref(prop.name));
-                        checkConstant(propNameCid, prop.nameLocation);
-                        shape.propertyNames.emplace_back(propNameCid);
+                        switch (prop.access)
+                        {
+                        case AstClassAccess::Public:
+                        {
+                            int propNameCid = bytecode.addConstantString(sref(prop.name));
+                            checkConstant(propNameCid, prop.nameLocation);
+                            shape.propertyNames.emplace_back(propNameCid);
+                        }
+                        break;
+                        case AstClassAccess::Private:
+                            shape.numPrivateInstanceProps++;
+                            break;
+                        }
                     },
                     [&](const AstClassMethod& method)
                     {
@@ -1795,30 +1969,41 @@ struct Compiler
                         // a free floating function, but instead of assigning it to
                         // a local or a global, we use `NEWCLASSMEMBER` to add it to
                         // our class definition.
-                        compileExprFunction(method.function, temp);
-                        int methodNameCid = bytecode.addConstantString(sref(method.functionName));
-                        checkConstant(methodNameCid, method.function->location);
-                        shape.methodNames.emplace_back(methodNameCid);
-                        bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, 0, temp);
-                        bytecode.emitAux(methodNameCid);
+                        compileExprFunction(method.function, temp, dest);
+                        switch (method.access)
+                        {
+                        case AstClassAccess::Public:
+                        {
+                            int methodNameCid = bytecode.addConstantString(sref(method.functionName));
+                            checkConstant(methodNameCid, method.function->location);
+                            shape.methodNames.emplace_back(methodNameCid);
+                            bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LuauClassMemberVisibility::LCMV_PUBLIC, temp);
+                            bytecode.emitAux(methodNameCid);
+                        }
+                        break;
+                        case AstClassAccess::Private:
+                            bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LuauClassMemberVisibility::LCMV_PRIVATE, temp);
+                            bytecode.emitAux(static_cast<uint32_t>(shape.numPrivateStaticProps++));
+                            break;
+                        }
 
                         if (method.functionName == "__init")
+                        {
+                            // Private constructors are not yet supported
+                            LUAU_ASSERT(method.access == AstClassAccess::Public);
                             hasExplicitConstructor = true;
+                        }
                     }
                 },
                 member
             );
         }
 
-        // All classes have `new` and `__init` methods.
-        int newCid = bytecode.addConstantString(sref(names.getOrAdd("new")));
-        checkConstant(newCid, decl->location);
-        shape.methodNames.emplace_back(newCid);
-
+        // All classes have `__init` methods.
         if (!hasExplicitConstructor)
         {
             int initCid = bytecode.addConstantString(sref(names.getOrAdd("__init")));
-            checkConstant(newCid, decl->location);
+            checkConstant(initCid, decl->location);
             shape.methodNames.emplace_back(initCid);
         }
 
@@ -1827,6 +2012,62 @@ struct Compiler
         int32_t classConst = bytecode.addClassShape(std::move(shape));
         checkConstant(classConst, decl->location);
         bytecode.patchAux(auxOffset, classConst);
+    }
+
+    void compileClassDeclaration(AstStatClass* decl)
+    {
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+        // Optimization: if possible, compile class directly into target local register
+        if (decl->declModifier == AstStatClass::DeclModifier::None)
+        {
+            if (int reg = getExprLocalReg(decl->exprName); reg >= 0 && (decl->super == nullptr || reg != getExprLocalReg(decl->super)))
+            {
+                compileClassObject(decl, uint8_t(reg));
+                return;
+            }
+        }
+
+
+        switch (decl->declModifier)
+        {
+        case AstStatClass::DeclModifier::None:
+        {
+            RegScope rs(this);
+            uint8_t reg = allocReg(decl, 1u);
+            compileClassObject(decl, reg);
+
+            LValue var = compileLValue(decl->exprName, rs);
+            compileAssign(var, reg, decl->exprName);
+        }
+        break;
+
+        case AstStatClass::DeclModifier::Export:
+        {
+            LUAU_ASSERT(FFlag::LuauExportValueSyntax);
+            uint8_t reg = allocReg(decl, 1u);
+            pushLocal(decl->localName, reg, kDefaultAllocPc);
+            checkExportedLocal(decl->localName, decl->location);
+            // we eagerly insert into the exported classes map, as the class may be referenced by one of its methods
+            ensureExportTable(decl);
+            exports.exportedClasses[decl->localName] = reg;
+            compileClassObject(decl, reg);
+        }
+            break;
+
+        case AstStatClass::DeclModifier::Local:
+        case AstStatClass::DeclModifier::Const:
+        {
+            uint8_t reg = allocReg(decl, 1u);
+            pushLocal(decl->localName, reg, kDefaultAllocPc);
+            compileClassObject(decl, reg);
+        }
+            break;
+
+        default:
+            LUAU_ASSERT(!"Unexpected class declaration modifier");
+            break;
+        }
     }
 
     LuauOpcode getUnaryOp(AstExprUnary::Op op)
@@ -1927,13 +2168,6 @@ struct Compiler
         return (cv != nullptr) && (cv->type == Constant::Type_Vectorf || cv->type == Constant::Type_Vectord);
     }
 
-    bool isConstantInteger(AstExpr* node)
-    {
-        const Constant* cv = constants.find(node);
-
-        return cv && cv->type == Constant::Type_Integer;
-    }
-
     Constant getConstant(AstExpr* node)
     {
         const Constant* cv = constants.find(node);
@@ -1957,8 +2191,8 @@ struct Compiler
                 std::swap(left, right);
         }
 
-        // disable fast path for vectors and integers because supporting it would require a new opcode
-        if (operandIsConstant && (isConstantVector(right) || (FFlag::LuauIntegerType2 && isConstantInteger(right))))
+        // disable fast path for vectors because supporting it would require a new opcode
+        if (operandIsConstant && isConstantVector(right))
             operandIsConstant = false;
 
         uint8_t rl = compileExprAuto(left, rs);
@@ -2068,10 +2302,6 @@ struct Compiler
 
         case Constant::Type_Number:
             cid = bytecode.addConstantNumber(c->valueNumber);
-            break;
-
-        case Constant::Type_Integer:
-            cid = bytecode.addConstantInteger(c->valueInteger64);
             break;
 
         case Constant::Type_Vectorf:
@@ -2314,18 +2544,6 @@ struct Compiler
     {
         RegScope rs(this);
 
-        // Special case for integer constants, like -1000000000i
-        AstExprConstantInteger* cint = expr->expr->as<AstExprConstantInteger>();
-        if (FFlag::LuauIntegerType2 && (expr->op == AstExprUnary::Op::Minus) && (cint != nullptr))
-        {
-            int32_t cid = bytecode.addConstantInteger((int64_t)(~(uint64_t)cint->value + 1));
-            if (cid < 0)
-                CompileError::raise(expr->location, "Exceeded constant limit; simplify the code to compile");
-
-            emitLoadK(target, cid);
-            return;
-        }
-
         uint8_t re = compileExprAuto(expr->expr, rs);
 
         bytecode.emitABC(getUnaryOp(expr->op), target, re, 0);
@@ -2430,10 +2648,7 @@ struct Compiler
             uint8_t regs = allocReg(expr, unsigned(args.size()));
 
             for (size_t i = 0; i < args.size(); ++i)
-                if (FFlag::LuauCompileConcatTargetTop)
-                    compileExprTempTop(args[i], uint8_t(regs + i));
-                else
-                    compileExprTemp(args[i], uint8_t(regs + i));
+                compileExprTempTop(args[i], uint8_t(regs + i));
 
             bytecode.emitABC(LOP_CONCAT, target, regs, uint8_t(regs + args.size() - 1));
         }
@@ -2488,8 +2703,58 @@ struct Compiler
         }
     }
 
+    void compileExprIfElseLocal(AstExprIfElse* expr, uint8_t target, bool targetTemp)
+    {
+        LUAU_ASSERT(expr->conditionLocal);
+
+        bool skipElse = isConstantTrue(expr->condition);
+        size_t oldLocals = localStack.size();
+        size_t elseJump = 0;
+
+        {
+            RegScope rs(this);
+
+            uint8_t reg = allocReg(expr, 1u);
+            uint32_t allocpc = bytecode.getDebugPC();
+
+            compileExprTemp(expr->condition, reg);
+            pushLocal(expr->conditionLocal, reg, allocpc);
+
+            if (!skipElse)
+            {
+                elseJump = bytecode.emitLabel();
+                bytecode.emitAD(LOP_JUMPIFNOT, reg, 0);
+            }
+
+            compileExpr(expr->trueExpr, target, targetTemp);
+
+            closeLocals(oldLocals);
+            popLocals(oldLocals);
+        }
+
+        if (skipElse)
+            return;
+
+        // Jump over else expression evaluation
+        size_t thenLabel = bytecode.emitLabel();
+        bytecode.emitAD(LOP_JUMP, 0, 0);
+
+        size_t elseLabel = bytecode.emitLabel();
+        compileExpr(expr->falseExpr, target, targetTemp);
+        size_t endLabel = bytecode.emitLabel();
+
+        patchJump(expr, elseJump, elseLabel);
+        patchJump(expr, thenLabel, endLabel);
+    }
+
     void compileExprIfElse(AstExprIfElse* expr, uint8_t target, bool targetTemp)
     {
+        if (FFlag::LuauExperimentalIfLocalSyntax && expr->conditionLocal)
+        {
+            compileExprIfElseLocal(expr, target, targetTemp);
+            return;
+        }
+
         if (isConstant(expr->condition))
         {
             if (isConstantTrue(expr->condition))
@@ -2592,7 +2857,7 @@ struct Compiler
         unsigned int regCount = unsigned(2 + expr->expressions.size - skippedSubExpr);
 
         // Optimization: have the format call place the result directly into the target to avoid an extra MOVE
-        bool targetTop = FFlag::LuauCompileStringInterpTargetTop && targetTemp && target == regTop - 1;
+        bool targetTop = targetTemp && target == regTop - 1;
         uint8_t baseReg = targetTop ? allocReg(expr, regCount - 1) - 1 : allocReg(expr, regCount);
 
         emitLoadK(baseReg, formatStringIndex);
@@ -2630,7 +2895,7 @@ struct Compiler
         return hashSize == 0 ? 0 : uint8_t(hashSizeLog2 + 1);
     }
 
-    void compileExprTable(AstExprTable* expr, uint8_t target, bool targetTemp)
+    void compileExprTable(AstExprTable* expr, uint8_t target, bool targetTemp, uint8_t constructReg)
     {
         // Optimization: if the table is empty, we can compute it directly into the target
         if (expr->items.size == 0)
@@ -2737,7 +3002,13 @@ struct Compiler
 
             bytecode.addDebugRemark("allocation: table template %d", hashSize);
 
-            if (tid < 32768)
+            if (FFlag::DebugLuauUserDefinedClasses && constructReg != kInvalidReg)
+            {
+                uint32_t fbSlot = bytecode.addConstructSlot(tid);
+                bytecode.emitABC(LOP_CONSTRUCT, reg, constructReg, 0);
+                bytecode.emitAux(fbSlot);
+            }
+            else if (tid < 32768)
             {
                 bytecode.emitAD(LOP_DUPTABLE, reg, int16_t(tid));
             }
@@ -2866,6 +3137,49 @@ struct Compiler
         return options.optimizationLevel >= 1 && getGlobalState(globals, expr->name) == Global::Default;
     }
 
+    struct PrivateFieldInfo
+    {
+        uint8_t offset;
+        uint8_t classNest;
+        bool isStatic;
+    };
+
+    PrivateFieldInfo computePrivateFieldInfo(const AstName& name, const Location& exprLocation)
+    {
+        LUAU_ASSERT(currClasses && !currClasses->empty());
+
+        // Walk enclosing classes until we find which one contains the private field being accessed
+        for (int32_t classIndex = static_cast<int32_t>(currClasses->size()) - 1; classIndex >= 0; --classIndex)
+        {
+            AstStatClass* currClass = (*currClasses)[classIndex];
+
+            // TODO CLI-234874: Ensure only classes with private fields are captured
+            if (!classPrivateFieldOffsets.contains(currClass))
+                continue;
+
+            DenseHashMap<AstName, std::pair<uint8_t, bool>>& offsets = classPrivateFieldOffsets[currClass];
+
+            if (!offsets.contains(name))
+                continue;
+
+            std::pair<uint8_t, bool>& entry = offsets[name];
+            return {entry.first, static_cast<uint8_t>(classIndex), entry.second};
+        }
+
+        CompileError::raise(exprLocation, "Attempt to access undefined private field");
+    }
+
+    void compilePrivateFieldAccess(AstExprIndexName* expr, uint8_t target, uint8_t source, bool namecall = false)
+    {
+        PrivateFieldInfo fieldInfo = computePrivateFieldInfo(expr->index, expr->location);
+
+        // Class upvalues are stored at the level of class nest they're defined at
+        bytecode.emitABC(LOP_GETPRIVATEFIELD, target, source, fieldInfo.classNest);
+        bytecode.emitAux(
+            (static_cast<uint32_t>(namecall) << 9) | (static_cast<uint32_t>(fieldInfo.isStatic) << 8) | static_cast<uint32_t>(fieldInfo.offset)
+        );
+    }
+
     void compileExprIndexName(AstExprIndexName* expr, uint8_t target, bool targetTemp = false)
     {
         setDebugLine(expr); // normally compileExpr sets up line info, but compileExprIndexName can be called directly
@@ -2887,8 +3201,11 @@ struct Compiler
             import1 = expr;
         }
 
-        if (importRoot && canImportChain(importRoot) && !(FFlag::DebugLuauUserDefinedClasses && classLocals.contains(importRoot->name)))
+        if (importRoot && canImportChain(importRoot))
         {
+            if (FFlag::DebugLuauUserDefinedClasses && (import1->privateAccess || (import2 && import2->privateAccess)))
+                CompileError::raise(expr->location, "Attempt to access private field of a global");
+
             int32_t id0 = bytecode.addConstantString(sref(importRoot->name));
             int32_t id1 = bytecode.addConstantString(sref(import1->index));
             int32_t id2 = import2 ? bytecode.addConstantString(sref(import2->index)) : -1;
@@ -2917,14 +3234,15 @@ struct Compiler
 
         if (int localReg = getExprLocalReg(expr->expr); localReg >= 0) // Locals can be indexed directly
             reg = uint8_t(localReg);
-        else if (targetTemp && FFlag::LuauCompileMoveElision) // If target is a temp register, we can compute the result directly into it
+        else if (targetTemp) // If target is a temp register, we can compute the result directly into it
             reg = compileExprAutoTemp(expr->expr, target);
-        else if (targetTemp && !FFlag::LuauCompileMoveElision)
-            compileExprTemp(expr->expr, target);
         else
             reg = compileExprAuto(expr->expr, rs);
 
         setDebugLine(expr->indexLocation);
+
+        if (FFlag::DebugLuauUserDefinedClasses && expr->privateAccess)
+            return compilePrivateFieldAccess(expr, target, reg);
 
         BytecodeBuilder::StringRef iname = sref(expr->index);
         int32_t cid = bytecode.addConstantString(iname);
@@ -2985,25 +3303,6 @@ struct Compiler
 
     void compileExprGlobal(AstExprGlobal* expr, uint8_t target)
     {
-        if (FFlag::DebugLuauUserDefinedClasses)
-        {
-            if (AstLocal** local = classLocals.find(expr->name))
-            {
-                int reg = getLocalReg(*local);
-                if (reg >= 0)
-                {
-                    if (target != uint8_t(reg))
-                        bytecode.emitABC(LOP_MOVE, target, uint8_t(reg), 0);
-                }
-                else
-                {
-                    uint8_t uid = getUpval(*local);
-                    bytecode.emitABC(LOP_GETUPVAL, target, uid, 0);
-                }
-                return;
-            }
-        }
-
         // Optimization: builtin globals can be retrieved using GETIMPORT
         if (canImport(expr))
         {
@@ -3066,18 +3365,6 @@ struct Compiler
 
                 emitLoadK(target, cid);
             }
-        }
-        break;
-
-        case Constant::Type_Integer:
-        {
-            int64_t l = cv->valueInteger64;
-
-            int32_t cid = bytecode.addConstantInteger(l);
-            if (cid < 0)
-                CompileError::raise(node->location, "Exceeded constant limit; simplify the code to compile");
-
-            emitLoadK(target, cid);
         }
         break;
 
@@ -3152,14 +3439,6 @@ struct Compiler
 
             emitLoadK(target, cid);
         }
-        else if (AstExprConstantInteger* expr = node->as<AstExprConstantInteger>())
-        {
-            int32_t cid = bytecode.addConstantInteger(expr->value);
-            if (cid < 0)
-                CompileError::raise(expr->location, "Exceeded constant limit; simplify the code to compile");
-
-            emitLoadK(target, cid);
-        }
         else if (AstExprConstantString* expr = node->as<AstExprConstantString>())
         {
             int32_t cid = bytecode.addConstantString(sref(expr->value));
@@ -3172,7 +3451,6 @@ struct Compiler
         {
             if (FFlag::LuauExportValueSyntax && expr->local->isExported && !exports.exportedClasses.contains(expr->local) &&
                 (!FFlag::LuauOptimizeExportTable || !exports.exportedFunctions.contains(expr->local)))
-
             {
                 BytecodeBuilder::StringRef name = sref(expr->local->name);
                 int32_t cid = bytecode.addConstantString(name);
@@ -3241,7 +3519,7 @@ struct Compiler
         }
         else if (AstExprTable* expr = node->as<AstExprTable>())
         {
-            compileExprTable(expr, target, targetTemp);
+            compileExprTable(expr, target, targetTemp, kInvalidReg);
         }
         else if (AstExprUnary* expr = node->as<AstExprUnary>())
         {
@@ -3280,8 +3558,6 @@ struct Compiler
 
     uint8_t compileExprAutoTemp(AstExpr* node, uint8_t target, uint8_t forbiddenSourceReg = kInvalidReg)
     {
-        LUAU_ASSERT(FFlag::LuauCompileMoveElision);
-
         if (options.optimizationLevel == 0)
         {
             compileExprTemp(node, target);
@@ -3321,17 +3597,7 @@ struct Compiler
 
         // note: the register is owned by the parent scope
         uint8_t reg = allocReg(node, 1u);
-
-        if (FFlag::LuauCompileMoveElision)
-        {
-            return compileExprAutoTemp(node, reg);
-        }
-        else
-        {
-            compileExprTemp(node, reg);
-
-            return reg;
-        }
+        return compileExprAutoTemp(node, reg);
     }
 
     void compileExprSide(AstExpr* node)
@@ -3426,6 +3692,7 @@ struct Compiler
             Kind_IndexName,
             Kind_IndexNumber,
             Kind_IndexExpr,
+            Kind_PrivateField,
         };
 
         Kind kind;
@@ -3433,7 +3700,10 @@ struct Compiler
         uint8_t upval;
         uint8_t index;  // register for index in IndexExpr
         uint8_t number; // index-1 (0-255) in IndexNumber
-        BytecodeBuilder::StringRef name;
+
+        AstName astName;
+        BytecodeBuilder::StringRef name = {};
+
         Location location;
     };
 
@@ -3511,17 +3781,6 @@ struct Compiler
         }
         else if (AstExprGlobal* expr = node->as<AstExprGlobal>())
         {
-            if (FFlag::DebugLuauUserDefinedClasses)
-            {
-                if (AstLocal** classLocal = classLocals.find(expr->name))
-                    CompileError::raise(
-                        expr->location,
-                        "'%s' refers to a class and cannot be used as a variable name (defined on line %d)",
-                        expr->name.value,
-                        (*classLocal)->location.begin.line + 1
-                    );
-            }
-
             LValue result = {LValue::Kind_Global};
             result.name = sref(expr->name);
             result.location = node->location;
@@ -3530,9 +3789,12 @@ struct Compiler
         }
         else if (AstExprIndexName* expr = node->as<AstExprIndexName>())
         {
-            LValue result = {LValue::Kind_IndexName};
+            LValue result = {FFlag::DebugLuauUserDefinedClasses && expr->privateAccess ? LValue::Kind_PrivateField : LValue::Kind_IndexName};
             result.reg = compileExprAuto(expr->expr, rs);
-            result.name = sref(expr->index);
+            if (FFlag::DebugLuauUserDefinedClasses && expr->privateAccess)
+                result.astName = expr->index;
+            else
+                result.name = sref(expr->index);
             result.location = node->location;
 
             return result;
@@ -3619,6 +3881,21 @@ struct Compiler
             }
             break;
 
+        case LValue::Kind_PrivateField:
+        {
+            LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+            PrivateFieldInfo fieldInfo = computePrivateFieldInfo(lv.astName, lv.location);
+
+            if (fieldInfo.isStatic && set)
+                CompileError::raise(lv.location, "Attempt to assign static field of a class");
+
+            // Class upvalues are stored at the level of class nest they're defined at
+            bytecode.emitABC(set ? LOP_SETPRIVATEFIELD : LOP_GETPRIVATEFIELD, reg, lv.reg, fieldInfo.classNest);
+            bytecode.emitAux(static_cast<uint32_t>(fieldInfo.offset));
+        }
+        break;
+
         default:
             LUAU_ASSERT(!"Unknown lvalue kind");
         }
@@ -3643,15 +3920,8 @@ struct Compiler
 
             return l && l->allocated ? l->reg : -1;
         }
-        else if (FFlag::DebugLuauUserDefinedClasses)
-        {
-            if (AstExprGlobal* g = node->as<AstExprGlobal>())
-            {
-                if (AstLocal** local = classLocals.find(g->name))
-                    return getLocalReg(*local);
-            }
-        }
-        return -1;
+        else
+            return -1;
     }
 
     bool isStatBreak(AstStat* node)
@@ -3670,6 +3940,69 @@ struct Compiler
             return nullptr;
     }
 
+    void compileStatIfLocal(AstStatIf* stat)
+    {
+        LUAU_ASSERT(stat->conditionLocal);
+
+        bool thenTerminates = alwaysTerminates(stat->thenbody);
+        bool skipElse = isConstantTrue(stat->condition);
+        size_t oldLocals = localStack.size();
+        size_t elseJump = 0;
+
+        {
+            RegScope rs(this);
+
+            uint8_t reg = allocReg(stat, 1u);
+            uint32_t allocpc = bytecode.getDebugPC();
+
+            compileExprTemp(stat->condition, reg);
+            pushLocal(stat->conditionLocal, reg, allocpc);
+
+            if (!skipElse)
+            {
+                elseJump = bytecode.emitLabel();
+                bytecode.emitAD(LOP_JUMPIFNOT, reg, 0);
+            }
+
+            compileStat(stat->thenbody);
+
+            if (!thenTerminates)
+                closeLocals(oldLocals);
+
+            popLocals(oldLocals);
+        }
+
+        if (skipElse)
+            return;
+
+        if (stat->elsebody)
+        {
+            if (thenTerminates)
+            {
+                size_t elseLabel = bytecode.emitLabel();
+                compileStat(stat->elsebody);
+                patchJump(stat, elseJump, elseLabel);
+            }
+            else
+            {
+                size_t thenLabel = bytecode.emitLabel();
+                bytecode.emitAD(LOP_JUMP, 0, 0);
+
+                size_t elseLabel = bytecode.emitLabel();
+                compileStat(stat->elsebody);
+
+                size_t endLabel = bytecode.emitLabel();
+                patchJump(stat, elseJump, elseLabel);
+                patchJump(stat, thenLabel, endLabel);
+            }
+        }
+        else
+        {
+            size_t endLabel = bytecode.emitLabel();
+            patchJump(stat, elseJump, endLabel);
+        }
+    }
+
     void compileStatIf(AstStatIf* stat)
     {
         // Optimization: condition is always false => we only need the else body
@@ -3686,6 +4019,12 @@ struct Compiler
             compileExprSide(cand->left);
             if (stat->elsebody)
                 compileStat(stat->elsebody);
+            return;
+        }
+
+        if (FFlag::LuauExperimentalIfLocalSyntax && stat->conditionLocal)
+        {
+            compileStatIfLocal(stat);
             return;
         }
 
@@ -3760,8 +4099,70 @@ struct Compiler
         }
     }
 
+    void compileStatWhileLocal(AstStatWhile* stat)
+    {
+        LUAU_ASSERT(stat->conditionLocal);
+
+        // Optimization: condition is always false => the body never runs and the binding never matters.
+        if (isConstantFalse(stat->condition))
+            return;
+
+        RegScope rs(this);
+
+        size_t oldJumps = loopJumps.size();
+        size_t oldLocals = localStack.size();
+
+        loops.push_back({oldLocals, oldLocals, nullptr});
+        hasLoops = true;
+
+        // The condition value is re-evaluated into this register on every iteration and bound to
+        // conditionLocal for the duration of the body; the register persists across iterations.
+        uint8_t reg = allocReg(stat, 1u);
+        uint32_t allocpc = bytecode.getDebugPC();
+
+        size_t loopLabel = bytecode.emitLabel();
+
+        compileExprTemp(stat->condition, reg);
+        pushLocal(stat->conditionLocal, reg, allocpc);
+
+        size_t exitJump = bytecode.emitLabel();
+        bytecode.emitAD(LOP_JUMPIFNOT, reg, 0);
+
+        compileStat(stat->body);
+
+        // Close any upvalues capturing the loop-scoped binding so each iteration observes a fresh cell,
+        // then drop the binding from the compile-time scope.
+        closeLocals(oldLocals);
+        popLocals(oldLocals);
+
+        size_t contLabel = bytecode.emitLabel();
+
+        size_t backLabel = bytecode.emitLabel();
+
+        setDebugLine(stat->condition);
+
+        // Note: JUMPBACK rather than JUMP so the loop has an interruptible instruction (see compileStatWhile).
+        bytecode.emitAD(LOP_JUMPBACK, 0, 0);
+
+        size_t endLabel = bytecode.emitLabel();
+
+        patchJump(stat, backLabel, loopLabel);
+        patchJump(stat, exitJump, endLabel);
+
+        patchLoopJumps(stat, oldJumps, endLabel, contLabel);
+        loopJumps.resize(oldJumps);
+
+        loops.pop_back();
+    }
+
     void compileStatWhile(AstStatWhile* stat)
     {
+        if (FFlag::LuauExperimentalWhileLocalSyntax && stat->conditionLocal)
+        {
+            compileStatWhileLocal(stat);
+            return;
+        }
+
         // Optimization: condition is always false => there's no loop!
         if (isConstantFalse(stat->condition))
             return;
@@ -3821,13 +4222,16 @@ struct Compiler
 
         for (size_t i = 0; i < body->body.size; ++i)
         {
+            popStatLocals(body, body->body.data[i], oldLocals);
+
             compileStat(body->body.data[i]);
 
-            // continue statement inside the repeat..until loop should not close upvalues defined directly in the loop body
-            // (but it must still close upvalues defined in more nested blocks)
+            // continue statement inside the repeat..until loop should not close upvalues defined directly in the loop body before it
             // this is because the upvalues defined inside the loop body may be captured by a closure defined in the until
             // expression that continue will jump to.
-            loops.back().localOffsetContinue = localStack.size();
+            // but any locals defined in nested blocks or after first continue (which performs validateContinueUntil) do have to be closed
+            if (!loops.back().continueUsed)
+                loops.back().localOffsetContinue = localStack.size();
 
             // if continue was called from this statement, any local defined after this in the loop body should not be accessed by until condition
             // it is sufficient to check this condition once, as if this holds for the first continue, it must hold for all subsequent continues.
@@ -3920,6 +4324,9 @@ struct Compiler
         if (stat->list.size >= 255)
             CompileError::raise(stat->location, "Exceeded return count limit; simplify the code to compile");
 
+        if (FFlag::LuauExportedTypesParticipateInScc && currentFunction->functionDepth == 0 && inlineFrames.empty())
+            exports.hasModuleReturn = true;
+
         RegScope rs(this);
 
         uint8_t temp = 0;
@@ -3941,7 +4348,41 @@ struct Compiler
                 }
         }
 
-        if (FFlag::LuauCompileMoveElision && !consecutive && stat->list.size == 1 && !isExprMultRet(stat->list.data[0]))
+        // Optimization: try to re-adjust the non-consecutive sequence into a consecutive prefix and extra moves
+        if (!consecutive && stat->list.size > 1)
+        {
+            AstArray<AstExpr*>& list = stat->list;
+            bool allLocals = true;
+
+            for (AstExpr* expr : list)
+            {
+                if (getExprLocalReg(expr) == -1)
+                    allLocals = false;
+            }
+
+            if (allLocals)
+            {
+                uint8_t base = uint8_t(getExprLocalReg(list.data[0]));
+                size_t prefix = 1;
+
+                while (prefix < list.size && getExprLocalReg(list.data[prefix]) == int(base + prefix))
+                    prefix++;
+
+                if (base + prefix == regTop)
+                {
+                    uint8_t tail = allocReg(stat, unsigned(list.size - prefix));
+                    LUAU_ASSERT(tail == base + prefix);
+
+                    for (size_t i = prefix; i < list.size; i++)
+                        bytecode.emitABC(LOP_MOVE, uint8_t(base + i), uint8_t(getExprLocalReg(list.data[i])), 0);
+
+                    temp = base;
+                    consecutive = true;
+                }
+            }
+        }
+
+        if (!consecutive && stat->list.size == 1 && !isExprMultRet(stat->list.data[0]))
         {
             // Single expression return might be able to elide the extra move into the fresh register
             temp = allocReg(stat, 1u);
@@ -3992,7 +4433,7 @@ struct Compiler
     void compileStatLocal(AstStatLocal* stat)
     {
         // Optimization: we don't need to allocate and assign const locals, since their uses will be constant-folded
-        if (options.optimizationLevel >= 1 && options.debugLevel <= 1 && areLocalsRedundant(stat))
+        if (options.optimizationLevel >= 1 && areLocalsRedundant(stat))
             return;
 
         // Optimization: for 1-1 local assignments, we can reuse the register *if* neither local is mutated
@@ -4012,15 +4453,19 @@ struct Compiler
             }
 
             // Declaration of a local that becomes the inlined function result can use the return target register
-            if (FFlag::LuauCompileMoveElision && !inlineFrames.empty() && inlineFrames.back().resultLocal == stat->vars.data[0])
+            if (!inlineFrames.empty() && inlineFrames.back().resultLocal == stat->vars.data[0])
             {
                 compileExprTemp(stat->values.data[0], inlineFrames.back().target);
-
-                // evaluate extra expressions for side effects
-                for (size_t i = stat->vars.size; i < stat->values.size; ++i)
-                    compileExprSide(stat->values.data[i]);
-
                 pushLocal(stat->vars.data[0], inlineFrames.back().target, kDefaultAllocPc);
+                return;
+            }
+
+            uint8_t target = kInvalidReg;
+            if (tryReuseLocalReg(stat->vars.data[0], target))
+            {
+                uint32_t allocpc = bytecode.getDebugPC();
+                compileExprTemp(stat->values.data[0], target);
+                pushLocal(stat->vars.data[0], target, allocpc);
                 return;
             }
         }
@@ -4074,6 +4519,12 @@ struct Compiler
             return false;
         }
 
+        if (tripCount == 0)
+        {
+            bytecode.addDebugRemark("loop unroll succeeded: empty loop");
+            return true;
+        }
+
         if (tripCount > thresholdBase)
         {
             bytecode.addDebugRemark("loop unroll failed: too many iterations (%d)", tripCount);
@@ -4121,16 +4572,22 @@ struct Compiler
         loops.push_back({oldLocals, oldLocals, nullptr});
 
         // record changes on the first iteration to capture the pre-loop state
-        exprChanges.clear();
-        localChanges.clear();
+        size_t exprChangeSize = exprChanges.size();
+        size_t localChangesSize = localChanges.size();
+
+        if (!FFlag::LuauCompileConstantRecordFix)
+        {
+            exprChanges.clear();
+            localChanges.clear();
+        }
 
         for (int iv = 0; iv < tripCount; ++iv)
         {
             // we need to re-fold constants in the loop body with the new value; this reuses computed constant values elsewhere in the tree
             locstants[var].type = Constant::Type_Number;
-            locstants[var].valueNumber = from + iv * step;
+            locstants[var].valueNumber = iv == 0 ? from : from + iv * step; // first iteration preserves the 'from' number exactly
 
-            if (iv == 0)
+            if (FFlag::LuauCompileConstantRecordFix || iv == 0)
                 foldConstants(
                     constants,
                     variables,
@@ -4159,7 +4616,6 @@ struct Compiler
                     tableConstants
                 );
 
-
             size_t iterJumps = loopJumps.size();
 
             compileStat(stat->body);
@@ -4186,8 +4642,8 @@ struct Compiler
         // clean up fold state in case we need to recompile - normally we compile the loop body once, but due to inlining we may need to do it again
         locstants[var].type = Constant::Type_Unknown;
 
-        Compile::undoChanges(constants, exprChanges);
-        Compile::undoChanges(locstants, localChanges);
+        Compile::undoChanges(constants, exprChanges, exprChangeSize);
+        Compile::undoChanges(locstants, localChanges, localChangesSize);
     }
 
     void compileStatFor(AstStatFor* stat)
@@ -4426,7 +4882,8 @@ struct Compiler
         {
             const LValue& li = var.lvalue;
 
-            if ((li.kind == LValue::Kind_IndexName || li.kind == LValue::Kind_IndexNumber || li.kind == LValue::Kind_IndexExpr) &&
+            if ((li.kind == LValue::Kind_IndexName || li.kind == LValue::Kind_IndexNumber || li.kind == LValue::Kind_IndexExpr ||
+                 (FFlag::DebugLuauUserDefinedClasses && li.kind == LValue::Kind_PrivateField)) &&
                 visitor.assigned[li.reg])
                 visitor.conflict[li.reg] = true;
 
@@ -4604,10 +5061,7 @@ struct Compiler
             compileLValueUse(var, regs, /* set= */ false, stat->var);
 
             for (size_t i = 0; i < args.size(); ++i)
-                if (FFlag::LuauCompileConcatTargetTop)
-                    compileExprTempTop(args[i], uint8_t(regs + 1 + i));
-                else
-                    compileExprTemp(args[i], uint8_t(regs + 1 + i));
+                compileExprTempTop(args[i], uint8_t(regs + 1 + i));
 
             bytecode.emitABC(LOP_CONCAT, target, regs, uint8_t(regs + args.size()));
         }
@@ -4656,18 +5110,28 @@ struct Compiler
             if (FFlag::LuauExportValueSyntax)
                 blockDepth++;
 
+            bool terminatesEarly = false;
+
             for (size_t i = 0; i < stat->body.size; ++i)
             {
                 AstStat* bodyStat = stat->body.data[i];
+
+                popStatLocals(stat, bodyStat, 0u);
+
                 compileStat(bodyStat);
 
                 if (alwaysTerminates(bodyStat))
+                {
+                    terminatesEarly = true;
                     break;
+                }
             }
 
             if (FFlag::LuauExportValueSyntax)
                 blockDepth--;
-            closeLocals(oldLocals);
+
+            if (!terminatesEarly)
+                closeLocals(oldLocals);
 
             popLocals(oldLocals);
         }
@@ -4790,7 +5254,10 @@ struct Compiler
             }
             else
             {
-                uint8_t var = allocReg(stat, 1u);
+                uint8_t var = kInvalidReg;
+
+                if (!tryReuseLocalReg(stat->name, var))
+                    var = allocReg(stat, 1u);
 
                 pushLocal(stat->name, var, kDefaultAllocPc);
                 compileExprFunction(stat->func, var);
@@ -4816,6 +5283,10 @@ struct Compiler
         {
             compileClassDeclaration(node->as<AstStatClass>());
         }
+        else if (FFlag::DebugLuauTryCatchSyntax && node->is<AstStatTryCatch>())
+        {
+            CompileError::raise(node->location, "try/catch is not supported yet");
+        }
         else
         {
             LUAU_ASSERT(!"Unknown statement type");
@@ -4837,6 +5308,8 @@ struct Compiler
             {
                 visitor.locals.insert(stat->name);
             }
+            else if (AstStatClass* stat = body->body.data[i]->as<AstStatClass>(); stat && stat->declModifier != AstStatClass::DeclModifier::None)
+                visitor.locals.insert(stat->localName);
         }
 
         condition->visit(&visitor);
@@ -4850,38 +5323,15 @@ struct Compiler
             );
     }
 
-    void preallocateHoistedClasses(AstStatBlock* body)
-    {
-        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
-
-        for (AstStat* stat : body->body)
-        {
-            if (AstStatClass* decl = stat->as<AstStatClass>())
-            {
-                uint8_t reg = allocReg(decl, 1u);
-                pushLocal(decl->name, reg, kDefaultAllocPc);
-                bytecode.emitABC(LOP_LOADNIL, reg, 0, 0);
-            }
-        }
-    }
-
-    void gatherConstUpvals(AstExprFunction* func)
-    {
-        ConstUpvalueVisitor visitor(this);
-        func->body->visit(&visitor);
-
-        for (AstLocal* local : visitor.upvals)
-            getUpval(local);
-    }
-
     void pushLocal(AstLocal* local, uint8_t reg, uint32_t allocpc)
     {
-        if (localStack.size() >= kMaxLocalCount)
+        if (activeLocals >= kMaxLocalCount)
             CompileError::raise(
                 local->location, "Out of local registers when trying to allocate %s: exceeded limit %d", local->name.value, kMaxLocalCount
             );
 
         localStack.push_back(local);
+        activeLocals++;
 
         Local& l = locals[local];
 
@@ -4892,8 +5342,8 @@ struct Compiler
         l.debugpc = bytecode.getDebugPC();
         l.allocpc = allocpc == kDefaultAllocPc ? l.debugpc : allocpc;
 
-        if (FFlag::LuauCompileMoveElision)
-            regCaptured[reg] = l.captured;
+        regCaptured[reg] = l.captured;
+        localUses[reg]++;
     }
 
     bool areLocalsCaptured(size_t start)
@@ -4937,6 +5387,49 @@ struct Compiler
         }
     }
 
+    struct Local
+    {
+        uint8_t reg = 0;
+        bool allocated = false;
+        bool captured = false;
+        bool reused = false;
+        uint32_t debugpc = 0;
+        uint32_t allocpc = 0;
+    };
+
+    void recordLocalDebugInfo(AstLocal* astLocal, Local* l, bool isArgument, uint32_t endpc)
+    {
+        if (options.debugLevel >= 2)
+        {
+            bytecode.pushDebugLocal(sref(astLocal->name), l->reg, l->debugpc, endpc);
+        }
+
+        if (options.typeInfoLevel >= 1 && !isArgument)
+        {
+            LuauBytecodeType ty = LBC_TYPE_ANY;
+
+            if (LuauBytecodeType* recordedTy = localTypes.find(astLocal))
+                ty = *recordedTy;
+
+            bytecode.pushLocalTypeInfo(ty, l->reg, l->allocpc, endpc);
+        }
+    }
+
+    // Returns true if the local release has also freed the last use of the register assigned to it
+    bool releaseLocal(Local* l)
+    {
+        l->allocated = false;
+
+        LUAU_ASSERT(activeLocals != 0);
+        activeLocals--;
+
+        regCaptured[l->reg] = false;
+
+        LUAU_ASSERT(localUses[l->reg] != 0);
+        localUses[l->reg]--;
+        return localUses[l->reg] == 0;
+    }
+
     void popLocals(size_t start)
     {
         LUAU_ASSERT(start <= localStack.size());
@@ -4945,33 +5438,97 @@ struct Compiler
         {
             Local* l = locals.find(localStack[i]);
             LUAU_ASSERT(l);
-            LUAU_ASSERT(l->allocated);
 
-            l->allocated = false;
-
-            if (FFlag::LuauCompileMoveElision)
-                regCaptured[l->reg] = false;
-
-            if (options.debugLevel >= 2)
+            if (l->reused)
             {
-                uint32_t debugpc = bytecode.getDebugPC();
+                // Local going out of scope completely, its register can no longer be reused (array is sorted, so binary search here)
+                auto it = std::lower_bound(
+                    freeLocalRegs.begin(),
+                    freeLocalRegs.end(),
+                    l->reg,
+                    [](const FreeLocal& el, uint8_t pred)
+                    {
+                        return el.reg < pred;
+                    }
+                );
+                if (it != freeLocalRegs.end() && it->reg == l->reg)
+                {
+                    recordLocalDebugInfo(it->astLocal, &it->local, it->isArgument, bytecode.getDebugPC());
+                    freeLocalRegs.erase(it);
+                }
 
-                bytecode.pushDebugLocal(sref(localStack[i]->name), l->reg, l->debugpc, debugpc);
+                l->allocated = false;
+                l->reused = false;
             }
-
-            if (options.typeInfoLevel >= 1 && i >= argCount)
+            else if (l->allocated)
             {
-                uint32_t debugpc = bytecode.getDebugPC();
-                LuauBytecodeType ty = LBC_TYPE_ANY;
-
-                if (LuauBytecodeType* recordedTy = localTypes.find(localStack[i]))
-                    ty = *recordedTy;
-
-                bytecode.pushLocalTypeInfo(ty, l->reg, l->allocpc, debugpc);
+                releaseLocal(l);
+                recordLocalDebugInfo(localStack[i], l, i < argCount, bytecode.getDebugPC());
             }
         }
 
         localStack.resize(start);
+    }
+
+    void popStatLocals(AstStatBlock* owner, AstStat* beforeStat, size_t start)
+    {
+        if (options.optimizationLevel == 0)
+            return;
+
+        LUAU_ASSERT(start <= localStack.size());
+
+        for (size_t i = start; i < localStack.size(); ++i)
+        {
+            Local* l = locals.find(localStack[i]);
+            LUAU_ASSERT(l);
+
+            if (!l->allocated || l->reused)
+                continue;
+
+            if (l->captured)
+                continue;
+
+            auto var = variables.find(localStack[i]);
+
+            if (!var)
+                continue;
+
+            if (var->owner != owner || var->nonLexicalUse)
+                continue;
+
+            Position localEnd = var->lastUsed ? var->lastUsed->location.end : Position::missing();
+            Position statStart = beforeStat->location.begin;
+
+            if (!var->lastUsed || statStart.line > localEnd.line || (statStart.line == localEnd.line && statStart.column > localEnd.column))
+            {
+                if (releaseLocal(l))
+                {
+                    FreeLocal free;
+                    free.reg = l->reg;
+                    free.local = *l;
+                    free.astLocal = localStack[i];
+                    free.isArgument = i < argCount;
+
+                    // Free registers are ordered from low to high as it is better to give out registers closer to regTop
+                    auto it = std::lower_bound(
+                        freeLocalRegs.begin(),
+                        freeLocalRegs.end(),
+                        l->reg,
+                        [](const FreeLocal& el, uint8_t pred)
+                        {
+                            return el.reg < pred;
+                        }
+                    );
+                    freeLocalRegs.insert(it, free);
+
+                    l->reused = true;
+                }
+                else
+                {
+                    recordLocalDebugInfo(localStack[i], l, i < argCount, bytecode.getDebugPC());
+                }
+            }
+        }
     }
 
     void patchJump(AstNode* node, size_t label, size_t target)
@@ -5024,6 +5581,31 @@ struct Compiler
 
     template<typename T>
     uint8_t allocReg(AstNode* node, T count) = delete;
+
+    bool tryReuseLocalReg(AstLocal* local, uint8_t& reg)
+    {
+        if (local->isExported || freeLocalRegs.empty())
+            return false;
+
+        Variable* lv = variables.find(local);
+
+        if (!lv)
+            return false;
+
+        Local* l = locals.find(local);
+
+        if (l && l->captured)
+            return false;
+
+        FreeLocal free = freeLocalRegs.back();
+        freeLocalRegs.pop_back();
+
+        recordLocalDebugInfo(free.astLocal, &free.local, free.isArgument, bytecode.getDebugPC());
+        reg = free.reg;
+
+        LUAU_ASSERT(reg < regTop);
+        return true;
+    }
 
     void setDebugLine(AstNode* node)
     {
@@ -5152,6 +5734,9 @@ struct Compiler
 
             for (AstLocal* uv : f->upvals)
             {
+                if (uv == kInvalidUpvalue)
+                    continue;
+
                 LUAU_ASSERT(uv->functionDepth < node->functionDepth);
 
                 if (uv->functionDepth == node->functionDepth - 1)
@@ -5163,7 +5748,7 @@ struct Compiler
 
         Compiler* self;
         AstLocal* undef;
-        DenseHashSet2<AstLocal*> locals;
+        DenseHashSet<AstLocal*> locals;
     };
 
     struct ConstUpvalueVisitor : AstVisitor
@@ -5225,67 +5810,151 @@ struct Compiler
 
         bool visit(AstStatReturn* stat) override
         {
-            if (FFlag::LuauCompileMoveElision)
+            if (stat->list.size == 1 && !self->isExprMultRet(stat->list.data[0]))
             {
-                if (stat->list.size == 1 && !self->isExprMultRet(stat->list.data[0]))
+                if (AstExprLocal* exprLocal = unwrapExprOfType<AstExprLocal>(stat->list.data[0]))
                 {
-                    if (AstExprLocal* exprLocal = unwrapExprOfType<AstExprLocal>(stat->list.data[0]))
+                    ReturnKind kind = ReturnKind::Local;
+                    AstLocal* local = exprLocal->local;
+
+                    for (auto el : func->args)
                     {
-                        ReturnKind kind = ReturnKind::Local;
-                        AstLocal* local = exprLocal->local;
-
-                        for (auto el : func->args)
+                        if (el == local)
                         {
-                            if (el == local)
-                            {
-                                kind = ReturnKind::Parameter;
-                                break;
-                            }
-                        }
-
-                        if (exprLocal->upvalue)
-                        {
-                            kind = ReturnKind::Expression;
-                            local = nullptr;
-                        }
-
-                        if (returnKind == ReturnKind::None)
-                        {
-                            returnKind = kind;
-                            returnLocal = local;
-                        }
-                        else if (returnKind != kind || returnLocal != local)
-                        {
-                            returnKind = ReturnKind::Unknown;
-                            returnLocal = nullptr;
+                            kind = ReturnKind::Parameter;
+                            break;
                         }
                     }
-                    else
+
+                    if (exprLocal->upvalue)
                     {
-                        if (returnKind == ReturnKind::None)
-                        {
-                            returnKind = ReturnKind::Expression;
-                        }
-                        else if (returnKind != ReturnKind::Expression)
-                        {
-                            returnKind = ReturnKind::Unknown;
-                            returnLocal = nullptr;
-                        }
+                        kind = ReturnKind::Expression;
+                        local = nullptr;
+                    }
+
+                    if (returnKind == ReturnKind::None)
+                    {
+                        returnKind = kind;
+                        returnLocal = local;
+                    }
+                    else if (returnKind != kind || returnLocal != local)
+                    {
+                        returnKind = ReturnKind::Unknown;
+                        returnLocal = nullptr;
                     }
                 }
                 else
                 {
-                    returnsOne = false;
-                    returnKind = ReturnKind::Unknown;
-                    returnLocal = nullptr;
+                    if (returnKind == ReturnKind::None)
+                    {
+                        returnKind = ReturnKind::Expression;
+                    }
+                    else if (returnKind != ReturnKind::Expression)
+                    {
+                        returnKind = ReturnKind::Unknown;
+                        returnLocal = nullptr;
+                    }
                 }
             }
             else
             {
-                returnsOne &= stat->list.size == 1 && !self->isExprMultRet(stat->list.data[0]);
+                returnsOne = false;
+                returnKind = ReturnKind::Unknown;
+                returnLocal = nullptr;
             }
 
             return false;
+        }
+    };
+
+    struct ClassVisitor : AstVisitor
+    {
+        DenseHashMap<AstExprFunction*, std::vector<AstStatClass*>>& enclosingClasses;
+        DenseHashMap<AstStatClass*, DenseHashMap<AstName, std::pair<uint8_t, bool>>>& classPrivateFieldOffsets;
+
+        std::vector<AstStatClass*> classStack;
+        std::vector<AstExprFunction*> funcStack;
+        bool currFuncShouldCapture = false;
+
+        ClassVisitor(
+            DenseHashMap<AstExprFunction*, std::vector<AstStatClass*>>& enclosingClasses,
+            DenseHashMap<AstStatClass*, DenseHashMap<AstName, std::pair<uint8_t, bool>>>& classPrivateFieldOffsets
+        )
+            : enclosingClasses(enclosingClasses)
+            , classPrivateFieldOffsets(classPrivateFieldOffsets)
+        {
+            LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+        }
+
+        bool visit(AstStatClass* cls) override
+        {
+            if (cls->super)
+                cls->super->visit(this);
+
+            classStack.push_back(cls);
+
+            if (classStack.size() > kMaxClassNest)
+                CompileError::raise(cls->location, "Class nest exceeded the maximum depth of %zu", kMaxClassNest);
+
+            DenseHashMap<AstName, std::pair<uint8_t, bool>> privateOffsets;
+            uint8_t numPrivateInstanceProps = 0;
+            uint8_t numPrivateStaticProps = 0;
+
+            for (const auto& member : cls->members)
+            {
+                Luau::visit(
+                    overloaded{
+                        [&](const AstClassProperty& prop)
+                        {
+                            if (prop.access == AstClassAccess::Private)
+                                privateOffsets[prop.name] = {numPrivateInstanceProps++, false};
+                        },
+                        [&](const AstClassMethod& method)
+                        {
+                            if (method.access == AstClassAccess::Private)
+                                privateOffsets[method.functionName] = {numPrivateStaticProps++, true};
+
+                            method.function->visit(this);
+                        }
+                    },
+                    member
+                );
+            }
+
+            if (!privateOffsets.empty())
+                classPrivateFieldOffsets[cls] = std::move(privateOffsets);
+            classStack.pop_back();
+
+            if (classStack.empty())
+                currFuncShouldCapture = false;
+
+            return false;
+        }
+
+        bool visit(AstExprFunction* func) override
+        {
+            funcStack.push_back(func);
+
+            // Skip visiting annotations
+            func->body->visit(this);
+
+            funcStack.pop_back();
+
+            if (currFuncShouldCapture)
+            {
+                LUAU_ASSERT(!classStack.empty());
+                enclosingClasses[func] = classStack; // Kinda wasteful: we copy classStack each time
+            }
+
+            return false;
+        }
+
+        bool visit(AstExprIndexName* index) override
+        {
+            if (index->privateAccess)
+                currFuncShouldCapture = true;
+
+            return true;
         }
     };
 
@@ -5329,15 +5998,6 @@ struct Compiler
         ReturnKind returnKind = ReturnKind::None;
         AstLocal* returnLocal = nullptr; // For Parameter/Local ReturnKind
         bool returnLocalCaptured = false;
-    };
-
-    struct Local
-    {
-        uint8_t reg = 0;
-        bool allocated = false;
-        bool captured = false;
-        uint32_t debugpc = 0;
-        uint32_t allocpc = 0;
     };
 
     struct LoopJump
@@ -5396,23 +6056,22 @@ struct Compiler
     CompileOptions options;
 
 
-    DenseHashMap2<AstExprFunction*, Function> functions;
-    DenseHashMap2<AstLocal*, Local> locals;
-    DenseHashMap2<AstName, Global> globals;
-    DenseHashMap2<AstLocal*, Variable> variables;
-    DenseHashMap2<AstExpr*, Constant> constants;
-    DenseHashMap2<AstLocal*, Constant> locstants;
-    DenseHashMap2<AstLocal*, TableConstantKind> tableConstants;
-    DenseHashMap2<AstExprTable*, TableShape> tableShapes;
-    DenseHashMap2<AstExprCall*, int> builtins;
-    DenseHashMap2<AstName, uint8_t> userdataTypes;
-    DenseHashMap2<AstExprFunction*, std::string> functionTypes;
-    DenseHashMap2<AstLocal*, LuauBytecodeType> localTypes;
-    DenseHashMap2<AstExpr*, LuauBytecodeType> exprTypes;
-    DenseHashMap2<AstName, AstLocal*> classLocals{};
+    DenseHashMap<AstExprFunction*, Function> functions;
+    DenseHashMap<AstLocal*, Local> locals;
+    DenseHashMap<AstName, Global> globals;
+    DenseHashMap<AstLocal*, Variable> variables;
+    DenseHashMap<AstExpr*, Constant> constants;
+    DenseHashMap<AstLocal*, Constant> locstants;
+    DenseHashMap<AstLocal*, TableConstantKind> tableConstants;
+    DenseHashMap<AstExprTable*, TableShape> tableShapes;
+    DenseHashMap<AstExprCall*, int> builtins;
+    DenseHashMap<AstName, uint8_t> userdataTypes;
+    DenseHashMap<AstExprFunction*, std::string> functionTypes;
+    DenseHashMap<AstLocal*, LuauBytecodeType> localTypes;
+    DenseHashMap<AstExpr*, LuauBytecodeType> exprTypes;
 
-    DenseHashMap2<AstExprCall*, int> inlineBuiltins;
-    DenseHashMap2<AstExprCall*, int> inlineBuiltinsBackup;
+    DenseHashMap<AstExprCall*, int> inlineBuiltins;
+    DenseHashMap<AstExprCall*, int> inlineBuiltinsBackup;
 
     Compile::ExprConstantChangeLog exprChanges;
     Compile::LocalConstantChangeLog localChanges;
@@ -5420,7 +6079,7 @@ struct Compiler
     BuiltinAstTypes builtinTypes;
     AstNameTable& names;
 
-    const DenseHashMap2<AstExprCall*, int>* builtinsFold = nullptr;
+    const DenseHashMap<AstExprCall*, int>* builtinsFold = nullptr;
     bool builtinsFoldLibraryK = false;
 
     // compileFunction state, gets reset for every function
@@ -5429,6 +6088,7 @@ struct Compiler
     size_t argCount = 0;
     bool hasLoops = false;
     bool hasMultiRet = false;
+    bool hasRequire = false;
     AstExprFunction* currentFunction = nullptr;
 
     size_t blockDepth = 0;
@@ -5438,21 +6098,35 @@ struct Compiler
 
     std::vector<AstLocal*> localStack;
     std::array<bool, kMaxRegisterCount> regCaptured{};
+    size_t activeLocals = 0;
+
     std::vector<AstLocal*> upvals;
     std::vector<LoopJump> loopJumps;
     std::vector<Loop> loops;
     std::vector<InlineFrame> inlineFrames;
     std::vector<Capture> captures;
 
+    struct FreeLocal
+    {
+        uint8_t reg = 0;
+
+        Local local;
+        AstLocal* astLocal = nullptr;
+        bool isArgument = false;
+    };
+    std::array<int, kMaxRegisterCount> localUses{};
+    std::vector<FreeLocal> freeLocalRegs;
+
     struct Exports
     {
         AstLocal exportTableLocal;
-        DenseHashMap2<AstLocal*, uint8_t> exportedClasses;
-        DenseHashSet2<AstLocal*> exportedFunctions;
+        DenseHashMap<AstLocal*, uint8_t> exportedClasses;
+        DenseHashSet<AstLocal*> exportedFunctions;
         std::vector<AstLocal*> exportedVariables;
         int32_t exportedTableCid = -1;
         bool hasExports = false;
         bool hasTypeExports = false;
+        bool hasModuleReturn = false;
 
         explicit Exports(AstLocal tableLocal)
             : exportTableLocal(tableLocal)
@@ -5466,6 +6140,14 @@ struct Compiler
     };
 
     Exports exports;
+
+    // Maps class methods with private field classes to a list of classes enclosing it, with the front of the vector containing the outermost
+    // enclosing class, This is used to know both which functions contain private field accesses and need to capture classes as upvalues, to know
+    // which entry in classPrivateFieldOffsets to use, and to know which upvalue index a class object will be in at runtime
+    DenseHashMap<AstExprFunction*, std::vector<AstStatClass*>> enclosingClasses;
+    // Maps classes to their private field offsets. Classes are mapped to a mapping from field name to offset/whether the field is static.
+    DenseHashMap<AstStatClass*, DenseHashMap<AstName, std::pair<uint8_t, bool>>> classPrivateFieldOffsets;
+    std::vector<AstStatClass*>* currClasses = nullptr;
 };
 
 static void setCompileOptionsForNativeCompilation(CompileOptions& options)
@@ -5514,11 +6196,9 @@ void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, A
 
     // this pass analyzes mutability of locals/globals and associates locals with their initial values
     if (FFlag::LuauOptimizeExportTable)
-        trackValues(
-            compiler.globals, compiler.variables, compiler.classLocals, compiler.exports.exportedFunctions, compiler.exports.exportedVariables, root
-        );
+        trackValues(compiler.globals, compiler.variables, compiler.exports.exportedFunctions, compiler.exports.exportedVariables, root);
     else
-        trackValues_DEPRECATED(compiler.globals, compiler.variables, compiler.classLocals, root);
+        trackValues_DEPRECATED(compiler.globals, compiler.variables, root);
 
     // this visitor tracks calls to getfenv/setfenv and disables some optimizations when they are found
     if (options.optimizationLevel >= 1 && (names.get("getfenv").value || names.get("setfenv").value))
@@ -5604,10 +6284,23 @@ void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, A
             bytecode
         );
 
+    if (FFlag::DebugLuauUserDefinedClasses)
+    {
+        Compiler::ClassVisitor classVisitor(compiler.enclosingClasses, compiler.classPrivateFieldOffsets);
+        root->visit(&classVisitor);
+    }
+
     for (AstExprFunction* expr : functions)
     {
         uint8_t protoflags = 0;
+
+        if (FFlag::DebugLuauUserDefinedClasses && compiler.enclosingClasses.contains(expr))
+            compiler.currClasses = compiler.enclosingClasses.find(expr);
+
         compiler.compileFunction(expr, protoflags);
+
+        if (FFlag::DebugLuauUserDefinedClasses)
+            compiler.currClasses = nullptr;
 
         // If a function has native attribute and the whole module is not native, we set  LPF_NATIVE_FUNCTION flag
         // This ensures that LPF_NATIVE_MODULE and LPF_NATIVE_FUNCTION are exclusive.
@@ -5650,7 +6343,7 @@ void compileOrThrow(BytecodeBuilder& bytecode, const std::string& source, const 
     compileOrThrow(bytecode, result, names, options);
 }
 
-std::string compile(const std::string& source, const CompileOptions& options, const ParseOptions& parseOptions, BytecodeEncoder* encoder)
+std::string compile(const std::string& source, const CompileOptions& options, const ParseOptions& parseOptions)
 {
     LUAU_TIMETRACE_SCOPE("compile", "Compiler");
 
@@ -5669,7 +6362,7 @@ std::string compile(const std::string& source, const CompileOptions& options, co
 
     try
     {
-        BytecodeBuilder bcb(encoder);
+        BytecodeBuilder bcb;
         compileOrThrow(bcb, result, names, options);
 
         return bcb.getBytecode();
@@ -5702,14 +6395,6 @@ void setCompileConstantNumber(CompileConstant* constant, double n)
 
     target->type = Compile::Constant::Type_Number;
     target->valueNumber = n;
-}
-
-void setCompileConstantInteger64(CompileConstant* constant, int64_t l)
-{
-    Compile::Constant* target = reinterpret_cast<Compile::Constant*>(constant);
-
-    target->type = Compile::Constant::Type_Integer;
-    target->valueInteger64 = l;
 }
 
 void setCompileConstantVector(CompileConstant* constant, float x, float y, float z, float w)

@@ -18,14 +18,13 @@ LUAU_FASTINT(LuauTypeLengthLimit)
 LUAU_FASTINT(LuauParseErrorLimit)
 LUAU_DYNAMIC_FASTFLAG(DebugLuauReportReturnTypeVariadicWithTypeSuffix)
 LUAU_FASTFLAG(LuauExportValueSyntax)
-LUAU_FASTFLAG(DebugLuauNoInline)
-LUAU_FASTFLAG(LuauIntegerType2)
+LUAU_FASTFLAG(LuauNoInline)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
-LUAU_FASTFLAG(LuauTrackPrefixLocal)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
+LUAU_FASTFLAG(LuauTypeGroupInTypeArgumentsLocation)
 
-LUAU_FASTFLAG(LuauNoDuplicateBinaryPrefix)
-LUAU_FASTFLAG(LuauSingleTypeOptionalPackReturnsAttributeParens)
 // Clip with DebugLuauReportReturnTypeVariadicWithTypeSuffix
 extern bool luau_telemetry_parsed_return_type_variadic_with_type_suffix;
 
@@ -78,6 +77,33 @@ std::string_view stringAtLocation(std::string_view source, const Location& locat
     LUAU_ASSERT(byteEnd != -1);
 
     return source.substr(byteStart, byteEnd - byteStart);
+}
+
+
+// Returns the AstExprIndexName that the sole statement of the sole method of the
+// sole class in `source` returns. Used by private field parsing tests
+//  class C
+//      function m(self) return <expr> end
+//  end
+const AstExprIndexName* getMethodReturnIndexName(const ParseResult& result)
+{
+    REQUIRE(result.root->body.size >= 1);
+
+    const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    REQUIRE(cls->members.size == 1);
+
+    auto method = cls->members.data[0].get_if<AstClassMethod>();
+    REQUIRE(method);
+
+    const AstStatBlock* body = method->function->body;
+    REQUIRE(body->body.size == 1);
+
+    const AstStatReturn* ret = body->body.data[0]->as<AstStatReturn>();
+    REQUIRE(ret);
+    REQUIRE(ret->list.size == 1);
+
+    return ret->list.data[0]->as<AstExprIndexName>();
 }
 
 } // namespace
@@ -506,8 +532,6 @@ TEST_CASE_FIXTURE(Fixture, "type_alias_span_is_correct")
 
 TEST_CASE_FIXTURE(Fixture, "prefixed_type_reference_links_to_local")
 {
-    ScopedFastFlag sff{FFlag::LuauTrackPrefixLocal, true};
-
     AstStatBlock* block = parse(R"(
         local Types = nil
         type Foo = Types.Bar
@@ -534,8 +558,6 @@ TEST_CASE_FIXTURE(Fixture, "prefixed_type_reference_links_to_local")
 
 TEST_CASE_FIXTURE(Fixture, "unknown_prefixed_type_reference_has_no_local")
 {
-    ScopedFastFlag sff{FFlag::LuauTrackPrefixLocal, true};
-
     AstStatBlock* block = parse(R"(
         type Foo = Unknown.Bar
     )");
@@ -555,8 +577,6 @@ TEST_CASE_FIXTURE(Fixture, "unknown_prefixed_type_reference_has_no_local")
 
 TEST_CASE_FIXTURE(Fixture, "prefixed_type_reference_shadowing")
 {
-    ScopedFastFlag sff{FFlag::LuauTrackPrefixLocal, true};
-
     AstStatBlock* block = parse(R"(
         local Types = nil
         do
@@ -811,19 +831,6 @@ TEST_CASE_FIXTURE(Fixture, "parse_numbers_decimal")
     CHECK_EQ(str->list.data[3]->as<AstExprConstantNumber>()->value, 1.0e-5);
     CHECK_EQ(str->list.data[4]->as<AstExprConstantNumber>()->value, 1.5e-5);
     CHECK_EQ(str->list.data[5]->as<AstExprConstantNumber>()->value, 12345.125);
-
-    if (FFlag::LuauIntegerType2)
-    {
-        stat = parse("return 1i, 1_000_000i");
-        REQUIRE(stat != nullptr);
-
-        str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
-        CHECK(str->list.size == 2);
-        CHECK(str->list.data[0]->is<AstExprConstantInteger>());
-        CHECK_EQ(str->list.data[0]->as<AstExprConstantInteger>()->value, 1);
-        CHECK(str->list.data[1]->is<AstExprConstantInteger>());
-        CHECK_EQ(str->list.data[1]->as<AstExprConstantInteger>()->value, 1000000);
-    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "parse_numbers_hexadecimal")
@@ -837,21 +844,6 @@ TEST_CASE_FIXTURE(Fixture, "parse_numbers_hexadecimal")
     CHECK_EQ(str->list.data[1]->as<AstExprConstantNumber>()->value, 0xAB05);
     CHECK_EQ(str->list.data[2]->as<AstExprConstantNumber>()->value, 0xFFFF);
     CHECK_EQ(str->list.data[3]->as<AstExprConstantNumber>()->value, double(ULLONG_MAX));
-
-    if (FFlag::LuauIntegerType2)
-    {
-        stat = parse("return 0xabi, 0XAB05i, 0xff_ffi, 0x7fffffffffffffffi, 0x8000000000000000i, 0xffffffffffffffffi");
-        REQUIRE(stat != nullptr);
-
-        str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
-        CHECK(str->list.size == 6);
-        CHECK_EQ(str->list.data[0]->as<AstExprConstantInteger>()->value, 0xab);
-        CHECK_EQ(str->list.data[1]->as<AstExprConstantInteger>()->value, 0xAB05);
-        CHECK_EQ(str->list.data[2]->as<AstExprConstantInteger>()->value, 0xFFFF);
-        CHECK_EQ(str->list.data[3]->as<AstExprConstantInteger>()->value, LLONG_MAX);
-        CHECK_EQ(str->list.data[4]->as<AstExprConstantInteger>()->value, LLONG_MIN);
-        CHECK_EQ(str->list.data[5]->as<AstExprConstantInteger>()->value, -1);
-    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "parse_numbers_binary")
@@ -865,30 +857,10 @@ TEST_CASE_FIXTURE(Fixture, "parse_numbers_binary")
     CHECK_EQ(str->list.data[1]->as<AstExprConstantNumber>()->value, 0);
     CHECK_EQ(str->list.data[2]->as<AstExprConstantNumber>()->value, 42);
     CHECK_EQ(str->list.data[3]->as<AstExprConstantNumber>()->value, double(ULLONG_MAX));
-
-    if (FFlag::LuauIntegerType2)
-    {
-        AstStat* stat = parse(
-            "return 0b1i, 0b0i, 0b101010i, 0b111111111111111111111111111111111111111111111111111111111111111i, "
-            "0b1000000000000000000000000000000000000000000000000000000000000000i, 0b1111111111111111111111111111111111111111111111111111111111111111i"
-        );
-        REQUIRE(stat != nullptr);
-
-        str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
-        CHECK(str->list.size == 6);
-        CHECK_EQ(str->list.data[0]->as<AstExprConstantInteger>()->value, 1);
-        CHECK_EQ(str->list.data[1]->as<AstExprConstantInteger>()->value, 0);
-        CHECK_EQ(str->list.data[2]->as<AstExprConstantInteger>()->value, 42);
-        CHECK_EQ(str->list.data[3]->as<AstExprConstantInteger>()->value, LLONG_MAX);
-        CHECK_EQ(str->list.data[4]->as<AstExprConstantInteger>()->value, LLONG_MIN);
-        CHECK_EQ(str->list.data[5]->as<AstExprConstantInteger>()->value, -1);
-    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "parse_numbers_error")
 {
-    ScopedFastFlag sff{FFlag::LuauNoDuplicateBinaryPrefix, true};
-
     matchParseError("return 0b123", "Malformed number");
     matchParseError("return 0b0b1", "Malformed number");
     matchParseError("return 123x", "Malformed number");
@@ -896,22 +868,9 @@ TEST_CASE_FIXTURE(Fixture, "parse_numbers_error")
     matchParseError("return 0x0x123", "Malformed number");
     matchParseError("return 0xffffffffffffffffffffllllllg", "Malformed number");
     matchParseError("return 0x0xffffffffffffffffffffffffffff", "Malformed number");
-    if (FFlag::LuauIntegerType2)
-    {
-        matchParseError("return 0x0xABCi", "Malformed integer");
-        matchParseError("return 0xABCMi", "Malformed integer");
-        matchParseError("return 0b250i", "Malformed integer");
-        matchParseError("return 0bbbbi", "Malformed integer");
-        matchParseError("return 0b0b1i", "Malformed integer");
-        matchParseError("return 123ii", "Malformed integer");
-        matchParseError("return 0xABii", "Malformed integer");
-
-        matchParseError("return 99999999999999999999i", "Integer overflow");
-        matchParseError("return 0xFFFFFFFFFFFFFFFFFFi", "Integer overflow");
-        matchParseError("return 0b10000000000000000000000000000000000000000000000000000000000000000i", "Integer overflow");
-        matchParseError("return 123ii", "Malformed integer");
-        matchParseError("return 0xABii", "Malformed integer");
-    }
+    matchParseError("return 1i", "Malformed number");
+    matchParseError("return 0xABi", "Malformed number");
+    matchParseError("return 0b1i", "Malformed number");
 }
 
 TEST_CASE_FIXTURE(Fixture, "break_return_not_last_error")
@@ -1734,9 +1693,24 @@ TEST_CASE_FIXTURE(Fixture, "string_literal_call")
     REQUIRE(stc != nullptr);
     AstExprCall* ec = stc->expr->as<AstExprCall>();
     CHECK(ec->args.size == 1);
+    CHECK(ec->tableCall == false);
     AstExprConstantString* arg = ec->args.data[0]->as<AstExprConstantString>();
     REQUIRE(arg != nullptr);
     CHECK(std::string(arg->value.data, arg->value.size) == "bar");
+}
+
+TEST_CASE_FIXTURE(Fixture, "table_literal_call")
+{
+    AstStatBlock* stat = parse("do foo{x=1} end");
+    REQUIRE(stat != nullptr);
+    AstStatBlock* dob = stat->body.data[0]->as<AstStatBlock>();
+    AstStatExpr* stc = dob->body.data[0]->as<AstStatExpr>();
+    REQUIRE(stc != nullptr);
+    AstExprCall* ec = stc->expr->as<AstExprCall>();
+    CHECK(ec->args.size == 1);
+    CHECK(ec->tableCall == true);
+    AstExprTable* arg = ec->args.data[0]->as<AstExprTable>();
+    REQUIRE(arg != nullptr);
 }
 
 TEST_CASE_FIXTURE(Fixture, "multiline_strings_newlines")
@@ -2154,8 +2128,6 @@ TEST_CASE_FIXTURE(Fixture, "parse_declarations")
 
 TEST_CASE_FIXTURE(Fixture, "parse_global_declaration_called_class")
 {
-    ScopedFastFlag sff{FFlag::LuauAllowGlobalDeclarationToBeCalledClass, true};
-
     AstStatBlock* stat = parseEx(R"(
         declare class: { x: number }
     )")
@@ -2171,10 +2143,8 @@ TEST_CASE_FIXTURE(Fixture, "parse_global_declaration_called_class")
     CHECK(global->type->is<AstTypeTable>());
 }
 
-TEST_CASE_FIXTURE(Fixture, "parse_class_declarations_unaffected_by_global_flag")
+TEST_CASE_FIXTURE(Fixture, "parse_extern_type_declaration")
 {
-    ScopedFastFlag sff{FFlag::LuauAllowGlobalDeclarationToBeCalledClass, true};
-
     AstStatBlock* stat = parseEx(R"(
         declare extern type Foo with
             prop: number
@@ -2959,8 +2929,6 @@ TEST_CASE_FIXTURE(Fixture, "parse_nested_ast_type_group")
 
 TEST_CASE_FIXTURE(Fixture, "parse_return_type_ast_type_pack_explicit")
 {
-    ScopedFastFlag sff{FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens, true};
-
     AstStatBlock* stat = parse(R"(
         type Foo = () -> (string)
     )");
@@ -3303,7 +3271,7 @@ TEST_CASE_FIXTURE(Fixture, "class_declaration")
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
 
     ParseResult res = tryParse(R"(
-        class Point2
+        local class Point2
             public x: number
             public y: number
         end
@@ -3315,7 +3283,7 @@ TEST_CASE_FIXTURE(Fixture, "class_declaration")
     REQUIRE(2 == res.root->body.size);
     const AstStatClass* first = res.root->body.data[0]->as<AstStatClass>();
     REQUIRE(first);
-    CHECK(first->name->name == "Point2");
+    CHECK(first->localName->name == "Point2");
 
 
     REQUIRE(first->members.size == 2);
@@ -3335,58 +3303,10 @@ TEST_CASE_FIXTURE(Fixture, "class_declaration")
     REQUIRE(call);
 
     REQUIRE(call->args.size == 1);
+    const AstExprLocal* local = call->args.data[0]->as<AstExprLocal>();
+    REQUIRE(local);
 
-    const AstExprGlobal* global = call->args.data[0]->as<AstExprGlobal>();
-    REQUIRE(global);
-
-    CHECK(global->name == first->name->name);
-}
-
-TEST_CASE_FIXTURE(Fixture, "classes_cannot_define_new_method")
-{
-    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
-
-    ParseResult res = tryParse(R"(
-        class Point2
-            public x: number
-            public y: number
-
-            function new(x: number, y: number) end
-        end
-    )");
-
-    REQUIRE(1 == res.errors.size());
-    CHECK_EQ(res.errors[0].getMessage(), R"(Class methods cannot be named 'new'.  Name it '__init' to define a constructor.)");
-}
-
-TEST_CASE_FIXTURE(Fixture, "classes_can_define_new_prefixed_method")
-{
-    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
-
-    ParseResult res = tryParse(R"(
-        class Point2
-            public x: number
-            public y: number
-
-            function newb(x: number, y: number) end
-        end
-    )");
-
-    REQUIRE(res.errors.empty());
-}
-
-TEST_CASE_FIXTURE(Fixture, "classes_cannot_define_new_prop")
-{
-    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
-
-    ParseResult res = tryParse(R"(
-        class Point2
-            public new
-        end
-    )");
-
-    REQUIRE(1 == res.errors.size());
-    CHECK_EQ(res.errors[0].getMessage(), R"(Class properties cannot be named 'new'. Define a method named '__init' to define a constructor.)");
+    CHECK(local->local == first->localName);
 }
 
 TEST_CASE_FIXTURE(Fixture, "class_parse_errors")
@@ -3456,11 +3376,11 @@ TEST_CASE_FIXTURE(Fixture, "class_extends_basic")
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
 
     ParseResult result = tryParse(R"(
-open class Animal
+local open class Animal
     public species: string
 end
 
-class Cat extends Animal
+local class Cat extends Animal
     public meowMult: number
 end
     )");
@@ -3481,15 +3401,42 @@ end
     const AstExpr* super = cat->super;
     REQUIRE(super);
 
-    const AstExprGlobal* superGlobal = super->as<AstExprGlobal>();
-    REQUIRE(superGlobal);
+    const AstExprLocal* superLocal = super->as<AstExprLocal>();
+    REQUIRE(superLocal);
 
-    CHECK(superGlobal->name == "Animal");
+    CHECK(superLocal->local == animal->localName);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_extends_same_name_refers_to_outer_binding")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+local Foo = nil
+local class Foo extends Foo
+end
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(result.root->body.size, 2);
+
+    const AstStatLocal* outer = result.root->body.data[0]->as<AstStatLocal>();
+    REQUIRE(outer);
+
+    const AstStatClass* cls = result.root->body.data[1]->as<AstStatClass>();
+    REQUIRE(cls);
+    REQUIRE(cls->super);
+
+    const AstExprLocal* superLocal = cls->super->as<AstExprLocal>();
+    REQUIRE(superLocal);
+    CHECK(superLocal->local == outer->vars.data[0]);
+    CHECK(superLocal->local != cls->localName);
 }
 
 TEST_CASE_FIXTURE(Fixture, "class_exported_open")
 {
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+    ScopedFastFlag evs{FFlag::LuauExportValueSyntax, true};
 
     matchParseError(
         R"(
@@ -3497,7 +3444,7 @@ export open Animal
     public species: string
 end
         )",
-        "Incomplete statement: expected a class definition after 'open'"
+        "'export' must be followed by an identifier, 'function', or a class declaration"
     );
 
     matchParseError(
@@ -3526,7 +3473,7 @@ end
     const AstStatClass* animal = result.root->body.data[0]->as<AstStatClass>();
     REQUIRE(animal);
     CHECK(animal->super == nullptr);
-    CHECK(animal->exported);
+    CHECK(animal->declModifier == AstStatClass::DeclModifier::Export);
     CHECK(animal->open);
 }
 
@@ -3646,7 +3593,7 @@ TEST_CASE_FIXTURE(Fixture, "class_recovery_public_no_name_and_invalid_body_token
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
 
     ParseResult result = tryParse(R"(
-class Foo
+local class Foo
     public propone
     function methodone()
     end
@@ -3666,7 +3613,7 @@ end
     REQUIRE_EQ(result.root->body.size, 1);
     const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
     REQUIRE(cls);
-    CHECK(cls->name->name == "Foo");
+    CHECK(cls->localName->name == "Foo");
 
     REQUIRE(cls->members.size == 3);
 
@@ -3735,14 +3682,14 @@ end
 TEST_CASE_FIXTURE(Fixture, "reassigned_class")
 {
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
-    ScopedFastFlag exportFlag{FFlag::LuauExportValueSyntax, true};
+    ScopedFastFlag evs{FFlag::LuauExportValueSyntax, true};
 
     matchParseError(
         R"(
-class Animal end
+const class Animal end
 Animal = nil
         )",
-        "'Animal' refers to a class and cannot be used as a variable name (defined on line 2)" // const reassignment msg
+        "Variable 'Animal' is constant and may not be reassigned" // const reassignment msg
     );
 }
 
@@ -3823,8 +3770,6 @@ TEST_CASE_FIXTURE(Fixture, "allowed_metamethods_still_work")
             function __tostring(self) end
             function __add(self, other) end
             function __eq(self, other) end
-            -- Silly, but allowed.
-            function _(self) end
         end
     )");
 
@@ -3836,7 +3781,7 @@ TEST_CASE_FIXTURE(Fixture, "classes_can_interleave_methods_and_properties")
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
 
     ParseResult res = tryParse(R"(
-        class Student
+        local class Student
             public name: string
 
             function getname(self): string
@@ -3857,7 +3802,7 @@ TEST_CASE_FIXTURE(Fixture, "classes_can_interleave_methods_and_properties")
     REQUIRE(1 == res.root->body.size);
     const AstStatClass* cls = res.root->body.data[0]->as<AstStatClass>();
     REQUIRE(cls);
-    CHECK(cls->name->name == "Student");
+    CHECK(cls->localName->name == "Student");
 
     REQUIRE(cls->members.size == 4);
 
@@ -3906,7 +3851,7 @@ TEST_CASE_FIXTURE(Fixture, "large_classes_example")
             end
         end
 
-        local player = PlayerStats.new("John Doe")
+        local player = PlayerStats("John Doe")
         print(player.name)
         player:heal(20)
         print(player.name)
@@ -3915,32 +3860,28 @@ TEST_CASE_FIXTURE(Fixture, "large_classes_example")
     REQUIRE_EQ(result.errors.size(), 0);
 }
 
-TEST_CASE_FIXTURE(Fixture, "classes_only_work_at_top_level")
+TEST_CASE_FIXTURE(Fixture, "classes_can_be_non_top_level")
 {
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
 
-    matchParseError(
-        R"(
-            return function ()
-                class DynamicPlayer
-                    public level: number
-                end
-                return DynamicPlayer
+    ParseResult res = tryParse(R"(
+        return function ()
+            class DynamicPlayer
+                public level: number
             end
-        )",
-        "Cannot declare class 'DynamicPlayer' inside another statement or expression"
-    );
+            return DynamicPlayer
+        end
+    )");
+    REQUIRE(res.errors.empty());
 
-    matchParseError(
-        R"(
-            if math.random() > 0.5 then
-                class DynamicPlayer
-                    public level: number
-                end
+    res = tryParse(R"(
+        if math.random() > 0.5 then
+            class DynamicPlayer
+                public level: number
             end
-        )",
-        "Cannot declare class 'DynamicPlayer' inside another statement or expression"
-    );
+        end
+    )");
+    REQUIRE(res.errors.empty());
 }
 
 TEST_CASE_FIXTURE(Fixture, "classes_work_after_other_statements")
@@ -3952,7 +3893,7 @@ TEST_CASE_FIXTURE(Fixture, "classes_work_after_other_statements")
             print("I am a test case!")
         end
 
-        class Player
+        local class Player
             public health: number
         end
     )");
@@ -3962,7 +3903,7 @@ TEST_CASE_FIXTURE(Fixture, "classes_work_after_other_statements")
     REQUIRE(2 == res.root->body.size);
     const AstStatClass* cls = res.root->body.data[1]->as<AstStatClass>();
     REQUIRE(cls);
-    CHECK(cls->name->name == "Player");
+    CHECK(cls->localName->name == "Player");
 }
 
 TEST_CASE_FIXTURE(Fixture, "class_is_still_contextual")
@@ -3995,28 +3936,24 @@ TEST_CASE_FIXTURE(Fixture, "class_self_cannot_be_annotated")
     );
 }
 
-TEST_CASE_FIXTURE(Fixture, "classes_cannot_be_shadowed_by_classes")
+TEST_CASE_FIXTURE(Fixture, "classes_can_be_shadowed_by_classes")
 {
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
 
-    matchParseError(
-        R"(
+    ParseResult result = tryParse(R"(
         class Foobar
         end
 
         class Foobar
         end
-    )",
-        "A class named 'Foobar' has already been declared in this module"
-    );
+    )");
 }
 
-TEST_CASE_FIXTURE(Fixture, "classes_cannot_be_shadowed_by_classes_with_local_between")
+TEST_CASE_FIXTURE(Fixture, "classes_can_be_shadowed_by_classes_with_local_between")
 {
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
 
-    matchParseError(
-        R"(
+    ParseResult result = tryParse(R"(
         class Foobar
         end
 
@@ -4024,9 +3961,9 @@ TEST_CASE_FIXTURE(Fixture, "classes_cannot_be_shadowed_by_classes_with_local_bet
 
         class Foobar
         end
-    )",
-        "A class named 'Foobar' has already been declared in this module"
-    );
+    )");
+
+    CHECK(result.errors.empty());
 }
 
 TEST_CASE_FIXTURE(Fixture, "classes_can_be_shadowed_by_locals")
@@ -4075,10 +4012,7 @@ TEST_CASE_FIXTURE(Fixture, "classes_nested_and_repeated")
         end
     )");
 
-    // We only report one error per location, so even though "two" errors
-    // occur here (repeat name, nested), we'll only get one message.
-    REQUIRE(result.errors.size() == 1);
-    CHECK_EQ("Cannot declare class 'Foo' inside another statement or expression", result.errors[0].getMessage());
+    REQUIRE(result.errors.size() == 0);
 }
 
 TEST_CASE_FIXTURE(Fixture, "non_exported_class")
@@ -4097,7 +4031,7 @@ TEST_CASE_FIXTURE(Fixture, "non_exported_class")
 
     AstStatClass* classDecl = block->body.data[0]->as<AstStatClass>();
     REQUIRE(classDecl != nullptr);
-    CHECK(!classDecl->exported);
+    CHECK(classDecl->declModifier == AstStatClass::DeclModifier::None);
 }
 
 TEST_CASE_FIXTURE(Fixture, "export_class")
@@ -4116,7 +4050,862 @@ TEST_CASE_FIXTURE(Fixture, "export_class")
 
     AstStatClass* classDecl = block->body.data[0]->as<AstStatClass>();
     REQUIRE(classDecl != nullptr);
-    CHECK(classDecl->exported);
+    CHECK(classDecl->declModifier == AstStatClass::DeclModifier::Export);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_decl_modifiers")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauUserDefinedClasses, true}, {FFlag::LuauExportValueSyntax, true}};
+
+    ParseResult result = tryParse(R"(
+        class Bare end
+        local class Local end
+        const class Const end
+        export class Exported end
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(4, result.root->body.size);
+
+    const AstStatClass* bare = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(bare);
+    CHECK(bare->declModifier == AstStatClass::DeclModifier::None);
+    CHECK(bare->exprName->is<AstExprGlobal>());
+    CHECK(bare->getName() == "Bare");
+
+    const AstStatClass* local = result.root->body.data[1]->as<AstStatClass>();
+    REQUIRE(local);
+    CHECK(local->declModifier == AstStatClass::DeclModifier::Local);
+    CHECK(local->localName->name == "Local");
+    CHECK(!local->localName->isConst);
+    CHECK(!local->localName->isExported);
+
+    const AstStatClass* constant = result.root->body.data[2]->as<AstStatClass>();
+    REQUIRE(constant);
+    CHECK(constant->declModifier == AstStatClass::DeclModifier::Const);
+    CHECK(constant->localName->name == "Const");
+    CHECK(constant->localName->isConst);
+    CHECK(!constant->localName->isExported);
+
+    const AstStatClass* exported = result.root->body.data[3]->as<AstStatClass>();
+    REQUIRE(exported);
+    CHECK(exported->declModifier == AstStatClass::DeclModifier::Export);
+    CHECK(exported->localName->name == "Exported");
+    CHECK(exported->localName->isConst);
+    CHECK(exported->localName->isExported);
+}
+
+TEST_CASE_FIXTURE(Fixture, "open_class_with_each_decl_modifier")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauUserDefinedClasses, true}, {FFlag::LuauExportValueSyntax, true}};
+
+    ParseResult result = tryParse(R"(
+        open class Bare end
+        local open class Local end
+        const open class Const end
+        export open class Exported end
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(4, result.root->body.size);
+
+    const AstStatClass::DeclModifier expected[] = {
+        AstStatClass::DeclModifier::None,
+        AstStatClass::DeclModifier::Local,
+        AstStatClass::DeclModifier::Const,
+        AstStatClass::DeclModifier::Export,
+    };
+
+    for (size_t i = 0; i < 4; ++i)
+    {
+        const AstStatClass* cls = result.root->body.data[i]->as<AstStatClass>();
+        REQUIRE(cls);
+        CHECK(cls->open);
+        CHECK(cls->declModifier == expected[i]);
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_decl_location_includes_modifier")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string code = R"(
+        local open class Foo end
+        class Bar end
+    )";
+
+    ParseResult result = tryParse(code);
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(2, result.root->body.size);
+
+    const AstStatClass* foo = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(foo);
+    CHECK_EQ(stringAtLocation(code, foo->location), "local open class Foo end");
+    CHECK_EQ(stringAtLocation(code, foo->getNameLocation()), "Foo");
+
+    const AstStatClass* bar = result.root->body.data[1]->as<AstStatClass>();
+    REQUIRE(bar);
+    CHECK_EQ(stringAtLocation(code, bar->location), "class Bar end");
+    CHECK_EQ(stringAtLocation(code, bar->getNameLocation()), "Bar");
+}
+
+TEST_CASE_FIXTURE(Fixture, "bare_class_assigns_to_existing_local")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        local Foo = nil
+        class Foo end
+
+        local class Bar end
+        class Bar end
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(4, result.root->body.size);
+
+    const AstStatLocal* fooLocal = result.root->body.data[0]->as<AstStatLocal>();
+    REQUIRE(fooLocal);
+    const AstStatClass* fooClass = result.root->body.data[1]->as<AstStatClass>();
+    REQUIRE(fooClass);
+    const AstExprLocal* fooRef = fooClass->exprName->as<AstExprLocal>();
+    REQUIRE(fooRef);
+    CHECK(fooRef->local == fooLocal->vars.data[0]);
+    CHECK(!fooRef->upvalue);
+
+    const AstStatClass* barLocal = result.root->body.data[2]->as<AstStatClass>();
+    REQUIRE(barLocal);
+    const AstStatClass* barClass = result.root->body.data[3]->as<AstStatClass>();
+    REQUIRE(barClass);
+    const AstExprLocal* barRef = barClass->exprName->as<AstExprLocal>();
+    REQUIRE(barRef);
+    CHECK(barRef->local == barLocal->localName);
+}
+
+TEST_CASE_FIXTURE(Fixture, "bare_class_assigns_to_function_parameter_and_upvalue")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        local Outer
+        local function f(Param)
+            class Param end
+            class Outer end
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(2, result.root->body.size);
+
+    const AstStatLocal* outerLocal = result.root->body.data[0]->as<AstStatLocal>();
+    REQUIRE(outerLocal);
+    const AstStatLocalFunction* fn = result.root->body.data[1]->as<AstStatLocalFunction>();
+    REQUIRE(fn);
+    REQUIRE_EQ(2, fn->func->body->body.size);
+
+    const AstStatClass* paramClass = fn->func->body->body.data[0]->as<AstStatClass>();
+    REQUIRE(paramClass);
+    const AstExprLocal* paramRef = paramClass->exprName->as<AstExprLocal>();
+    REQUIRE(paramRef);
+    CHECK(paramRef->local == fn->func->args.data[0]);
+    CHECK(!paramRef->upvalue);
+
+    const AstStatClass* outerClass = fn->func->body->body.data[1]->as<AstStatClass>();
+    REQUIRE(outerClass);
+    const AstExprLocal* outerRef = outerClass->exprName->as<AstExprLocal>();
+    REQUIRE(outerRef);
+    CHECK(outerRef->local == outerLocal->vars.data[0]);
+    CHECK(outerRef->upvalue);
+}
+
+TEST_CASE_FIXTURE(Fixture, "bare_class_cannot_reassign_constants")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauUserDefinedClasses, true}, {FFlag::LuauExportValueSyntax, true}};
+
+    ParseResult result = matchParseError(
+        R"(
+const class Foo end
+class Foo end
+        )",
+        "Variable 'Foo' is constant and may not be reassigned"
+    );
+    REQUIRE_EQ(2, result.root->body.size);
+    const AstStatClass* reassigned = result.root->body.data[1]->as<AstStatClass>();
+    REQUIRE(reassigned);
+    CHECK(reassigned->exprName->is<AstExprError>());
+
+    matchParseError(
+        R"(
+const Foo = 1
+class Foo end
+        )",
+        "Variable 'Foo' is constant and may not be reassigned"
+    );
+
+    matchParseError(
+        R"(
+export class Foo end
+class Foo end
+        )",
+        "Variable 'Foo' is constant and may not be reassigned"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "bare_class_cannot_assign_to_local_outside_type_function")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    matchParseError(
+        R"(
+local Foo = 1
+type function tf()
+    class Foo end
+    return types.any
+end
+        )",
+        "Type function cannot assign to outer local 'Foo'"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "export_local_class_is_an_error")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauUserDefinedClasses, true}, {FFlag::LuauExportValueSyntax, true}};
+
+    matchParseError(
+        R"(
+export local class Foo end
+        )",
+        "'export' must be followed by an identifier, 'function', or a class declaration; try removing 'local'"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "local_class_is_lexically_scoped")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        do
+            local class Foo end
+            print(Foo)
+        end
+        print(Foo)
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(2, result.root->body.size);
+
+    const AstStatBlock* doBlock = result.root->body.data[0]->as<AstStatBlock>();
+    REQUIRE(doBlock);
+    REQUIRE_EQ(2, doBlock->body.size);
+
+    const AstStatClass* cls = doBlock->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+
+    const AstStatExpr* inner = doBlock->body.data[1]->as<AstStatExpr>();
+    REQUIRE(inner);
+    const AstExprCall* innerCall = inner->expr->as<AstExprCall>();
+    REQUIRE(innerCall);
+    REQUIRE_EQ(1, innerCall->args.size);
+    const AstExprLocal* innerRef = innerCall->args.data[0]->as<AstExprLocal>();
+    REQUIRE(innerRef);
+    CHECK(innerRef->local == cls->localName);
+
+    const AstStatExpr* outer = result.root->body.data[1]->as<AstStatExpr>();
+    REQUIRE(outer);
+    const AstExprCall* outerCall = outer->expr->as<AstExprCall>();
+    REQUIRE(outerCall);
+    REQUIRE_EQ(1, outerCall->args.size);
+    CHECK(outerCall->args.data[0]->is<AstExprGlobal>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "local_class_is_visible_inside_its_own_methods")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        local class Foo
+            function make()
+                return Foo
+            end
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(1, result.root->body.size);
+
+    const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    REQUIRE_EQ(1, cls->members.size);
+
+    const AstClassMethod* make = cls->members.data[0].get_if<AstClassMethod>();
+    REQUIRE(make);
+    REQUIRE_EQ(1, make->function->body->body.size);
+
+    const AstStatReturn* ret = make->function->body->body.data[0]->as<AstStatReturn>();
+    REQUIRE(ret);
+    REQUIRE_EQ(1, ret->list.size);
+    const AstExprLocal* ref = ret->list.data[0]->as<AstExprLocal>();
+    REQUIRE(ref);
+    CHECK(ref->local == cls->localName);
+    CHECK(ref->upvalue);
+}
+
+TEST_CASE_FIXTURE(Fixture, "local_class_can_shadow_local_class")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        local class Foo end
+        local class Foo end
+        print(Foo)
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(3, result.root->body.size);
+
+    const AstStatClass* first = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(first);
+    const AstStatClass* second = result.root->body.data[1]->as<AstStatClass>();
+    REQUIRE(second);
+    CHECK(first->localName != second->localName);
+
+    const AstStatExpr* use = result.root->body.data[2]->as<AstStatExpr>();
+    REQUIRE(use);
+    const AstExprCall* call = use->expr->as<AstExprCall>();
+    REQUIRE(call);
+    REQUIRE_EQ(1, call->args.size);
+    const AstExprLocal* ref = call->args.data[0]->as<AstExprLocal>();
+    REQUIRE(ref);
+    CHECK(ref->local == second->localName);
+}
+
+TEST_CASE_FIXTURE(Fixture, "classes_in_nested_blocks")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        do
+            local class A end
+        end
+
+        while true do
+            const class B end
+            break
+        end
+
+        repeat
+            class C end
+        until true
+
+        for i = 1, 2 do
+            local open class D end
+        end
+
+        for _, v in {} do
+            class E end
+        end
+
+        if math.random() > 0.5 then
+            local class F end
+        elseif math.random() > 0.5 then
+            const class G end
+        else
+            class H end
+        end
+
+        local f = function()
+            local class I end
+            return I
+        end
+
+        local class Outer
+            function method(self)
+                local class Inner end
+                class Global end
+                return Inner
+            end
+        end
+    )");
+
+    CHECK(result.errors.empty());
+}
+
+TEST_CASE_FIXTURE(Fixture, "export_class_must_be_top_level")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauUserDefinedClasses, true}, {FFlag::LuauExportValueSyntax, true}};
+
+    matchParseError(
+        R"(
+do
+    export class Foo end
+end
+        )",
+        "'export' may only be applied to top-level statements"
+    );
+
+    matchParseError(
+        R"(
+local function f()
+    export class Foo end
+end
+        )",
+        "'export' may only be applied to top-level statements"
+    );
+
+    matchParseError(
+        R"(
+local class Outer
+    function method(self)
+        export class Inner end
+    end
+end
+        )",
+        "'export' may only be applied to top-level statements"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "export_const_class_is_an_error")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauUserDefinedClasses, true}, {FFlag::LuauExportValueSyntax, true}};
+
+    ParseResult result = matchParseError(
+        R"(
+export const class Foo end
+        )",
+        "'export' must be followed by an identifier, 'function', or a class declaration; try removing 'const'"
+    );
+
+    // The class is still parsed for error recovery.
+    REQUIRE_EQ(1, result.root->body.size);
+    const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    CHECK(cls->declModifier == AstStatClass::DeclModifier::Const);
+    CHECK(cls->localName->name == "Foo");
+}
+
+TEST_CASE_FIXTURE(Fixture, "duplicate_exported_class")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauUserDefinedClasses, true}, {FFlag::LuauExportValueSyntax, true}};
+
+    matchParseError(
+        R"(
+export class Foo end
+export class Foo end
+        )",
+        "Duplicate exported identifier 'Foo'"
+    );
+
+    matchParseError(
+        R"(
+export const Foo = 1
+export class Foo end
+        )",
+        "Duplicate exported identifier 'Foo'"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_and_open_are_contextual_after_local_and_const")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        local class: number = 1
+        local open = 2
+        local open, class = 3, 4
+        const class = 5
+        local open
+    )");
+
+    REQUIRE(result.errors.empty());
+    REQUIRE_EQ(5, result.root->body.size);
+
+    for (size_t i = 0; i < 5; ++i)
+        CHECK(result.root->body.data[i]->is<AstStatLocal>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "attributes_are_not_supported_on_local_classes")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = matchParseError(
+        R"(
+@native local class Foo end
+        )",
+        "Attributes are not supported on class declarations"
+    );
+
+    REQUIRE_EQ(1, result.root->body.size);
+    const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    CHECK(cls->declModifier == AstStatClass::DeclModifier::Local);
+
+    result = matchParseError(
+        R"(
+@native const class Foo end
+        )",
+        "Attributes are not supported on class declarations"
+    );
+
+    REQUIRE_EQ(1, result.root->body.size);
+    cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    CHECK(cls->declModifier == AstStatClass::DeclModifier::Const);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_private_property")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        class Point
+            private _x: number
+            public y: number
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+
+    const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    REQUIRE(cls->members.size == 2);
+
+    auto priv = cls->members.data[0].get_if<AstClassProperty>();
+    REQUIRE(priv);
+    CHECK(priv->name == "_x");
+    CHECK(priv->access == AstClassAccess::Private);
+
+    auto pub = cls->members.data[1].get_if<AstClassProperty>();
+    REQUIRE(pub);
+    CHECK(pub->name == "y");
+    CHECK(pub->access == AstClassAccess::Public);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_private_method")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        class Point
+            private function _helper(self) end
+            public function visible(self) end
+            function unqualified(self) end
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+
+    const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    REQUIRE(cls->members.size == 3);
+
+    auto priv = cls->members.data[0].get_if<AstClassMethod>();
+    REQUIRE(priv);
+    CHECK(priv->functionName == "_helper");
+    CHECK(priv->access == AstClassAccess::Private);
+
+    auto pub = cls->members.data[1].get_if<AstClassMethod>();
+    REQUIRE(pub);
+    CHECK(pub->access == AstClassAccess::Public);
+
+    // A method with no qualifier at all is public.
+    auto unqualified = cls->members.data[2].get_if<AstClassMethod>();
+    REQUIRE(unqualified);
+    CHECK(!unqualified->qualifierLocation.has_value());
+    CHECK(unqualified->access == AstClassAccess::Public);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_private_field_access")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        class Point
+            function getX(self) return self._x end
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+
+    const AstExprIndexName* index = getMethodReturnIndexName(result);
+    REQUIRE(index);
+    CHECK(index->index == "_x");
+    CHECK(index->op == '.');
+    CHECK(index->privateAccess);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_private_method_call")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        class Point
+            function getMag(self)
+                return self:_mag()
+            end
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+
+    REQUIRE(result.root->body.size == 1);
+    const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    REQUIRE(cls->members.size == 1);
+
+    auto method = cls->members.data[0].get_if<AstClassMethod>();
+    REQUIRE(method);
+    REQUIRE(method->function->body->body.size == 1);
+
+    const AstStatReturn* ret = method->function->body->body.data[0]->as<AstStatReturn>();
+    REQUIRE(ret);
+    REQUIRE(ret->list.size == 1);
+
+    const AstExprCall* call = ret->list.data[0]->as<AstExprCall>();
+    REQUIRE(call);
+    CHECK(call->self);
+
+    const AstExprIndexName* func = call->func->as<AstExprIndexName>();
+    REQUIRE(func);
+    CHECK(func->index == "_mag");
+    CHECK(func->op == ':');
+    CHECK(func->privateAccess);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_private_access_in_nested_closure")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        class Point
+            function each(self)
+                return function() return self._x end
+            end
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+
+    REQUIRE(result.root->body.size == 1);
+    const AstStatClass* cls = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(cls);
+    REQUIRE(cls->members.size == 1);
+
+    auto method = cls->members.data[0].get_if<AstClassMethod>();
+    REQUIRE(method);
+    REQUIRE(method->function->body->body.size == 1);
+
+    const AstStatReturn* outerReturn = method->function->body->body.data[0]->as<AstStatReturn>();
+    REQUIRE(outerReturn);
+    REQUIRE(outerReturn->list.size == 1);
+
+    const AstExprFunction* closure = outerReturn->list.data[0]->as<AstExprFunction>();
+    REQUIRE(closure);
+    REQUIRE(closure->body->body.size == 1);
+
+    const AstStatReturn* innerReturn = closure->body->body.data[0]->as<AstStatReturn>();
+    REQUIRE(innerReturn);
+    REQUIRE(innerReturn->list.size == 1);
+
+    const AstExprIndexName* index = innerReturn->list.data[0]->as<AstExprIndexName>();
+    REQUIRE(index);
+    CHECK(index->privateAccess);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_private_access_in_nested_class_super")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        local class Kass
+            private _cl
+            public function f(self)
+                class Mipha extends self._cl
+                end
+            end
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+
+    REQUIRE(result.root->body.size == 1);
+    const AstStatClass* outer = result.root->body.data[0]->as<AstStatClass>();
+    REQUIRE(outer);
+    REQUIRE(outer->members.size == 2);
+
+    auto method = outer->members.data[1].get_if<AstClassMethod>();
+    REQUIRE(method);
+    REQUIRE(method->function->body->body.size == 1);
+
+    const AstStatClass* inner = method->function->body->body.data[0]->as<AstStatClass>();
+    REQUIRE(inner);
+    REQUIRE(inner->super);
+
+    const AstExprIndexName* super = inner->super->as<AstExprIndexName>();
+    REQUIRE(super);
+    CHECK(super->index == "_cl");
+    CHECK(super->privateAccess);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_private_access_only_inside_method_body")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        class Point
+        end
+        local t = {}
+        return t._x
+    )");
+
+    REQUIRE(result.errors.empty());
+
+    REQUIRE(result.root->body.size == 3);
+    const AstStatReturn* ret = result.root->body.data[2]->as<AstStatReturn>();
+    REQUIRE(ret);
+    REQUIRE(ret->list.size == 1);
+
+    const AstExprIndexName* index = ret->list.data[0]->as<AstExprIndexName>();
+    REQUIRE(index);
+    CHECK(index->index == "_x");
+    CHECK(!index->privateAccess);
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_metamethod_access_is_not_private")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    // `__`-prefixed names are metamethods and stay public even inside a method body.
+    // tests/conformance/classes.luau relies on this: it calls Animal.__tostring(self)
+    // from within a method.
+    ParseResult result = tryParse(R"(
+        class Point
+            function describe(self) return self.__tostring end
+        end
+    )");
+
+    REQUIRE(result.errors.empty());
+
+    const AstExprIndexName* index = getMethodReturnIndexName(result);
+    REQUIRE(index);
+    CHECK(index->index == "__tostring");
+    CHECK(!index->privateAccess);
+}
+
+TEST_CASE_FIXTURE(Fixture, "private_class_field_must_begin_with_underscore")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    matchParseError(
+        R"(
+class Hello
+    private x: number
+end
+        )",
+        "Private class properties must begin with '_'"
+    );
+
+    matchParseError(
+        R"(
+class Hello
+    private function helper(self) end
+end
+        )",
+        "Private class properties must begin with '_'"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "private_class_field_cannot_start_with_double_underscore")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    matchParseError(
+        R"(
+class Hello
+    private __x: number
+end
+        )",
+        "Private class properties cannot start with '__'"
+    );
+
+    // Takes precedence over the metamethod allowlist: `__eq` is a valid metamethod name, but not a valid private field name.
+    matchParseError(
+        R"(
+class Hello
+    private function __eq(self, other) end
+end
+        )",
+        "Private class properties cannot start with '__'"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "public_class_field_cannot_begin_with_underscore")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    matchParseError(
+        R"(
+class Hello
+    public _x: number
+end
+        )",
+        "Public class properties cannot begin with '_'"
+    );
+
+    matchParseError(
+        R"(
+class Hello
+    public function _helper(self) end
+end
+        )",
+        "Public class properties cannot begin with '_'"
+    );
+
+    // An unqualified method is public, so the same rule applies.
+    matchParseError(
+        R"(
+class Hello
+    function _helper(self) end
+end
+        )",
+        "Public class properties cannot begin with '_'"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "public_metamethods_are_allowed")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    ParseResult result = tryParse(R"(
+        class Hello
+            function __tostring(self) return "hello" end
+        end
+    )");
+
+    CHECK(result.errors.empty());
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_cannot_declare_more_than_256_private_properties")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = "class Hello\n";
+    for (int i = 0; i < 257; i++)
+        source += "    private _p" + std::to_string(i) + "\n";
+    source += "end\n";
+
+    matchParseError(source, "Exceeded the maximum of 255 private fields in a class");
+}
+
+TEST_CASE_FIXTURE(Fixture, "class_cannot_declare_more_than_256_private_methods")
+{
+    ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
+
+    std::string source = "class Hello\n";
+    for (int i = 0; i < 257; i++)
+        source += "    private function _m" + std::to_string(i) + "(self) end\n";
+    source += "end\n";
+
+    matchParseError(source, "Exceeded the maximum of 255 private methods in a class");
 }
 
 TEST_CASE_FIXTURE(Fixture, "expr_group_with_cst")
@@ -4174,8 +4963,6 @@ TEST_CASE_FIXTURE(Fixture, "type_group_with_cst")
 
 TEST_CASE_FIXTURE(Fixture, "type_pack_explicit_with_cst")
 {
-    ScopedFastFlag sff{FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens, true};
-
     ParseOptions parseOptions;
     parseOptions.storeCstData = true;
 
@@ -4202,9 +4989,86 @@ TEST_CASE_FIXTURE(Fixture, "type_pack_explicit_with_cst")
     CHECK_EQ(cstNode->commaPositions.data[0], Position{0, 22});
 }
 
+TEST_CASE_FIXTURE(Fixture, "type_group_in_type_arguments_location_includes_parentheses")
+{
+    ScopedFastFlag sff{FFlag::LuauTypeGroupInTypeArgumentsLocation, true};
+
+    struct TestCase
+    {
+        std::string source;
+        std::string_view expected;
+        bool isUnion;
+    };
+
+    TestCase cases[] = {
+        {"type T = G<(string | number)?>", "(string | number)", true},
+        {"type T = G<(A) | B>", "(A)", true},
+        {"type T = G<(A) & B>", "(A)", false},
+    };
+
+    for (const TestCase& testCase : cases)
+    {
+        const std::string& source = testCase.source;
+        CAPTURE(source);
+
+        ParseResult result = parseEx(source);
+        REQUIRE(result.root);
+
+        auto typeAlias = result.root->body.data[0]->as<AstStatTypeAlias>();
+        REQUIRE(typeAlias);
+        auto reference = typeAlias->type->as<AstTypeReference>();
+        REQUIRE(reference);
+        REQUIRE_EQ(reference->parameters.size, 1);
+
+        AstType* parameter = reference->parameters.data[0].type;
+        REQUIRE(parameter);
+        AstArray<AstType*> members;
+        if (testCase.isUnion)
+        {
+            auto unionTy = parameter->as<AstTypeUnion>();
+            REQUIRE(unionTy);
+            members = unionTy->types;
+        }
+        else
+        {
+            auto intersectionTy = parameter->as<AstTypeIntersection>();
+            REQUIRE(intersectionTy);
+            members = intersectionTy->types;
+        }
+        REQUIRE_GE(members.size, 1);
+
+        auto group = members.data[0]->as<AstTypeGroup>();
+        REQUIRE(group);
+        CHECK_EQ(stringAtLocation(source, group->location), testCase.expected);
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "type_group_in_explicit_type_arguments_location_includes_parentheses")
+{
+    ScopedFastFlag sff{FFlag::LuauTypeGroupInTypeArgumentsLocation, true};
+
+    std::string source = "local x = f<<(string | number)?>>()";
+
+    ParseResult result = parseEx(source);
+    REQUIRE(result.root);
+
+    AstStatLocal* local = result.root->body.data[0]->as<AstStatLocal>();
+    REQUIRE(local);
+    AstExprCall* call = local->values.data[0]->as<AstExprCall>();
+    REQUIRE(call);
+    AstExprInstantiate* instantiate = call->func->as<AstExprInstantiate>();
+    REQUIRE(instantiate);
+    REQUIRE_EQ(instantiate->typeArguments.size, 1);
+
+    auto unionTy = instantiate->typeArguments.data[0].type->as<AstTypeUnion>();
+    REQUIRE(unionTy);
+    auto group = unionTy->types.data[0]->as<AstTypeGroup>();
+    REQUIRE(group);
+    CHECK_EQ(stringAtLocation(source, group->location), "(string | number)");
+}
+
 TEST_CASE_FIXTURE(Fixture, "optional_return_type_pack_with_cst_func_return")
 {
-    ScopedFastFlag sff2{FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens, true};
     ParseOptions parseOptions;
     parseOptions.storeCstData = true;
 
@@ -5345,11 +6209,11 @@ end)");
     checkAttribute(attributes.data[0], AstAttr::Type::Checked, Location(Position(1, 0), Position(1, 8)));
 }
 
-TEST_CASE_FIXTURE(Fixture, "parse_debugnoinline_on_local_function")
+TEST_CASE_FIXTURE(Fixture, "parse_noinline_on_local_function")
 {
-    ScopedFastFlag noInline{FFlag::DebugLuauNoInline, true};
+    ScopedFastFlag noInline{FFlag::LuauNoInline, true};
     AstStatBlock* stat = parse(R"(
-    @debugnoinline
+    @noinline
 local function hello(x, y)
     return x + y
 end)");
@@ -5363,11 +6227,24 @@ end)");
 
     CHECK_EQ(attributes.size, 1);
 
-    checkAttribute(attributes.data[0], AstAttr::Type::DebugNoinline, Location(Position(1, 4), Position(1, 18)));
+    checkAttribute(attributes.data[0], AstAttr::Type::NoInline, Location(Position(1, 4), Position(1, 13)));
 }
 
-TEST_CASE_FIXTURE(Fixture, "debugnoinline_not_allowed_without_flag")
+TEST_CASE_FIXTURE(Fixture, "noinline_not_allowed_without_flag")
 {
+    ScopedFastFlag noInline{FFlag::LuauNoInline, false};
+    ParseResult result = tryParse(R"(
+@noinline
+local function hello(x, y)
+    return x + y
+end)");
+
+    checkFirstErrorForAttributes(result.errors, 1, Location(Position(1, 0), Position(1, 9)), "Invalid attribute '@noinline'");
+}
+
+TEST_CASE_FIXTURE(Fixture, "debugnoinline_is_not_an_attribute")
+{
+    ScopedFastFlag noInline{FFlag::LuauNoInline, true};
     ParseResult result = tryParse(R"(
 @debugnoinline
 local function hello(x, y)
@@ -6251,5 +7128,1216 @@ TEST_CASE_FIXTURE(Fixture, "extern_read_write_attributes")
     CHECK_EQ(declaredExternType->props.data[3].access, AstTableAccess::ReadWrite);
 }
 
-// TODO unit tests for various parse errors.
+TEST_CASE_FIXTURE(Fixture, "parse_if_local")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if local x = getValue() then
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    CHECK(ifStat->conditionLocal != nullptr);
+    CHECK(ifStat->conditionLocal->name == "x");
+    CHECK_FALSE(ifStat->conditionIsConst);
+    CHECK(ifStat->condition != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_const")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if const y = getValue() then
+            print(y)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    CHECK(ifStat->conditionLocal != nullptr);
+    CHECK(ifStat->conditionLocal->name == "y");
+    CHECK(ifStat->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_with_annotation")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if local x: number = getValue() then
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    CHECK(ifStat->conditionLocal != nullptr);
+    CHECK(ifStat->conditionLocal->annotation != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_elseif_local")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if local x = a() then
+            print(x)
+        elseif local y = b() then
+            print(y)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    CHECK(ifStat->conditionLocal != nullptr);
+    CHECK(ifStat->conditionLocal->name == "x");
+
+    AstStatIf* elseifStat = ifStat->elsebody->as<AstStatIf>();
+    REQUIRE(elseifStat != nullptr);
+    CHECK(elseifStat->conditionLocal != nullptr);
+    CHECK(elseifStat->conditionLocal->name == "y");
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_const_compat")
+{
+    AstStatBlock* block = parse(R"(
+        if const then
+            print(y)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    CHECK(ifStat->conditionLocal == nullptr);
+    CHECK(!ifStat->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_error_missing_equals")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    matchParseError("if local x then end", "Expected '=' when parsing if local declaration, got 'then'");
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_error_multiple_bindings")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    matchParseError(
+        "if local x, y = getValue() then end", "Expected '=' after variable name in 'if local', got ','; only a single binding is allowed"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_disabled_flag")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, false};
+
+    // With flag disabled, `if local` should fail to parse
+    matchParseError("if local x = getValue() then end", "Expected identifier when parsing expression, got 'local'");
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_interleaved_with_non_initializers")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if a() then
+            print(1)
+        elseif local y = b() then
+            print(y)
+        elseif c() then
+            print(3)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+
+    AstStatIf* head = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(head != nullptr);
+    CHECK(head->conditionLocal == nullptr);
+
+    AstStatIf* firstElseif = head->elsebody->as<AstStatIf>();
+    REQUIRE(firstElseif != nullptr);
+    REQUIRE(firstElseif->conditionLocal != nullptr);
+    CHECK(firstElseif->conditionLocal->name == "y");
+
+    AstStatIf* secondElseif = firstElseif->elsebody->as<AstStatIf>();
+    REQUIRE(secondElseif != nullptr);
+    CHECK(secondElseif->conditionLocal == nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_deeply_nested_if_local")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    constexpr int depth = 64;
+
+    std::string src = "if local v0 = f() then\n";
+    for (int i = 1; i < depth; ++i)
+        src += "elseif local v" + std::to_string(i) + " = f() then\n";
+    src += "end\n";
+
+    AstStatBlock* block = parse(src);
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+
+    int count = 0;
+    for (AstStatIf* current = block->body.data[0]->as<AstStatIf>(); current != nullptr;
+         current = current->elsebody ? current->elsebody->as<AstStatIf>() : nullptr)
+    {
+        REQUIRE(current->conditionLocal != nullptr);
+        ++count;
+    }
+
+    CHECK(count == depth);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_const_with_annotation")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if const x: number = getValue() then
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    REQUIRE(ifStat->conditionLocal != nullptr);
+    CHECK(ifStat->conditionLocal->name == "x");
+    CHECK(ifStat->conditionIsConst);
+    CHECK(ifStat->conditionLocal->annotation != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_elseif_const")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if local x = a() then
+            print(x)
+        elseif const y = b() then
+            print(y)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    REQUIRE(ifStat->conditionLocal != nullptr);
+    CHECK_FALSE(ifStat->conditionIsConst);
+
+    AstStatIf* elseifStat = ifStat->elsebody->as<AstStatIf>();
+    REQUIRE(elseifStat != nullptr);
+    REQUIRE(elseifStat->conditionLocal != nullptr);
+    CHECK(elseifStat->conditionLocal->name == "y");
+    CHECK(elseifStat->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_with_else_block")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if local x = getValue() then
+            print(x)
+        else
+            print("nope")
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    REQUIRE(ifStat->conditionLocal != nullptr);
+
+    AstStatBlock* elseBlock = ifStat->elsebody->as<AstStatBlock>();
+    REQUIRE(elseBlock != nullptr);
+    CHECK(elseBlock->hasEnd);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_condition_keyword_location")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse("if local x = v then end");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    REQUIRE(ifStat->conditionKeywordLocation.has_value());
+
+    CHECK_EQ(*ifStat->conditionKeywordLocation, (Location{{0, 3}, {0, 8}}));
+
+    block = parse("if const x = v then end");
+    REQUIRE(block != nullptr);
+    ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    REQUIRE(ifStat->conditionKeywordLocation.has_value());
+
+    CHECK_EQ(*ifStat->conditionKeywordLocation, (Location{{0, 3}, {0, 8}}));
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_condition_is_if_else_expr")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if local x = if a then b else c then
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* ifStat = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    REQUIRE(ifStat->conditionLocal != nullptr);
+    CHECK(ifStat->condition->is<AstExprIfElse>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_nested_binding_in_then_block")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        if local x = a() then
+            if local y = b() then
+                print(x, y)
+            end
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatIf* outer = block->body.data[0]->as<AstStatIf>();
+    REQUIRE(outer != nullptr);
+    REQUIRE(outer->conditionLocal != nullptr);
+    CHECK(outer->conditionLocal->name == "x");
+
+    REQUIRE(outer->thenbody != nullptr);
+    REQUIRE(outer->thenbody->body.size == 1);
+    AstStatIf* inner = outer->thenbody->body.data[0]->as<AstStatIf>();
+    REQUIRE(inner != nullptr);
+    REQUIRE(inner->conditionLocal != nullptr);
+    CHECK(inner->conditionLocal->name == "y");
+
+    CHECK(inner->conditionLocal != outer->conditionLocal);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_const_error_multiple_bindings")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    matchParseError(
+        "if const x, y = getValue() then end", "Expected '=' after variable name in 'if local', got ','; only a single binding is allowed"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_expression")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStat* stat = parse("return if local x = getValue() then x else 0");
+
+    REQUIRE(stat != nullptr);
+    AstStatReturn* str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
+    REQUIRE(str != nullptr);
+    CHECK(str->list.size == 1);
+    AstExprIfElse* ifElseExpr = str->list.data[0]->as<AstExprIfElse>();
+    REQUIRE(ifElseExpr != nullptr);
+    REQUIRE(ifElseExpr->conditionLocal != nullptr);
+    CHECK(ifElseExpr->conditionLocal->name == "x");
+    CHECK_FALSE(ifElseExpr->conditionIsConst);
+    CHECK(ifElseExpr->condition != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_const_expression")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStat* stat = parse("return if const y = getValue() then y else 0");
+
+    REQUIRE(stat != nullptr);
+    AstStatReturn* str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
+    REQUIRE(str != nullptr);
+    AstExprIfElse* ifElseExpr = str->list.data[0]->as<AstExprIfElse>();
+    REQUIRE(ifElseExpr != nullptr);
+    REQUIRE(ifElseExpr->conditionLocal != nullptr);
+    CHECK(ifElseExpr->conditionLocal->name == "y");
+    CHECK(ifElseExpr->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_const_expression_compat")
+{
+    AstStat* stat = parse("return if const then y else 0");
+
+    REQUIRE(stat != nullptr);
+    AstStatReturn* str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
+    REQUIRE(str != nullptr);
+    AstExprIfElse* ifElseExpr = str->list.data[0]->as<AstExprIfElse>();
+    REQUIRE(ifElseExpr != nullptr);
+    REQUIRE(ifElseExpr->conditionLocal == nullptr);
+    CHECK(!ifElseExpr->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_expression_with_annotation")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStat* stat = parse("return if local x: number = getValue() then x else 0");
+
+    REQUIRE(stat != nullptr);
+    AstStatReturn* str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
+    REQUIRE(str != nullptr);
+    AstExprIfElse* ifElseExpr = str->list.data[0]->as<AstExprIfElse>();
+    REQUIRE(ifElseExpr != nullptr);
+    REQUIRE(ifElseExpr->conditionLocal != nullptr);
+    CHECK(ifElseExpr->conditionLocal->annotation != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_elseif_local_expression")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStat* stat = parse("return if local x = a() then x elseif const y = b() then y else 0");
+
+    REQUIRE(stat != nullptr);
+    AstStatReturn* str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
+    REQUIRE(str != nullptr);
+    AstExprIfElse* ifElseExpr = str->list.data[0]->as<AstExprIfElse>();
+    REQUIRE(ifElseExpr != nullptr);
+    REQUIRE(ifElseExpr->conditionLocal != nullptr);
+    CHECK(ifElseExpr->conditionLocal->name == "x");
+    CHECK_FALSE(ifElseExpr->conditionIsConst);
+
+    AstExprIfElse* elseifExpr = ifElseExpr->falseExpr->as<AstExprIfElse>();
+    REQUIRE(elseifExpr != nullptr);
+    REQUIRE(elseifExpr->conditionLocal != nullptr);
+    CHECK(elseifExpr->conditionLocal->name == "y");
+    CHECK(elseifExpr->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_expression_binding_not_visible_in_else")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStat* stat = parse("return if local x = getValue() then x else x");
+
+    REQUIRE(stat != nullptr);
+    AstStatReturn* str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
+    REQUIRE(str != nullptr);
+    AstExprIfElse* ifElseExpr = str->list.data[0]->as<AstExprIfElse>();
+    REQUIRE(ifElseExpr != nullptr);
+    REQUIRE(ifElseExpr->conditionLocal != nullptr);
+
+    AstExprLocal* trueLocal = ifElseExpr->trueExpr->as<AstExprLocal>();
+    REQUIRE(trueLocal != nullptr);
+    CHECK(trueLocal->local == ifElseExpr->conditionLocal);
+
+    CHECK(ifElseExpr->falseExpr->as<AstExprGlobal>() != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_expression_error_multiple_bindings")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    matchParseError(
+        "return if local x, y = getValue() then x else 0", "Expected '=' after variable name in 'if local', got ','; only a single binding is allowed"
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_if_local_expression_nested_in_true_branch")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalIfLocalSyntax, true};
+
+    AstStat* stat = parse("return if local x = a() then (if local y = b() then y else 0) else -1");
+
+    REQUIRE(stat != nullptr);
+    AstStatReturn* str = stat->as<AstStatBlock>()->body.data[0]->as<AstStatReturn>();
+    REQUIRE(str != nullptr);
+    AstExprIfElse* outer = str->list.data[0]->as<AstExprIfElse>();
+    REQUIRE(outer != nullptr);
+    REQUIRE(outer->conditionLocal != nullptr);
+    CHECK(outer->conditionLocal->name == "x");
+
+    AstExprGroup* group = outer->trueExpr->as<AstExprGroup>();
+    REQUIRE(group != nullptr);
+    AstExprIfElse* inner = group->expr->as<AstExprIfElse>();
+    REQUIRE(inner != nullptr);
+    REQUIRE(inner->conditionLocal != nullptr);
+    CHECK(inner->conditionLocal->name == "y");
+    CHECK(inner->conditionLocal != outer->conditionLocal);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_local")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        while local x = getValue() do
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatWhile* whileStat = block->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    CHECK(whileStat->conditionLocal != nullptr);
+    CHECK(whileStat->conditionLocal->name == "x");
+    CHECK(whileStat->condition != nullptr);
+    CHECK(whileStat->hasDo);
+    CHECK_FALSE(whileStat->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_const")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        while const x = getValue() do
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatWhile* whileStat = block->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    CHECK(whileStat->conditionLocal != nullptr);
+    CHECK(whileStat->conditionLocal->name == "x");
+    CHECK(whileStat->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_const_with_annotation")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        while const x: number = getValue() do
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatWhile* whileStat = block->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    REQUIRE(whileStat->conditionLocal != nullptr);
+    CHECK(whileStat->conditionLocal->annotation != nullptr);
+    CHECK(whileStat->conditionIsConst);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_const_compat")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    // `const` not followed by a binding name is a plain condition expression (the global `const`),
+    // not a `while const` binding, keeping `const` usable as an ordinary identifier
+    AstStatBlock* block = parse(R"(
+        while const do
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatWhile* whileStat = block->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    CHECK(whileStat->conditionLocal == nullptr);
+    CHECK_FALSE(whileStat->conditionIsConst);
+    CHECK(whileStat->condition->as<AstExprGlobal>() != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_local_with_annotation")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        while local x: number = getValue() do
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatWhile* whileStat = block->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    REQUIRE(whileStat->conditionLocal != nullptr);
+    CHECK(whileStat->conditionLocal->annotation != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_local_binding_visible_in_body")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        while local x = getValue() do
+            print(x)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    AstStatWhile* whileStat = block->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    REQUIRE(whileStat->conditionLocal != nullptr);
+
+    // the `x` referenced inside the body resolves to the condition binding
+    AstStatExpr* stmt = whileStat->body->body.data[0]->as<AstStatExpr>();
+    REQUIRE(stmt != nullptr);
+    AstExprCall* call = stmt->expr->as<AstExprCall>();
+    REQUIRE(call != nullptr);
+    REQUIRE(call->args.size == 1);
+    AstExprLocal* arg = call->args.data[0]->as<AstExprLocal>();
+    REQUIRE(arg != nullptr);
+    CHECK(arg->local == whileStat->conditionLocal);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_local_binding_not_visible_in_condition")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    // `x` in the condition is the outer global, not the loop binding, since the binding is pushed
+    // only after the condition is parsed
+    AstStatBlock* block = parse(R"(
+        while local x = x do
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    AstStatWhile* whileStat = block->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    REQUIRE(whileStat->conditionLocal != nullptr);
+    CHECK(whileStat->condition->as<AstExprGlobal>() != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_local_nested")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        while local x = a() do
+            while local y = b() do
+                print(x, y)
+            end
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    AstStatWhile* outer = block->body.data[0]->as<AstStatWhile>();
+    REQUIRE(outer != nullptr);
+    REQUIRE(outer->conditionLocal != nullptr);
+    CHECK(outer->conditionLocal->name == "x");
+
+    AstStatWhile* inner = outer->body->body.data[0]->as<AstStatWhile>();
+    REQUIRE(inner != nullptr);
+    REQUIRE(inner->conditionLocal != nullptr);
+    CHECK(inner->conditionLocal->name == "y");
+    CHECK(inner->conditionLocal != outer->conditionLocal);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_local_cst_annotation_colon_position")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    ParseOptions parseOptions;
+    parseOptions.storeCstData = true;
+
+    ParseResult result = parseEx("while local x: number = y do end", parseOptions);
+    REQUIRE(result.root);
+    REQUIRE_EQ(1, result.root->body.size);
+
+    auto whileStat = result.root->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat);
+    auto baseCstNode = result.cstNodeMap.find(whileStat);
+    REQUIRE(baseCstNode);
+    auto cstNode = (*baseCstNode)->as<CstStatWhile>();
+    REQUIRE(cstNode);
+    CHECK_EQ(cstNode->annotationColonPosition, Position{0, 13});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_while_const_cst_annotation_colon_position")
+{
+    ScopedFastFlag sff = {FFlag::LuauExperimentalWhileLocalSyntax, true};
+
+    ParseOptions parseOptions;
+    parseOptions.storeCstData = true;
+
+    // `const` and `local` are both 5 chars, so the annotation colon lands at the same column as while-local.
+    ParseResult result = parseEx("while const x: number = y do end", parseOptions);
+    REQUIRE(result.root);
+    REQUIRE_EQ(1, result.root->body.size);
+
+    auto whileStat = result.root->body.data[0]->as<AstStatWhile>();
+    REQUIRE(whileStat);
+    auto baseCstNode = result.cstNodeMap.find(whileStat);
+    REQUIRE(baseCstNode);
+    auto cstNode = (*baseCstNode)->as<CstStatWhile>();
+    REQUIRE(cstNode);
+    CHECK_EQ(cstNode->annotationColonPosition, Position{0, 13});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse("try x() catch e then end");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK_EQ(tryCatch->location, Location{{0, 0}, {0, 24}});
+
+    CHECK_EQ(tryCatch->tryBody->location, Location{{0, 3}, {0, 8}});
+    CHECK(tryCatch->tryBody->hasEnd);
+    REQUIRE(tryCatch->tryBody->body.size == 1);
+    AstStatExpr* tryStat = tryCatch->tryBody->body.data[0]->as<AstStatExpr>();
+    REQUIRE(tryStat != nullptr);
+    CHECK(tryStat->expr->is<AstExprCall>());
+
+    REQUIRE(tryCatch->catchVar != nullptr);
+    CHECK(tryCatch->catchVar->name == "e");
+    CHECK_EQ(tryCatch->catchVar->location, Location{{0, 14}, {0, 15}});
+    CHECK(tryCatch->catchVar->annotation == nullptr);
+
+    CHECK_EQ(tryCatch->catchBody->location, Location{{0, 20}, {0, 21}});
+    CHECK(tryCatch->catchBody->hasEnd);
+    CHECK(tryCatch->catchBody->body.size == 0);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_with_statements")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        try
+            local a = 1
+            a += f()
+        catch err then
+            print(err)
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+
+    REQUIRE(tryCatch->tryBody->body.size == 2);
+    AstStatLocal* local = tryCatch->tryBody->body.data[0]->as<AstStatLocal>();
+    REQUIRE(local != nullptr);
+    AstStatCompoundAssign* compound = tryCatch->tryBody->body.data[1]->as<AstStatCompoundAssign>();
+    REQUIRE(compound != nullptr);
+    AstExprLocal* target = compound->var->as<AstExprLocal>();
+    REQUIRE(target != nullptr);
+    CHECK(target->local == local->vars.data[0]);
+
+    REQUIRE(tryCatch->catchBody->body.size == 1);
+    AstStatExpr* catchStat = tryCatch->catchBody->body.data[0]->as<AstStatExpr>();
+    REQUIRE(catchStat != nullptr);
+    AstExprCall* call = catchStat->expr->as<AstExprCall>();
+    REQUIRE(call != nullptr);
+    REQUIRE(call->args.size == 1);
+    AstExprLocal* arg = call->args.data[0]->as<AstExprLocal>();
+    REQUIRE(arg != nullptr);
+    CHECK(arg->local == tryCatch->catchVar);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_nested")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        try
+            try
+                f()
+            catch a then
+                g()
+            end
+        catch b then
+            h()
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* outer = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(outer != nullptr);
+    CHECK_EQ(outer->location, Location{{1, 8}, {9, 11}});
+    CHECK(outer->catchVar->name == "b");
+    CHECK_EQ(outer->catchVar->location, Location{{7, 14}, {7, 15}});
+    CHECK(outer->catchBody->body.size == 1);
+
+    REQUIRE(outer->tryBody->body.size == 1);
+    AstStatTryCatch* inner = outer->tryBody->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(inner != nullptr);
+    CHECK_EQ(inner->location, Location{{2, 12}, {6, 15}});
+    CHECK(inner->catchVar->name == "a");
+    CHECK_EQ(inner->catchVar->location, Location{{4, 18}, {4, 19}});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_in_loop")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        for _, v in t do
+            try f(v) catch e then continue end
+        end
+        while true do
+            try break catch e then continue end
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 2);
+
+    AstStatForIn* forIn = block->body.data[0]->as<AstStatForIn>();
+    REQUIRE(forIn != nullptr);
+    REQUIRE(forIn->body->body.size == 1);
+    AstStatTryCatch* forTry = forIn->body->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(forTry != nullptr);
+    REQUIRE(forTry->catchBody->body.size == 1);
+    CHECK(forTry->catchBody->body.data[0]->is<AstStatContinue>());
+
+    // `break` is a last statement, so the try body ends right before `catch`
+    AstStatWhile* whileStat = block->body.data[1]->as<AstStatWhile>();
+    REQUIRE(whileStat != nullptr);
+    REQUIRE(whileStat->body->body.size == 1);
+    AstStatTryCatch* whileTry = whileStat->body->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(whileTry != nullptr);
+    REQUIRE(whileTry->tryBody->body.size == 1);
+    CHECK(whileTry->tryBody->body.data[0]->is<AstStatBreak>());
+    REQUIRE(whileTry->catchBody->body.size == 1);
+    CHECK(whileTry->catchBody->body.data[0]->is<AstStatContinue>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_return_before_catch")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        local function f()
+            try return catch e then end
+            try return 1 catch e then end
+            try
+                if x then return end
+                return
+            catch err then
+                return err
+            end
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatLocalFunction* func = block->body.data[0]->as<AstStatLocalFunction>();
+    REQUIRE(func != nullptr);
+    AstArray<AstStat*> body = func->func->body->body;
+    REQUIRE(body.size == 3);
+
+    AstStatTryCatch* bare = body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(bare != nullptr);
+    REQUIRE(bare->tryBody->body.size == 1);
+    AstStatReturn* bareReturn = bare->tryBody->body.data[0]->as<AstStatReturn>();
+    REQUIRE(bareReturn != nullptr);
+    CHECK(bareReturn->list.size == 0);
+    CHECK(bare->catchVar->name == "e");
+
+    AstStatTryCatch* withValue = body.data[1]->as<AstStatTryCatch>();
+    REQUIRE(withValue != nullptr);
+    REQUIRE(withValue->tryBody->body.size == 1);
+    AstStatReturn* valueReturn = withValue->tryBody->body.data[0]->as<AstStatReturn>();
+    REQUIRE(valueReturn != nullptr);
+    CHECK(valueReturn->list.size == 1);
+
+    AstStatTryCatch* multiline = body.data[2]->as<AstStatTryCatch>();
+    REQUIRE(multiline != nullptr);
+    REQUIRE(multiline->tryBody->body.size == 2);
+    CHECK(multiline->tryBody->body.data[0]->is<AstStatIf>());
+    AstStatReturn* lastReturn = multiline->tryBody->body.data[1]->as<AstStatReturn>();
+    REQUIRE(lastReturn != nullptr);
+    CHECK(lastReturn->list.size == 0);
+    CHECK(multiline->catchVar->name == "err");
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_empty_body")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse("try catch _ then end");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK_EQ(tryCatch->location, Location{{0, 0}, {0, 20}});
+    CHECK(tryCatch->tryBody->body.size == 0);
+    CHECK(tryCatch->catchVar->name == "_");
+    CHECK_EQ(tryCatch->catchVar->location, Location{{0, 10}, {0, 11}});
+    CHECK(tryCatch->catchBody->body.size == 0);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_scoping")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // try body locals are not visible in the catch body, and the catch variable is not visible after the statement
+    AstStatBlock* block = parse(R"(
+        try
+            local a = 1
+        catch e then
+            print(a, e)
+        end
+        print(a, e)
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 2);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+
+    REQUIRE(tryCatch->catchBody->body.size == 1);
+    AstExprCall* catchCall = tryCatch->catchBody->body.data[0]->as<AstStatExpr>()->expr->as<AstExprCall>();
+    REQUIRE(catchCall != nullptr);
+    REQUIRE(catchCall->args.size == 2);
+    CHECK(catchCall->args.data[0]->is<AstExprGlobal>());
+    AstExprLocal* catchArg = catchCall->args.data[1]->as<AstExprLocal>();
+    REQUIRE(catchArg != nullptr);
+    CHECK(catchArg->local == tryCatch->catchVar);
+
+    AstExprCall* afterCall = block->body.data[1]->as<AstStatExpr>()->expr->as<AstExprCall>();
+    REQUIRE(afterCall != nullptr);
+    REQUIRE(afterCall->args.size == 2);
+    CHECK(afterCall->args.data[0]->is<AstExprGlobal>());
+    CHECK(afterCall->args.data[1]->is<AstExprGlobal>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_catch_statements_in_body")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // `catch` only ends the try body when a name or `then` follows it
+    AstStatBlock* block = parse(R"(
+        try
+            catch(x)
+            catch.y = 1
+            catch "s"
+            catch = 1
+            catch:m()
+            catch, z = 1, 2
+        catch err then
+        end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK(tryCatch->catchVar->name == "err");
+
+    AstArray<AstStat*> body = tryCatch->tryBody->body;
+    REQUIRE(body.size == 6);
+    CHECK(body.data[0]->as<AstStatExpr>()->expr->is<AstExprCall>());
+    CHECK(body.data[1]->as<AstStatAssign>()->vars.data[0]->is<AstExprIndexName>());
+    CHECK(body.data[2]->as<AstStatExpr>()->expr->is<AstExprCall>());
+    CHECK(body.data[3]->as<AstStatAssign>()->vars.data[0]->is<AstExprGlobal>());
+    CHECK(body.data[4]->as<AstStatExpr>()->expr->is<AstExprCall>());
+    CHECK(body.data[5]->as<AstStatAssign>()->vars.size == 2);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_catch_in_nested_block_does_not_end_try")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    matchParseError(
+        "try do catch e end catch err then end", "Incomplete statement: expected assignment or a function call", Location{{0, 7}, {0, 12}}
+    );
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_try_as_identifier")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    const char* sources[] = {
+        "try(x)",
+        "try.x = 1",
+        "try = 1",
+        "try, b = 1, 2",
+        "try += 1",
+        "try ..= 's'",
+        "try 's'",
+        "try [[s]]",
+        "try {}",
+        "try[1] = 2",
+        "try:m()",
+        "try<<number>>()",
+        "local try = 1",
+        "function try() end",
+        "local function f(try) return try end",
+    };
+
+    for (const char* source : sources)
+    {
+        CAPTURE(source);
+        AstStatBlock* block = parse(source);
+        REQUIRE(block != nullptr);
+        REQUIRE(block->body.size == 1);
+        CHECK(!block->body.data[0]->is<AstStatTryCatch>());
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_string_calls")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // `try "foo"` and `catch "bar"` are calls with a string argument, not a try block
+    AstStatBlock* block = parse(R"(try "foo" catch "bar")");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 2);
+    for (AstStat* stat : block->body)
+    {
+        AstStatExpr* statExpr = stat->as<AstStatExpr>();
+        REQUIRE(statExpr != nullptr);
+        AstExprCall* call = statExpr->expr->as<AstExprCall>();
+        REQUIRE(call != nullptr);
+        REQUIRE(call->args.size == 1);
+        CHECK(call->args.data[0]->is<AstExprConstantString>());
+    }
+
+    CHECK(block->body.data[0]->as<AstStatExpr>()->expr->as<AstExprCall>()->func->as<AstExprGlobal>()->name == "try");
+    CHECK(block->body.data[1]->as<AstStatExpr>()->expr->as<AstExprCall>()->func->as<AstExprGlobal>()->name == "catch");
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_try_call_on_next_line")
+{
+    // `try` followed by `(` on the next line is still parsed as an ambiguous call, with or without the flag
+    const char* message =
+        "Ambiguous syntax: this looks like an argument list for a function call, but could also be a start of new statement; use ';' to separate "
+        "statements";
+
+    {
+        ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, false};
+        matchParseError("try\n(x)", message, Location{{1, 0}, {1, 1}});
+    }
+
+    {
+        ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+        matchParseError("try\n(x)", message, Location{{1, 0}, {1, 1}});
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_body_cannot_start_with_paren")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // `try (` is a call to `try`, so a try body can't start with `(`; wrapping the statement in `do ... end` works
+    matchParseError("try (f or g)() catch e then end", "Incomplete statement: expected assignment or a function call", Location{{0, 15}, {0, 20}});
+
+    AstStatBlock* block = parse("try do (f or g)() end catch e then end");
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 1);
+    AstStatTryCatch* tryCatch = block->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    REQUIRE(tryCatch->tryBody->body.size == 1);
+    CHECK(tryCatch->tryBody->body.data[0]->is<AstStatBlock>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_after_local_named_try")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStatBlock* block = parse(R"(
+        local try = 1
+        try = try + 1
+        try f(try) catch e then end
+    )");
+
+    REQUIRE(block != nullptr);
+    REQUIRE(block->body.size == 3);
+    CHECK(block->body.data[1]->is<AstStatAssign>());
+    AstStatTryCatch* tryCatch = block->body.data[2]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    AstExprCall* call = tryCatch->tryBody->body.data[0]->as<AstStatExpr>()->expr->as<AstExprCall>();
+    REQUIRE(call != nullptr);
+    CHECK(call->args.data[0]->is<AstExprLocal>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_disabled_flag")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, false};
+
+    matchParseError("try x() catch e then end", "Incomplete statement: expected assignment or a function call", Location{{0, 0}, {0, 3}});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result = matchParseError("try f() end print(1)", "Expected 'catch' when parsing try statement, got 'end'", Location{{0, 8}, {0, 11}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 2);
+    AstStatTryCatch* tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK_EQ(tryCatch->location, Location{{0, 0}, {0, 11}});
+    CHECK(!tryCatch->tryBody->hasEnd);
+    CHECK(tryCatch->catchVar != nullptr);
+    CHECK(tryCatch->catchBody->body.size == 0);
+    CHECK(result.root->body.data[1]->is<AstStatExpr>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch_leaves_enclosing_token")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    // without a catch clause, a token other than `end` is left for the enclosing statement
+    ParseResult result =
+        matchParseError("if x then try f() else g() end", "Expected 'catch' when parsing try statement, got 'else'", Location{{0, 18}, {0, 22}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    AstStatIf* ifStat = result.root->body.data[0]->as<AstStatIf>();
+    REQUIRE(ifStat != nullptr);
+    REQUIRE(ifStat->thenbody->body.size == 1);
+    AstStatTryCatch* tryCatch = ifStat->thenbody->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK_EQ(tryCatch->location, Location{{0, 10}, {0, 22}});
+    CHECK(ifStat->elsebody != nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch_cst")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseOptions parseOptions;
+    parseOptions.storeCstData = true;
+
+    ParseResult result = tryParse("try f() end", parseOptions);
+    REQUIRE(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+
+    auto tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch);
+    auto baseCstNode = result.cstNodeMap.find(tryCatch);
+    REQUIRE(baseCstNode);
+    auto cstNode = (*baseCstNode)->as<CstStatTryCatch>();
+    REQUIRE(cstNode);
+    CHECK(!cstNode->catchPosition.hasValue());
+    CHECK(!cstNode->thenPosition.hasValue());
+    CHECK_EQ(cstNode->endPosition, Position{0, 8});
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch_multiline")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result = matchParseError("try\n    f()\nend", "Expected 'catch' when parsing try statement, got 'end'", Location{{2, 0}, {2, 3}});
+    CHECK(result.errors.size() == 1);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_catch_variable")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result =
+        matchParseError("try f() catch then end", "Expected identifier when parsing catch variable, got 'then'", Location{{0, 14}, {0, 18}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    CHECK(result.root->body.data[0]->is<AstStatTryCatch>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_then")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result = matchParseError("try f() catch e end", "Expected 'then' when parsing try statement, got 'end'", Location{{0, 16}, {0, 19}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    CHECK(result.root->body.data[0]->is<AstStatTryCatch>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_missing_end")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result =
+        matchParseError("try f() catch e then g()", "Expected 'end' (to close 'then' at column 17), got <eof>", Location{{0, 24}, {0, 24}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    AstStatTryCatch* tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK(!tryCatch->catchBody->hasEnd);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_error_catch_variable_annotation")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseResult result =
+        matchParseError("try f() catch e: string then end", "Type annotations are not allowed on the catch variable", Location{{0, 15}, {0, 16}});
+
+    CHECK(result.errors.size() == 1);
+    REQUIRE(result.root != nullptr);
+    REQUIRE(result.root->body.size == 1);
+    AstStatTryCatch* tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch != nullptr);
+    CHECK(tryCatch->catchVar->name == "e");
+    CHECK(tryCatch->catchVar->annotation == nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "parse_try_catch_cst_positions")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    ParseOptions parseOptions;
+    parseOptions.storeCstData = true;
+
+    ParseResult result = parseEx("try f() catch e then end", parseOptions);
+    REQUIRE(result.root);
+    REQUIRE_EQ(1, result.root->body.size);
+
+    auto tryCatch = result.root->body.data[0]->as<AstStatTryCatch>();
+    REQUIRE(tryCatch);
+    auto baseCstNode = result.cstNodeMap.find(tryCatch);
+    REQUIRE(baseCstNode);
+    auto cstNode = (*baseCstNode)->as<CstStatTryCatch>();
+    REQUIRE(cstNode);
+    CHECK_EQ(cstNode->catchPosition, Position{0, 8});
+    CHECK_EQ(cstNode->thenPosition, Position{0, 16});
+    CHECK_EQ(cstNode->endPosition, Position{0, 21});
+}
+
 TEST_SUITE_END();

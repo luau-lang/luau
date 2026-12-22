@@ -12,8 +12,9 @@
 
 using namespace Luau;
 
+LUAU_FASTINT(LuauTypeMaximumStringifierLength)
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauNewTypePathErrorMessages)
+LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauNamedCycleTypes)
 
 TEST_SUITE_BEGIN("ToString");
@@ -147,7 +148,20 @@ TEST_CASE_FIXTURE(Fixture, "metatable")
     Type table{TypeVariant(TableType())};
     Type metatable{TypeVariant(TableType())};
     Type mtv{TypeVariant(MetatableType{&table, &metatable})};
-    CHECK_EQ("{ @metatable {|  |}, {|  |} }", toString(&mtv));
+    CHECK_EQ("setmetatable<{|  |}, {|  |}>", toString(&mtv));
+}
+
+TEST_CASE_FIXTURE(Fixture, "metatables_are_valid")
+{
+    Type table{TypeVariant(TableType(TableState::Sealed, TypeLevel{}))};
+    Type metatable{TypeVariant(TableType(TableState::Sealed, TypeLevel{}))};
+    Type mtv{TypeVariant(MetatableType{&table, &metatable})};
+
+    ToStringOptions opts;
+    auto tsr = toStringDetailed(&mtv, opts);
+
+    CHECK("setmetatable<{  }, {  }>" == tsr.name);
+    CHECK(!tsr.invalid);
 }
 
 TEST_CASE_FIXTURE(Fixture, "named_metatable")
@@ -208,7 +222,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exhaustive_toString_of_cyclic_table")
         CHECK(
             "t1 where "
             "Vec3 = { __index: Vec3, __mul: ((t1, number) -> t1) & ((t1, t1) -> t1), new: () -> t1 } ; "
-            "t1 = { @metatable Vec3, { x: number, y: number, z: number } }" == a
+            "t1 = setmetatable<{ x: number, y: number, z: number }, Vec3>" == a
         );
     }
     else
@@ -216,7 +230,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exhaustive_toString_of_cyclic_table")
         CHECK_EQ(
             "t1 where "
             "Vec3 = {| __index: Vec3, __mul: ((t1, number) -> t1) & ((t1, t1) -> t1), new: () -> t1 |} ; "
-            "t1 = { @metatable Vec3, { x: number, y: number, z: number } }",
+            "t1 = setmetatable<{ x: number, y: number, z: number }, Vec3>",
             a
         );
     }
@@ -366,6 +380,7 @@ TEST_CASE_FIXTURE(Fixture, "quit_stringifying_type_when_length_is_exceeded")
         function f2(f) return f or f1 end
         function f3(f) return f or f2 end
     )");
+
     if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_NO_ERRORS(result);
@@ -524,6 +539,8 @@ type Table = typeof(tbl)
 type Foo = typeof(tbl.foo)
 local u: Foo
 )");
+
+
     LUAU_REQUIRE_NO_ERRORS(result);
 
     ToStringOptions opts;
@@ -541,6 +558,7 @@ TEST_CASE_FIXTURE(Fixture, "generate_friendly_names_for_inferred_generics")
             return a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30
         end
     )");
+
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
@@ -853,17 +871,11 @@ TEST_CASE_FIXTURE(Fixture, "tostring_error_mismatch")
 
     std::string expected;
     if (!FFlag::DebugLuauForceOldSolver)
-        expected = FFlag::LuauNewTypePathErrorMessages ? "Expected this to be\n\t"
-                                                         "'{ a: number, b: string, c: { d: number } }'\n"
-                                                         "but got\n\t"
-                                                         "'{ a: number, b: string, c: { d: string } }'; \n"
-                                                         "Expected property `c.d` to be exactly `number`, but got `string`"
-                                                       : "Expected this to be\n\t"
-                                                         "'{ a: number, b: string, c: { d: number } }'\n"
-                                                         "but got\n\t"
-                                                         "'{ a: number, b: string, c: { d: string } }'; \n"
-                                                         "accessing `c.d` results in `string` in the latter type and `number` in the former "
-                                                         "type, and `string` is not exactly `number`";
+        expected = "Expected this to be\n\t"
+                   "'{ a: number, b: string, c: { d: number } }'\n"
+                   "but got\n\t"
+                   "'{ a: number, b: string, c: { d: string } }'; \n"
+                   "Expected property `c.d` to be exactly `number`, but got `string`";
     else
         expected = "Expected this to be exactly\n\t"
                    "'{ a: number, b: string, c: { d: number } }'\n"
@@ -1149,6 +1161,53 @@ TEST_CASE_FIXTURE(Fixture, "cycle_type_ignoresyntheticname")
     opts.ignoreSyntheticName = true;
 
     CHECK("({ read baz: (t1) -> (...unknown) }) -> () where t1 = { mrrp: t1 }" == toString(requireTypeAlias("A"), opts));
+}
+
+TEST_CASE_FIXTURE(Fixture, "empty_tables")
+{
+    TypeId emptySealed = arena.addType(TableType{TableState::Sealed, TypeLevel{}});
+    TypeId emptyUnsealed = arena.addType(TableType{TableState::Unsealed, TypeLevel{}});
+    TypeId emptyFree = arena.addType(TableType{TableState::Free, TypeLevel{}});
+    TypeId emptyGeneric = arena.addType(TableType{TableState::Generic, TypeLevel{}});
+
+    CHECK("{  }" == toString(emptySealed));
+    CHECK("{|  |}" == toString(emptyUnsealed));
+    CHECK("{-  -}" == toString(emptyFree));
+    CHECK("{+  +}" == toString(emptyGeneric));
+}
+
+TEST_CASE_FIXTURE(Fixture, "tables_with_indexers_and_props")
+{
+    TableType::Props xProp{{"x", getBuiltins()->numberType}};
+    TableIndexer stringIndexer{getBuiltins()->stringType, getBuiltins()->numberType};
+    TableIndexer numberIndexer{getBuiltins()->numberType, getBuiltins()->stringType};
+    TableIndexer readOnlyStringIndexer{getBuiltins()->stringType, getBuiltins()->numberType, true};
+
+    TypeId sealedStrIdx = arena.addType(TableType{{}, stringIndexer, TypeLevel{}, TableState::Sealed});
+
+    TypeId sealedProps = arena.addType(TableType{xProp, std::nullopt, TypeLevel{}, TableState::Sealed});
+
+    TypeId sealedBoth = arena.addType(TableType{xProp, stringIndexer, TypeLevel{}, TableState::Sealed});
+    TypeId unsealedBoth = arena.addType(TableType{xProp, stringIndexer, TypeLevel{}, TableState::Unsealed});
+
+    TypeId sealedNumIdxProps = arena.addType(TableType{xProp, numberIndexer, TypeLevel{}, TableState::Sealed});
+
+    TypeId sealedNumIdx = arena.addType(TableType{{}, numberIndexer, TypeLevel{}, TableState::Sealed});
+
+    TypeId sealedReadOnlyStrIdx = arena.addType(TableType{{}, readOnlyStringIndexer, TypeLevel{}, TableState::Sealed});
+
+    CHECK("{ [string]: number }" == toString(sealedStrIdx));
+
+    CHECK("{ x: number }" == toString(sealedProps));
+
+    CHECK("{ [string]: number, x: number }" == toString(sealedBoth));
+    CHECK("{| [string]: number, x: number |}" == toString(unsealedBoth));
+
+    CHECK("{ [number]: string, x: number }" == toString(sealedNumIdxProps));
+
+    CHECK("{string}" == toString(sealedNumIdx));
+
+    CHECK("{ read [string]: number }" == toString(sealedReadOnlyStrIdx));
 }
 
 TEST_SUITE_END();

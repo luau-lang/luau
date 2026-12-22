@@ -3,7 +3,7 @@
 
 #include "Luau/Common.h"
 #include "Luau/Config.h"
-#include "Luau/DenseHash2.h"
+#include "Luau/DenseHash.h"
 #include "Luau/Variant.h"
 
 #include <string>
@@ -66,7 +66,7 @@ struct VariantHashDefault
 // Forward declaration
 struct ConfigValue;
 
-struct ConfigTable : public DenseHashMap2<ConfigTableKey, ConfigValue, VariantHashDefault<ConfigTableKey>>
+struct ConfigTable : public DenseHashMap<ConfigTableKey, ConfigValue, VariantHashDefault<ConfigTableKey>>
 {
     ConfigTable() = default;
 };
@@ -86,6 +86,10 @@ struct InterruptCallbacks
 // configuration table that it returns. If extraction fails, std::nullopt is
 // returned and `error` is populated with the error message, if provided.
 std::optional<ConfigTable> extractConfig(const std::string& source, const InterruptCallbacks& callbacks, std::string* error = nullptr);
+
+// Like extractConfig, but loads pre-compiled `bytecode` instead of compiling
+// source.
+std::optional<ConfigTable> extractConfigFromBytecode(const std::string& bytecode, const InterruptCallbacks& callbacks, std::string* error = nullptr);
 
 // Extracts a Luau::Config object into `config` from the configuration code in
 // `source`, returning an error message if extraction fails.

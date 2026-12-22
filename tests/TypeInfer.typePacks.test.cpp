@@ -11,8 +11,6 @@
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauDropUnionSubtypeReasoning)
-LUAU_FASTFLAG(LuauNewTypePathErrorMessages)
 LUAU_FASTFLAG(LuauNamedCycleTypes)
 
 LUAU_FASTFLAG(LuauInstantiateInSubtyping)
@@ -26,7 +24,6 @@ TEST_CASE_FIXTURE(Fixture, "infer_multi_return")
             return 2, 2
         end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 
     const FunctionType* takeTwoType = get<FunctionType>(requireType("take_two"));
@@ -57,7 +54,6 @@ TEST_CASE_FIXTURE(Fixture, "self_and_varargs_should_work")
         function t:f(...) end
         t:f(1)
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -72,7 +68,6 @@ TEST_CASE_FIXTURE(Fixture, "last_element_of_return_statement_can_itself_be_a_pac
             return 1, take_two()
         end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
     dumpErrors(result);
 
@@ -96,7 +91,6 @@ TEST_CASE_FIXTURE(Fixture, "higher_order_function")
             return f(g(x))
         end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 
     if (!FFlag::DebugLuauForceOldSolver)
@@ -129,8 +123,7 @@ TEST_CASE_FIXTURE(Fixture, "no_return_size_should_be_zero")
 
         g(h())
         f(g(),h())
-    )");
-    LUAU_REQUIRE_NO_ERRORS(result);
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
 
     const FunctionType* fTy = get<FunctionType>(requireType("f"));
     REQUIRE(fTy != nullptr);
@@ -157,7 +150,6 @@ TEST_CASE_FIXTURE(Fixture, "varargs_inference_through_multiple_scopes")
 
         f("foo")
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -174,7 +166,6 @@ TEST_CASE_FIXTURE(Fixture, "multiple_varargs_inference_are_not_confused")
 
         f("foo", "bar")(1, 2)
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -188,7 +179,6 @@ TEST_CASE_FIXTURE(Fixture, "parenthesized_varargs_returns_any")
             value = ...
         end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
     CHECK_EQ("any", toString(requireType("value")));
 }
@@ -766,26 +756,30 @@ local d: Y<number, string, ...boolean, ...() -> ()>
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_errors")
 {
-    DOES_NOT_PASS_NEW_SOLVER_GUARD();
+    for (Mode mode : {Mode::Strict, Mode::Nonstrict})
+    {
+        CheckResult result = check(mode, R"(
+            type Y<T = T> = { a: T }
+            local a: Y = { a = 2 }
+        )");
 
-    CheckResult result = check(R"(
-        type Y<T = T> = { a: T }
-        local a: Y = { a = 2 }
-    )");
-
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(toString(result.errors[0]), "Unknown type 'T'");
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+        CHECK_EQ(toString(result.errors[0]), "Unknown type 'T'");
+    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_errors2")
 {
-    CheckResult result = check(R"(
-        type Y<T... = T...> = { a: (T...) -> () }
-        local a: Y<>
-    )");
+    for (Mode mode : {Mode::Strict, Mode::Nonstrict})
+    {
+        CheckResult result = check(mode, R"(
+            type Y<T... = T...> = { a: (T...) -> () }
+            local a: Y<>
+        )");
 
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(toString(result.errors[0]), "Unknown type 'T'");
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+        CHECK_EQ(toString(result.errors[0]), "Unknown type 'T'");
+    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "type_alias_default_type_errors3")
@@ -933,20 +927,12 @@ a = b
 
     if (!FFlag::DebugLuauForceOldSolver)
     {
-        const std::string expected = FFlag::LuauNewTypePathErrorMessages
-                                         ? "Expected this to be\n\t"
-                                           "'() -> (number, ...string)'"
-                                           "\nbut got\n\t"
-                                           "'() -> (number, ...boolean)'"
-                                           "; \n"
-                                           "Expected the variadic return value to be `string`, but got `boolean`"
-                                         : "Expected this to be\n\t"
-                                           "'() -> (number, ...string)'"
-                                           "\nbut got\n\t"
-                                           "'() -> (number, ...boolean)'"
-                                           "; \n"
-                                           "it returns a tail of the variadic `boolean` in the latter type and `string` in the former "
-                                           "type, and `boolean` is not a subtype of `string`";
+        const std::string expected = "Expected this to be\n\t"
+                                     "'() -> (number, ...string)'"
+                                     "\nbut got\n\t"
+                                     "'() -> (number, ...boolean)'"
+                                     "; \n"
+                                     "Expected the variadic return value to be `string`, but got `boolean`";
 
         CHECK(expected == toString(result.errors[0]));
     }
@@ -973,21 +959,12 @@ local y: () -> (string, boolean) = x
 
     if (!FFlag::DebugLuauForceOldSolver)
     {
-        const std::string expected =
-            FFlag::LuauNewTypePathErrorMessages
-                ? "Expected this to be\n\t"
-                  "'() -> (string, boolean)'"
-                  "\nbut got\n\t"
-                  "'() -> number'"
-                  "; \n"
-                  "Expected to return `(string, boolean)`, but got `number`"
-                : "Expected this to be\n\t"
-                  "'() -> (string, boolean)'"
-                  "\nbut got\n\t"
-                  "'() -> number'"
-                  "; \n"
-                  "it returns the 1st entry in the type pack is `number` in the latter type and `string` in the former type, "
-                  "and `number` is not a subtype of `string`";
+        const std::string expected = "Expected this to be\n\t"
+                                     "'() -> (string, boolean)'"
+                                     "\nbut got\n\t"
+                                     "'() -> number'"
+                                     "; \n"
+                                     "Expected to return `(string, boolean)`, but got `number`";
 
         CHECK_EQ(expected, toString(result.errors[0]));
     }
@@ -996,7 +973,6 @@ local y: () -> (string, boolean) = x
 TEST_CASE_FIXTURE(Fixture, "function_return_count_mismatch_through_union_reports_expected_return_pack")
 {
     ScopedFastFlag forceNewSolver{FFlag::DebugLuauForceOldSolver, false};
-    ScopedFastFlag newTypePathErrorMessages{FFlag::LuauNewTypePathErrorMessages, true};
 
     CheckResult result = check(R"(
 local x: ((number) -> number) | ((number) -> string)
@@ -1006,19 +982,13 @@ local y: ((number) -> (boolean, boolean)) | ((number) -> (boolean, string)) = x
     LUAU_REQUIRE_ERROR_COUNT(1, result);
 
     const std::string message = toString(result.errors[0]);
-    if (FFlag::LuauDropUnionSubtypeReasoning)
-    {
-        CHECK(message.find("Expected to return") == std::string::npos);
-        CHECK(message.find("is not a subtype of") != std::string::npos);
-    }
-    else
-        CHECK(message.find("Expected to return") != std::string::npos);
+    CHECK(message.find("Expected to return") == std::string::npos);
+    CHECK(message.find("is not a subtype of") != std::string::npos);
 }
 
 TEST_CASE_FIXTURE(Fixture, "function_return_count_mismatch_through_intersection_reports_expected_return_pack")
 {
     ScopedFastFlag forceNewSolver{FFlag::DebugLuauForceOldSolver, false};
-    ScopedFastFlag newTypePathErrorMessages{FFlag::LuauNewTypePathErrorMessages, true};
 
     CheckResult result = check(R"(
 local x: ((number) -> number) & ((number) -> string)
@@ -1043,21 +1013,13 @@ local y: () -> (() -> (string, boolean)) = x
     if (!FFlag::DebugLuauForceOldSolver)
     {
         const std::string expected =
-            FFlag::LuauNewTypePathErrorMessages
-                ? "Expected this to be\n\t"
-                  "'() -> () -> (string, boolean)'"
-                  "\nbut got\n\t"
-                  "'() -> () -> number'"
-                  "; \n"
-                  "Expected the 1st return value of the function returned by this function to be `string`, but the return type of the function "
-                  "returned by this function is `number`"
-                : "Expected this to be\n\t"
-                  "'() -> () -> (string, boolean)'"
-                  "\nbut got\n\t"
-                  "'() -> () -> number'"
-                  "; \n"
-                  "it returns the 1st entry in the type pack, the function returns the 1st entry in the type pack which is `number` in the latter "
-                  "type and `string` in the former type, and `number` is not a subtype of `string`";
+            "Expected this to be\n\t"
+            "'() -> () -> (string, boolean)'"
+            "\nbut got\n\t"
+            "'() -> () -> number'"
+            "; \n"
+            "Expected the 1st return value of the function returned by this function to be `string`, but the return type of the function "
+            "returned by this function is `number`";
 
         CHECK_EQ(expected, toString(result.errors[0]));
     }
@@ -1146,7 +1108,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "detect_cyclic_typepacks2")
             _(_,_,_)
         end
     )");
-
     LUAU_REQUIRE_ERROR_COUNT(2, result);
 
     CHECK("Unknown type 't0'" == toString(result.errors[0]));
@@ -1186,16 +1147,10 @@ TEST_CASE_FIXTURE(Fixture, "unify_variadic_tails_in_arguments_free")
     LUAU_REQUIRE_ERROR_COUNT(1, result);
     if (!FFlag::DebugLuauForceOldSolver)
     {
-        if (FFlag::LuauNewTypePathErrorMessages)
-            CHECK(
-                toString(result.errors.at(0)) == "Expected this to be 'boolean', but got '...number'; \n"
-                                                 "the type pack's tail is `...number`, which is not a subtype of `boolean`"
-            );
-        else
-            CHECK(
-                toString(result.errors.at(0)) == "Expected this to be 'boolean', but got '...number'; \n"
-                                                 "it has a tail of `...number`, which is not a subtype of `boolean`"
-            );
+        CHECK(
+            toString(result.errors.at(0)) == "Expected this to be 'boolean', but got '...number'; \n"
+                                             "the type pack's tail is `...number`, which is not a subtype of `boolean`"
+        );
     }
     else
         CHECK_EQ(toString(result.errors[0]), "Expected this to be 'boolean', but got 'number'");
@@ -1256,7 +1211,6 @@ function test(name, searchTerm)
     local found = string.find(name:lower(), searchTerm:lower())
 end
     )");
-
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 

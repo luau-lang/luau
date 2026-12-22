@@ -2,17 +2,119 @@
 #include "Luau/OptimizeFinalX64.h"
 
 #include "Luau/IrUtils.h"
+#include "Luau/IrVisitUseDef.h"
 
 #include <utility>
+
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAGVARIABLE(LuauCodegenVmRegEffects)
+LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
+
+// x64 assembly allows memory operands, but IR separates loads from uses
+// To improve final x64 lowering, we try to 'inline' single-use register/constant loads into some of our instructions
+// This pass might not be useful on different architectures
 
 namespace Luau
 {
 namespace CodeGen
 {
 
-// x64 assembly allows memory operands, but IR separates loads from uses
-// To improve final x64 lowering, we try to 'inline' single-use register/constant loads into some of our instructions
-// This pass might not be useful on different architectures
+static constexpr uint32_t kMaxInlineDistance = 16;
+
+struct DefinitionVisitor
+{
+    explicit DefinitionVisitor(int targetReg)
+        : targetReg(targetReg)
+    {
+    }
+
+    void def(IrOp op, int offset = 0)
+    {
+        matched |= (vmRegOp(op) + offset) == targetReg;
+    }
+
+    void maybeDef(IrOp op)
+    {
+        if (op.kind == IrOpKind::VmReg)
+            def(op, 0);
+    }
+
+    void defRange(int start, int count)
+    {
+        matched |= targetReg >= start && (count == -1 || targetReg < start + count);
+    }
+
+    // Required for a full visitor interface
+    void use(IrOp op, int offset = 0) {}
+    void maybeUse(IrOp op) {}
+    void useVarargs(uint8_t varargStart) {}
+    void useRange(int start, int count) {}
+    void capture(int reg) {}
+
+    int targetReg = 0;
+    bool matched = false;
+};
+
+static bool hasDefinitionInRange(IrFunction& function, int targetReg, uint32_t start, uint32_t end)
+{
+    DefinitionVisitor visitor{targetReg};
+
+    for (uint32_t instIdx = start; instIdx < end && !visitor.matched; instIdx++)
+    {
+        visitVmRegDefsUses(visitor, function, function.instructions[instIdx]);
+
+        if (FFlag::LuauCodegenVmRegEffects)
+        {
+            // DSE hints can materialize to write to this register
+            if (const StoreLocationHint* hint = function.findStoreLocationHint(instIdx))
+                visitor.def(hint->op);
+        }
+    }
+
+    return visitor.matched;
+}
+
+// Check that the operand value will be the same as it was at the load location
+static bool canInlineOperand(IrFunction& function, uint32_t sourceInstIdx, IrBlock& useBlock, uint32_t useInstIdx, IrOp op)
+{
+    if (op.kind != IrOpKind::VmReg)
+        return true;
+
+    // Simple check if the definition is inside our block
+    if (sourceInstIdx >= useBlock.start && sourceInstIdx < useInstIdx)
+    {
+        if (useInstIdx - sourceInstIdx > kMaxInlineDistance)
+            return false;
+
+        return !hasDefinitionInRange(function, vmRegOp(op), sourceInstIdx + 1, useInstIdx);
+    }
+
+    // Check source values coming from a previous block if there's a 1:1 relationship
+    uint32_t useBlockIdx = function.getBlockIndex(useBlock);
+    if (useBlockIdx >= function.cfg.predecessorsOffsets.size())
+        return false;
+
+    BlockIteratorWrapper preds = predecessors(function.cfg, useBlockIdx);
+    if (preds.size() != 1)
+        return false;
+
+    IrBlock& predBlock = function.blocks[*preds.begin()];
+    if (sourceInstIdx < predBlock.start || sourceInstIdx > predBlock.finish)
+        return false;
+
+    if ((predBlock.finish - sourceInstIdx) + (useInstIdx - useBlock.start) > kMaxInlineDistance)
+        return false;
+
+    return !hasDefinitionInRange(function, vmRegOp(op), sourceInstIdx + 1, predBlock.finish + 1) &&
+           !hasDefinitionInRange(function, vmRegOp(op), useBlock.start, useInstIdx);
+}
+
+static void replaceIfNoConflicts(IrFunction& function, IrInst& source, IrBlock& useBlock, uint32_t useInstIdx, IrOp& original, IrOp replacement)
+{
+    if (canInlineOperand(function, function.getInstIndex(source), useBlock, useInstIdx, replacement))
+        replace(function, original, replacement);
+}
+
 static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
 {
     CODEGEN_ASSERT(block.kind != IrBlockKind::Dead);
@@ -31,7 +133,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& tag = function.instOp(OP_A(inst));
 
                 if (tag.useCount == 1 && tag.cmd == IrCmd::LOAD_TAG && (OP_A(tag).kind == IrOpKind::VmReg || OP_A(tag).kind == IrOpKind::VmConst))
-                    replace(function, OP_A(inst), OP_A(tag));
+                    replaceIfNoConflicts(function, tag, block, index, OP_A(inst), OP_A(tag));
             }
             break;
         }
@@ -42,7 +144,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& tag = function.instOp(OP_A(inst));
 
                 if (tag.useCount == 1 && tag.cmd == IrCmd::LOAD_TAG && (OP_A(tag).kind == IrOpKind::VmReg || OP_A(tag).kind == IrOpKind::VmConst))
-                    replace(function, OP_A(inst), OP_A(tag));
+                    replaceIfNoConflicts(function, tag, block, index, OP_A(inst), OP_A(tag));
             }
 
             if (OP_B(inst).kind == IrOpKind::Inst)
@@ -50,7 +152,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& value = function.instOp(OP_B(inst));
 
                 if (value.useCount == 1 && value.cmd == IrCmd::LOAD_INT)
-                    replace(function, OP_B(inst), OP_A(value));
+                    replaceIfNoConflicts(function, value, block, index, OP_B(inst), OP_A(value));
             }
             break;
         }
@@ -68,7 +170,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& rhs = function.instOp(OP_B(inst));
 
                 if (rhs.useCount == 1 && rhs.cmd == IrCmd::LOAD_DOUBLE && (OP_A(rhs).kind == IrOpKind::VmReg || OP_A(rhs).kind == IrOpKind::VmConst))
-                    replace(function, OP_B(inst), OP_A(rhs));
+                    replaceIfNoConflicts(function, rhs, block, index, OP_B(inst), OP_A(rhs));
             }
             break;
         }
@@ -80,7 +182,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
 
                 if (tagA.useCount == 1 && tagA.cmd == IrCmd::LOAD_TAG && (OP_A(tagA).kind == IrOpKind::VmReg || OP_A(tagA).kind == IrOpKind::VmConst))
                 {
-                    replace(function, OP_A(inst), OP_A(tagA));
+                    replaceIfNoConflicts(function, tagA, block, index, OP_A(inst), OP_A(tagA));
                     break;
                 }
             }
@@ -92,11 +194,17 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 if (tagB.useCount == 1 && tagB.cmd == IrCmd::LOAD_TAG && (OP_A(tagB).kind == IrOpKind::VmReg || OP_A(tagB).kind == IrOpKind::VmConst))
                 {
                     std::swap(OP_A(inst), OP_B(inst));
-                    replace(function, OP_A(inst), OP_A(tagB));
+
+                    replaceIfNoConflicts(function, tagB, block, index, OP_A(inst), OP_A(tagB));
                 }
             }
             break;
         }
+        case IrCmd::CHECK_CMP_NUM:
+            if (!FFlag::LuauCodegenNoCondFallbacks)
+                break;
+
+            [[fallthrough]];
         case IrCmd::JUMP_CMP_NUM:
         {
             if (OP_A(inst).kind == IrOpKind::Inst)
@@ -104,7 +212,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& num = function.instOp(OP_A(inst));
 
                 if (num.useCount == 1 && num.cmd == IrCmd::LOAD_DOUBLE)
-                    replace(function, OP_A(inst), OP_A(num));
+                    replaceIfNoConflicts(function, num, block, index, OP_A(inst), OP_A(num));
             }
             break;
         }
@@ -119,7 +227,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
                 IrInst& arg = function.instOp(OP_A(inst));
 
                 if (arg.useCount == 1 && arg.cmd == IrCmd::LOAD_DOUBLE && (OP_A(arg).kind == IrOpKind::VmReg || OP_A(arg).kind == IrOpKind::VmConst))
-                    replace(function, OP_A(inst), OP_A(arg));
+                    replaceIfNoConflicts(function, arg, block, index, OP_A(inst), OP_A(arg));
             }
             break;
         }

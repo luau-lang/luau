@@ -13,16 +13,15 @@
 #include <limits.h>
 
 LUAU_FASTFLAG(DebugLuauAbortingChecks)
-LUAU_FASTFLAG(LuauCodegenInteger3)
-LUAU_FASTFLAG(LuauCodegenVmExitSyncMultiUse)
-LUAU_FASTFLAG(LuauIntegerType2)
-LUAU_FASTFLAG(LuauCodegenSkipDeadPredecessorTags)
-LUAU_FASTFLAG(LuauIntegerLibrary)
-LUAU_FASTFLAG(LuauCodegenSubstituteReplacements)
-LUAU_FASTFLAG(LuauCodegenLinearNoCall)
-LUAU_FASTFLAG(LuauCodegenOriginVerifyMatch)
-LUAU_FASTFLAG(LuauCodegenPropagateFallbackTags)
-LUAU_FASTFLAG(LuauCodegenNoLinearFastpcall)
+LUAU_FASTFLAG(LuauCodegenSinkConstantLoads)
+LUAU_FASTFLAG(LuauCodegenBufferMergeStrict)
+LUAU_FASTFLAG(LuauCodegenIterativeKill)
+LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAG(LuauCodegenUseLinkedReg)
+LUAU_FASTFLAG(LuauCodegenVmRegEffects)
+LUAU_FASTFLAG(LuauCodegenDseResultTags)
+LUAU_FASTFLAG(LuauCodegenNoStringLenSink)
+LUAU_FASTFLAG(LuauCodegenDseStackRange)
 
 using namespace Luau::CodeGen;
 
@@ -124,7 +123,6 @@ public:
     int tnil = parseTagName("tnil");
     int tboolean = parseTagName("tboolean");
     int tnumber = parseTagName("tnumber");
-    int tinteger = parseTagName("tinteger");
     int tvector = parseTagName("tvector");
     int tstring = parseTagName("tstring");
     int ttable = parseTagName("ttable");
@@ -331,6 +329,55 @@ bb_1:
 
 bb_2:
    RETURN 0u
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "FinalX64OptNoInlineAcrossStore")
+{
+    IrOp block = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(0u);
+
+    build.beginBlock(block);
+
+    // Copy U0 into R4 and load it
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(4), build.inst(IrCmd::GET_UPVALUE, build.vmUpvalue(0)));
+    build.inst(IrCmd::CHECK_TAG, build.vmReg(4), build.constTag(tnumber), fallback);
+    IrOp x = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(4));
+
+    // Copy U1 into R4 and load it
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(4), build.inst(IrCmd::GET_UPVALUE, build.vmUpvalue(1)));
+    build.inst(IrCmd::CHECK_TAG, build.vmReg(4), build.constTag(tnumber), fallback);
+    IrOp y = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(4));
+
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(3), build.inst(IrCmd::MUL_NUM, y, x));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(3), build.constTag(tnumber));
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    build.beginBlock(fallback);
+    build.inst(IrCmd::RETURN, build.constUint(1));
+
+    updateUseCounts(build.function);
+    optimizeMemoryOperandsX64(build.function);
+
+    // After second store to R4, MUL_NUM cannot use earlier R4 value directly on the RHS
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = GET_UPVALUE U0
+   STORE_TVALUE R4, %0
+   CHECK_TAG R4, tnumber, bb_fallback_1
+   %3 = LOAD_DOUBLE R4
+   %4 = GET_UPVALUE U1
+   STORE_TVALUE R4, %4
+   CHECK_TAG R4, tnumber, bb_fallback_1
+   %7 = LOAD_DOUBLE R4
+   %8 = MUL_NUM %7, %3
+   STORE_DOUBLE R3, %8
+   STORE_TAG R3, tnumber
+   RETURN 0u
+
+bb_fallback_1:
+   RETURN 1u
 
 )");
 }
@@ -591,178 +638,8 @@ bb_0:
 )");
 }
 
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64Arithmetic")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // ADD_INT64 constant folding
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::ADD_INT64, build.constInt64(10), build.constInt64(20)));
-    // ADD_INT64 wrapping (unsigned arithmetic)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::ADD_INT64, build.constInt64(INT64_MAX), build.constInt64(1)));
-
-    // SUB_INT64 constant folding
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::SUB_INT64, build.constInt64(10), build.constInt64(20)));
-    // SUB_INT64 wrapping
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::SUB_INT64, build.constInt64(INT64_MIN), build.constInt64(1)));
-
-    // MUL_INT64 constant folding
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::MUL_INT64, build.constInt64(6), build.constInt64(7)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, 30i
-   STORE_INT64 R1, -9223372036854775808i
-   STORE_INT64 R2, -10i
-   STORE_INT64 R3, 9223372036854775807i
-   STORE_INT64 R4, 42i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64Bitwise")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    IrOp unk = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-
-    // BITAND_INT64 constant folding
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::BITAND_INT64, build.constInt64(0xFE), build.constInt64(0x0E)));
-    // BITAND_INT64 identity: x & 0 = 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::BITAND_INT64, unk, build.constInt64(0)));
-    // BITAND_INT64 identity: 0 & x = 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::BITAND_INT64, build.constInt64(0), unk));
-    // BITAND_INT64 identity: x & -1 = x
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::BITAND_INT64, unk, build.constInt64(-1)));
-    // BITAND_INT64 identity: -1 & x = x
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::BITAND_INT64, build.constInt64(-1), unk));
-
-    // BITXOR_INT64 constant folding
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::BITXOR_INT64, build.constInt64(0xFE), build.constInt64(0x0E)));
-    // BITXOR_INT64 identity: x ^ 0 = x
-    build.inst(IrCmd::STORE_INT64, build.vmReg(6), build.inst(IrCmd::BITXOR_INT64, unk, build.constInt64(0)));
-    // BITXOR_INT64 identity: 0 ^ x = x
-    build.inst(IrCmd::STORE_INT64, build.vmReg(7), build.inst(IrCmd::BITXOR_INT64, build.constInt64(0), unk));
-
-    // BITOR_INT64 constant folding
-    build.inst(IrCmd::STORE_INT64, build.vmReg(8), build.inst(IrCmd::BITOR_INT64, build.constInt64(0xF0), build.constInt64(0x0E)));
-    // BITOR_INT64 identity: x | 0 = x
-    build.inst(IrCmd::STORE_INT64, build.vmReg(9), build.inst(IrCmd::BITOR_INT64, unk, build.constInt64(0)));
-    // BITOR_INT64 identity: 0 | x = x
-    build.inst(IrCmd::STORE_INT64, build.vmReg(10), build.inst(IrCmd::BITOR_INT64, build.constInt64(0), unk));
-    // BITOR_INT64 identity: x | -1 = -1
-    build.inst(IrCmd::STORE_INT64, build.vmReg(11), build.inst(IrCmd::BITOR_INT64, unk, build.constInt64(-1)));
-    // BITOR_INT64 identity: -1 | x = -1
-    build.inst(IrCmd::STORE_INT64, build.vmReg(12), build.inst(IrCmd::BITOR_INT64, build.constInt64(-1), unk));
-
-    // BITNOT_INT64 constant folding
-    build.inst(IrCmd::STORE_INT64, build.vmReg(13), build.inst(IrCmd::BITNOT_INT64, build.constInt64(0x0E)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   STORE_INT64 R0, 14i
-   STORE_INT64 R1, 0i
-   STORE_INT64 R2, 0i
-   STORE_INT64 R3, %0
-   STORE_INT64 R4, %0
-   STORE_INT64 R5, 240i
-   STORE_INT64 R6, %0
-   STORE_INT64 R7, %0
-   STORE_INT64 R8, 254i
-   STORE_INT64 R9, %0
-   STORE_INT64 R10, %0
-   STORE_INT64 R11, -1i
-   STORE_INT64 R12, -1i
-   STORE_INT64 R13, -15i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ShiftsAndRotates")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // BITLSHIFT_INT64
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::BITLSHIFT_INT64, build.constInt64(0xF), build.constInt64(4)));
-    // BITLSHIFT_INT64 negative shift reverses direction
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::BITLSHIFT_INT64, build.constInt64(0xF0), build.constInt64(-4)));
-    // BITLSHIFT_INT64 out-of-range returns 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::BITLSHIFT_INT64, build.constInt64(0xF), build.constInt64(64)));
-
-    // BITRSHIFT_INT64
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::BITRSHIFT_INT64, build.constInt64(0xF0), build.constInt64(4)));
-
-    // BITARSHIFT_INT64 (sign-extending)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::BITARSHIFT_INT64, build.constInt64(-16), build.constInt64(2)));
-
-    // BITLROTATE_INT64
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::BITLROTATE_INT64, build.constInt64(1), build.constInt64(63)));
-    // BITRROTATE_INT64
-    build.inst(IrCmd::STORE_INT64, build.vmReg(6), build.inst(IrCmd::BITRROTATE_INT64, build.constInt64(1), build.constInt64(1)));
-
-    // BITCOUNTLZ_INT64
-    build.inst(IrCmd::STORE_INT64, build.vmReg(7), build.inst(IrCmd::BITCOUNTLZ_INT64, build.constInt64(0xFF00)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(8), build.inst(IrCmd::BITCOUNTLZ_INT64, build.constInt64(0)));
-
-    // BITCOUNTRZ_INT64
-    build.inst(IrCmd::STORE_INT64, build.vmReg(9), build.inst(IrCmd::BITCOUNTRZ_INT64, build.constInt64(0xFF00)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(10), build.inst(IrCmd::BITCOUNTRZ_INT64, build.constInt64(0)));
-
-    // BYTESWAP_INT64
-    build.inst(IrCmd::STORE_INT64, build.vmReg(11), build.inst(IrCmd::BYTESWAP_INT64, build.constInt64(0x0102030405060708LL)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, 240i
-   STORE_INT64 R1, 15i
-   STORE_INT64 R2, 0i
-   STORE_INT64 R3, 15i
-   STORE_INT64 R4, -4i
-   STORE_INT64 R5, -9223372036854775808i
-   STORE_INT64 R6, -9223372036854775808i
-   STORE_INT64 R7, 48i
-   STORE_INT64 R8, 64i
-   STORE_INT64 R9, 8i
-   STORE_INT64 R10, 64i
-   STORE_INT64 R11, 578437695752307201i
-   RETURN 0u
-
-)");
-}
-
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64Comparisons")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -835,10 +712,41 @@ bb_0:
 )");
 }
 
+TEST_CASE_FIXTURE(IrBuilderFixture, "Int64Arithmetic")
+{
+    IrOp block = build.block(IrBlockKind::Internal);
+    build.beginBlock(block);
+
+    const auto checkResult = [this](int reg, IrOp result, int64_t expected)
+    {
+        IrOp equal = build.inst(IrCmd::CMP_INT64, result, build.constInt64(expected), build.cond(IrCondition::Equal));
+        build.inst(IrCmd::STORE_INT, build.vmReg(reg), equal);
+    };
+
+    checkResult(0, build.inst(IrCmd::ADD_INT64, build.constInt64(10), build.constInt64(20)), 30);
+    checkResult(1, build.inst(IrCmd::ADD_INT64, build.constInt64(INT64_MAX), build.constInt64(1)), INT64_MIN);
+    checkResult(2, build.inst(IrCmd::SUB_INT64, build.constInt64(10), build.constInt64(20)), -10);
+    checkResult(3, build.inst(IrCmd::SUB_INT64, build.constInt64(INT64_MIN), build.constInt64(1)), INT64_MAX);
+    checkResult(4, build.inst(IrCmd::MUL_INT64, build.constInt64(6), build.constInt64(7)), 42);
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    updateUseCounts(build.function);
+    constantFold();
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   STORE_INT R0, 1i
+   STORE_INT R1, 1i
+   STORE_INT R2, 1i
+   STORE_INT R3, 1i
+   STORE_INT R4, 1i
+   RETURN 0u
+
+)");
+}
+
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpFold")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.block(IrBlockKind::Internal);
 
@@ -869,10 +777,22 @@ bb_1:
 )");
 }
 
+TEST_CASE_FIXTURE(IrBuilderFixture, "RawInt64OutOfRangeConversion")
+{
+    IrOp block = build.block(IrBlockKind::Internal);
+    build.beginBlock(block);
+    IrOp conversion = build.inst(IrCmd::NUM_TO_INT64, build.constDouble(1e19));
+    IrOp equal = build.inst(IrCmd::CMP_INT64, conversion, build.constInt64(0), build.cond(IrCondition::Equal));
+    build.inst(IrCmd::STORE_INT, build.vmReg(0), equal);
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    updateUseCounts(build.function);
+    constantFold();
+    CHECK(build.function.instOp(conversion).cmd == IrCmd::NUM_TO_INT64);
+}
+
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpFoldPass")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.block(IrBlockKind::Internal);
 
@@ -880,7 +800,6 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpFoldPass")
 
     // CHECK_CMP_INT64 where condition is true: guard passes, gets killed
     build.inst(IrCmd::CHECK_CMP_INT64, build.constInt64(5), build.constInt64(0), build.cond(IrCondition::NotEqual), fallback);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(42));
     build.inst(IrCmd::RETURN, build.constUint(0));
 
     build.beginBlock(fallback);
@@ -891,237 +810,6 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpFoldPass")
 
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 bb_0:
-   STORE_INT64 R0, 42i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ArithmeticExtended")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // MUL_INT64 overflow wrapping
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::MUL_INT64, build.constInt64(INT64_MAX), build.constInt64(2)));
-    // MUL_INT64 with zero
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::MUL_INT64, build.constInt64(INT64_MAX), build.constInt64(0)));
-    // MUL_INT64 with -1 (negation via multiply)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::MUL_INT64, build.constInt64(42), build.constInt64(-1)));
-
-    // ADD_INT64 with zero (identity)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::ADD_INT64, build.constInt64(100), build.constInt64(0)));
-    // SUB_INT64 self (should be zero)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::SUB_INT64, build.constInt64(100), build.constInt64(100)));
-
-    // ADD_INT64 negative numbers
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::ADD_INT64, build.constInt64(-10), build.constInt64(-20)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, -2i
-   STORE_INT64 R1, 0i
-   STORE_INT64 R2, -42i
-   STORE_INT64 R3, 100i
-   STORE_INT64 R4, 0i
-   STORE_INT64 R5, -30i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ShiftEdgeCases")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // BITRSHIFT_INT64 negative shift reverses to left shift
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::BITRSHIFT_INT64, build.constInt64(0xF), build.constInt64(-4)));
-    // BITRSHIFT_INT64 out-of-range returns 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::BITRSHIFT_INT64, build.constInt64(0xF), build.constInt64(64)));
-
-    // BITARSHIFT_INT64 with negative number, large shift (>63) fills with sign
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::BITARSHIFT_INT64, build.constInt64(-1), build.constInt64(64)));
-    // BITARSHIFT_INT64 with positive number, large shift (>63) fills with 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::BITARSHIFT_INT64, build.constInt64(1), build.constInt64(64)));
-    // BITARSHIFT_INT64 negative shift reverses to left shift
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::BITARSHIFT_INT64, build.constInt64(0xF), build.constInt64(-4)));
-    // BITARSHIFT_INT64 large negative shift (<-63) returns 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::BITARSHIFT_INT64, build.constInt64(0xF), build.constInt64(-64)));
-
-    // BITLSHIFT_INT64 with 0 shift amount
-    build.inst(IrCmd::STORE_INT64, build.vmReg(6), build.inst(IrCmd::BITLSHIFT_INT64, build.constInt64(0xFF), build.constInt64(0)));
-
-    // BITLROTATE_INT64 with full rotation (mod 64 = 0)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(7), build.inst(IrCmd::BITLROTATE_INT64, build.constInt64(0xFF), build.constInt64(64)));
-    // BITRROTATE_INT64 with 0 rotation
-    build.inst(IrCmd::STORE_INT64, build.vmReg(8), build.inst(IrCmd::BITRROTATE_INT64, build.constInt64(0xFF), build.constInt64(0)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, 240i
-   STORE_INT64 R1, 0i
-   STORE_INT64 R2, -1i
-   STORE_INT64 R3, 0i
-   STORE_INT64 R4, 240i
-   STORE_INT64 R5, 0i
-   STORE_INT64 R6, 255i
-   STORE_INT64 R7, 255i
-   STORE_INT64 R8, 255i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64BitwiseExtended")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // BITNOT_INT64 of 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::BITNOT_INT64, build.constInt64(0)));
-    // BITNOT_INT64 of -1
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::BITNOT_INT64, build.constInt64(-1)));
-
-    // BITAND_INT64 self identity (both const equal)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::BITAND_INT64, build.constInt64(0xABCD), build.constInt64(0xABCD)));
-    // BITXOR_INT64 same value (both const equal) = 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::BITXOR_INT64, build.constInt64(0xABCD), build.constInt64(0xABCD)));
-    // BITOR_INT64 with self
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::BITOR_INT64, build.constInt64(0xABCD), build.constInt64(0xABCD)));
-
-    // BITCOUNTLZ_INT64 of 1 (63 leading zeros for 64-bit)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::BITCOUNTLZ_INT64, build.constInt64(1)));
-    // BITCOUNTLZ_INT64 of -1 (all bits set, 0 leading zeros)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(6), build.inst(IrCmd::BITCOUNTLZ_INT64, build.constInt64(-1)));
-
-    // BITCOUNTRZ_INT64 of 1 (0 trailing zeros)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(7), build.inst(IrCmd::BITCOUNTRZ_INT64, build.constInt64(1)));
-    // BITCOUNTRZ_INT64 of -1 (0 trailing zeros)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(8), build.inst(IrCmd::BITCOUNTRZ_INT64, build.constInt64(-1)));
-    // BITCOUNTRZ_INT64 of a power of 2
-    build.inst(IrCmd::STORE_INT64, build.vmReg(9), build.inst(IrCmd::BITCOUNTRZ_INT64, build.constInt64(1LL << 32)));
-
-    // BYTESWAP_INT64 of 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(10), build.inst(IrCmd::BYTESWAP_INT64, build.constInt64(0)));
-    // BYTESWAP_INT64 of -1 (all bytes 0xFF, swaps to itself)
-    build.inst(IrCmd::STORE_INT64, build.vmReg(11), build.inst(IrCmd::BYTESWAP_INT64, build.constInt64(-1)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, -1i
-   STORE_INT64 R1, 0i
-   STORE_INT64 R2, 43981i
-   STORE_INT64 R3, 0i
-   STORE_INT64 R4, 43981i
-   STORE_INT64 R5, 63i
-   STORE_INT64 R6, 0i
-   STORE_INT64 R7, 0i
-   STORE_INT64 R8, 0i
-   STORE_INT64 R9, 32i
-   STORE_INT64 R10, 0i
-   STORE_INT64 R11, -1i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64DivisionOpsPreserved")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    IrOp a = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-    IrOp b = build.inst(IrCmd::LOAD_INT64, build.vmReg(1));
-
-    // Division operations don't constant-fold (divisor may be zero at runtime), verify they are preserved
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::DIV_INT64, a, b));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::IDIV_INT64, a, b));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::UDIV_INT64, a, b));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::REM_INT64, a, b));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(6), build.inst(IrCmd::UREM_INT64, a, b));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(7), build.inst(IrCmd::MOD_INT64, a, b));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   %1 = LOAD_INT64 R1
-   %2 = DIV_INT64 %0, %1
-   STORE_INT64 R2, %2
-   %4 = IDIV_INT64 %0, %1
-   STORE_INT64 R3, %4
-   %6 = UDIV_INT64 %0, %1
-   STORE_INT64 R4, %6
-   %8 = REM_INT64 %0, %1
-   STORE_INT64 R5, %8
-   %10 = UREM_INT64 %0, %1
-   STORE_INT64 R6, %10
-   %12 = MOD_INT64 %0, %1
-   STORE_INT64 R7, %12
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64DivGuardFoldKnownNonZero")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-    IrOp fallback = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    IrOp a = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-
-    // When divisor is a known non-zero constant, the CHECK_CMP_INT64 guard folds away
-    build.inst(IrCmd::CHECK_CMP_INT64, build.constInt64(7), build.constInt64(0), build.cond(IrCondition::NotEqual), fallback);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::DIV_INT64, a, build.constInt64(7)));
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    build.beginBlock(fallback);
-    build.inst(IrCmd::RETURN, build.constUint(1));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   %2 = DIV_INT64 %0, 7i
-   STORE_INT64 R1, %2
    RETURN 0u
 
 )");
@@ -1129,8 +817,6 @@ bb_0:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64DivGuardZeroDivisorJumps")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.block(IrBlockKind::Internal);
 
@@ -1138,7 +824,6 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "Int64DivGuardZeroDivisorJumps")
 
     // When divisor is known-zero, the guard condition fails and we jump to fallback
     build.inst(IrCmd::CHECK_CMP_INT64, build.constInt64(0), build.constInt64(0), build.cond(IrCondition::NotEqual), fallback);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(99));
     build.inst(IrCmd::RETURN, build.constUint(0));
 
     build.beginBlock(fallback);
@@ -1157,173 +842,8 @@ bb_1:
 )");
 }
 
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64SelectPreservedWithDifferentBranches")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    IrOp a = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-    IrOp b = build.inst(IrCmd::LOAD_INT64, build.vmReg(1));
-
-    // SELECT_INT64 with different result branches must be preserved through constant folding
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::SELECT_INT64, a, b, a, b, build.cond(IrCondition::Less)));
-    // SELECT_INT64 with same value for comparison but different results
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::SELECT_INT64, a, a, a, b, build.cond(IrCondition::LessEqual)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   %1 = LOAD_INT64 R1
-   %2 = SELECT_INT64 %0, %1, %0, %1, lt
-   STORE_INT64 R2, %2
-   %4 = SELECT_INT64 %0, %0, %0, %1, le
-   STORE_INT64 R3, %4
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64NegationConstFold")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // Negation is implemented as SUB_INT64(0, x). With constant x, should fold.
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::SUB_INT64, build.constInt64(0), build.constInt64(42)));
-    // Negation of INT64_MIN wraps to itself
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::SUB_INT64, build.constInt64(0), build.constInt64(INT64_MIN)));
-    // Negation of 0 is 0
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::SUB_INT64, build.constInt64(0), build.constInt64(0)));
-    // Negation of -1
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::SUB_INT64, build.constInt64(0), build.constInt64(-1)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, -42i
-   STORE_INT64 R1, -9223372036854775808i
-   STORE_INT64 R2, 0i
-   STORE_INT64 R3, 1i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ConversionConstProp")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // INT64_TO_NUM followed by duplicate INT64_TO_NUM of same source should be deduped by constprop
-    IrOp val = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-    IrOp asNum1 = build.inst(IrCmd::INT64_TO_NUM, val);
-    IrOp asNum2 = build.inst(IrCmd::INT64_TO_NUM, val);
-    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), asNum1);
-    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(2), asNum2);
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constPropInBlockChains(build);
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   %1 = INT64_TO_NUM %0
-   STORE_DOUBLE R1, %1
-   STORE_DOUBLE R2, %1
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ConversionDedup")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // Multiple NUM_TO_INT64 of the same source should be deduplicated by constprop
-    IrOp dbl = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
-    IrOp i1 = build.inst(IrCmd::NUM_TO_INT64, dbl);
-    IrOp i2 = build.inst(IrCmd::NUM_TO_INT64, dbl);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), i1);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), i2);
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constPropInBlockChains(build);
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_DOUBLE R0
-   %1 = NUM_TO_INT64 %0
-   STORE_INT64 R1, %1
-   STORE_INT64 R2, %1
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64DivisionStoreForward")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // Store a division result, then load it back; the load should be forwarded
-    IrOp a = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-    IrOp b = build.inst(IrCmd::LOAD_INT64, build.vmReg(1));
-    IrOp divResult = build.inst(IrCmd::DIV_INT64, a, b);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), divResult);
-
-    IrOp loaded = build.inst(IrCmd::LOAD_INT64, build.vmReg(2));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), loaded);
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constPropInBlockChains(build);
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   %1 = LOAD_INT64 R1
-   %2 = DIV_INT64 %0, %1
-   STORE_INT64 R2, %2
-   STORE_INT64 R3, %2
-   RETURN 0u
-
-)");
-}
-
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpUnsignedFold")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.block(IrBlockKind::Internal);
 
@@ -1331,7 +851,6 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpUnsignedFold")
 
     // Unsigned comparison: -1 as uint64 is UINT64_MAX, which is > 0
     build.inst(IrCmd::CHECK_CMP_INT64, build.constInt64(-1), build.constInt64(0), build.cond(IrCondition::UnsignedGreater), fallback);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(1));
     build.inst(IrCmd::RETURN, build.constUint(0));
 
     build.beginBlock(fallback);
@@ -1343,7 +862,6 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpUnsignedFold")
     // Guard passes (UINT64_MAX > 0 is true), so it should be eliminated
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 bb_0:
-   STORE_INT64 R0, 1i
    RETURN 0u
 
 )");
@@ -1351,8 +869,6 @@ bb_0:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpUnsignedFoldFail")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.block(IrBlockKind::Internal);
 
@@ -1360,7 +876,6 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckCmpUnsignedFoldFail")
 
     // 0 is NOT UnsignedGreater than -1 (i.e. UINT64_MAX), so guard fails
     build.inst(IrCmd::CHECK_CMP_INT64, build.constInt64(0), build.constInt64(-1), build.cond(IrCondition::UnsignedGreater), fallback);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(1));
     build.inst(IrCmd::RETURN, build.constUint(0));
 
     build.beginBlock(fallback);
@@ -1380,99 +895,8 @@ bb_1:
 )");
 }
 
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ArithChainConstFold")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // Chain of arithmetic that should all fold: ((10 + 20) * 3) - 5
-    IrOp add = build.inst(IrCmd::ADD_INT64, build.constInt64(10), build.constInt64(20));
-    IrOp mul = build.inst(IrCmd::MUL_INT64, add, build.constInt64(3));
-    IrOp sub = build.inst(IrCmd::SUB_INT64, mul, build.constInt64(5));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), sub);
-
-    // Bitwise chain: (0xFF & 0x0F) | 0xF0 = 0xFF
-    IrOp band = build.inst(IrCmd::BITAND_INT64, build.constInt64(0xFF), build.constInt64(0x0F));
-    IrOp bor = build.inst(IrCmd::BITOR_INT64, band, build.constInt64(0xF0));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), bor);
-
-    // Shift chain: (1 << 10) >> 5 = 32
-    IrOp lshift = build.inst(IrCmd::BITLSHIFT_INT64, build.constInt64(1), build.constInt64(10));
-    IrOp rshift = build.inst(IrCmd::BITRSHIFT_INT64, lshift, build.constInt64(5));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), rshift);
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, 85i
-   STORE_INT64 R1, 255i
-   STORE_INT64 R2, 32i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64BitwiseLargeValues")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // Test with values that exercise the upper 32 bits (beyond int32 range)
-    int64_t hiVal = int64_t(0x8000000000000000LL); // INT64_MIN
-    int64_t hiMask = int64_t(0xFFFFFFFF00000000LL);
-    int64_t loMask = int64_t(0x00000000FFFFFFFFLL);
-
-    // AND with high mask extracts upper 32 bits
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::BITAND_INT64, build.constInt64(0x123456789ABCDEF0LL), build.constInt64(hiMask)));
-    // AND with low mask extracts lower 32 bits
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::BITAND_INT64, build.constInt64(0x123456789ABCDEF0LL), build.constInt64(loMask)));
-    // XOR of INT64_MIN with itself
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::BITXOR_INT64, build.constInt64(hiVal), build.constInt64(hiVal)));
-    // OR combining high and low halves
-    build.inst(
-        IrCmd::STORE_INT64,
-        build.vmReg(3),
-        build.inst(IrCmd::BITOR_INT64, build.constInt64(0xFF00000000000000LL), build.constInt64(0x00000000000000FFLL))
-    );
-
-    // BYTESWAP of a value with distinct bytes
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::BYTESWAP_INT64, build.constInt64(int64_t(0x0123456789ABCDEFLL))));
-
-    // Left rotate by 32 swaps high and low halves
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::BITLROTATE_INT64, build.constInt64(0x0000000100000002LL), build.constInt64(32)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, 1311768464867721216i
-   STORE_INT64 R1, 2596069104i
-   STORE_INT64 R2, 0i
-   STORE_INT64 R3, -72057594037927681i
-   STORE_INT64 R4, -1167088121787636991i
-   STORE_INT64 R5, 8589934593i
-   RETURN 0u
-
-)");
-}
-
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ComparisonBoundaryValues")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -1533,142 +957,14 @@ bb_0:
 )");
 }
 
-TEST_CASE_FIXTURE(IrBuilderFixture, "DseInt64Overwrite")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp entry = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(entry);
-
-    IrOp val = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-
-    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tnumber));
-    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), build.constDouble(1.0));
-
-    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tinteger));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), val);
-
-    build.inst(IrCmd::RETURN, build.vmReg(1), build.constInt(1));
-
-    updateUseCounts(build.function);
-    computeCfgInfo(build.function);
-    constPropInBlockChains(build);
-    markDeadStoresInBlockChains(build);
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-; in regs: R0
-   %0 = LOAD_INT64 R0
-   STORE_SPLIT_TVALUE R1, tinteger, %0
-   RETURN R1, 1i
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64DivisionConstFold")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::DIV_INT64, build.constInt64(42), build.constInt64(7)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::DIV_INT64, build.constInt64(-7), build.constInt64(2)));
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::IDIV_INT64, build.constInt64(-7), build.constInt64(2)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::IDIV_INT64, build.constInt64(7), build.constInt64(2)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::IDIV_INT64, build.constInt64(-6), build.constInt64(2)));
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::UDIV_INT64, build.constInt64(-1), build.constInt64(2)));
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(6), build.inst(IrCmd::REM_INT64, build.constInt64(7), build.constInt64(3)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(7), build.inst(IrCmd::REM_INT64, build.constInt64(-7), build.constInt64(3)));
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(8), build.inst(IrCmd::UREM_INT64, build.constInt64(-1), build.constInt64(10)));
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(9), build.inst(IrCmd::MOD_INT64, build.constInt64(-7), build.constInt64(3)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(10), build.inst(IrCmd::MOD_INT64, build.constInt64(7), build.constInt64(3)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(11), build.inst(IrCmd::MOD_INT64, build.constInt64(7), build.constInt64(-3)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, 6i
-   STORE_INT64 R1, -3i
-   STORE_INT64 R2, -4i
-   STORE_INT64 R3, 3i
-   STORE_INT64 R4, -3i
-   STORE_INT64 R5, 9223372036854775807i
-   STORE_INT64 R6, 1i
-   STORE_INT64 R7, -1i
-   STORE_INT64 R8, 5i
-   STORE_INT64 R9, 2i
-   STORE_INT64 R10, 1i
-   STORE_INT64 R11, -2i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64DivisionUnsafeCasesNotFolded")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::DIV_INT64, build.constInt64(42), build.constInt64(0)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::DIV_INT64, build.constInt64(INT64_MIN), build.constInt64(-1)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::IDIV_INT64, build.constInt64(42), build.constInt64(0)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::REM_INT64, build.constInt64(42), build.constInt64(0)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::REM_INT64, build.constInt64(INT64_MIN), build.constInt64(-1)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::UDIV_INT64, build.constInt64(42), build.constInt64(0)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(6), build.inst(IrCmd::MOD_INT64, build.constInt64(INT64_MIN), build.constInt64(-1)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = DIV_INT64 42i, 0i
-   STORE_INT64 R0, %0
-   %2 = DIV_INT64 -9223372036854775808i, -1i
-   STORE_INT64 R1, %2
-   %4 = IDIV_INT64 42i, 0i
-   STORE_INT64 R2, %4
-   %6 = REM_INT64 42i, 0i
-   STORE_INT64 R3, %6
-   %8 = REM_INT64 -9223372036854775808i, -1i
-   STORE_INT64 R4, %8
-   %10 = UDIV_INT64 42i, 0i
-   STORE_INT64 R5, %10
-   %12 = MOD_INT64 -9223372036854775808i, -1i
-   STORE_INT64 R6, %12
-   RETURN 0u
-
-)");
-}
-
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckDivFoldSafe")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
 
     build.inst(IrCmd::CHECK_DIV_INT64, build.constInt64(100), build.constInt64(7), fallback);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(99));
     build.inst(IrCmd::RETURN, build.constUint(0));
 
     build.beginBlock(fallback);
@@ -1679,7 +975,6 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckDivFoldSafe")
 
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 bb_0:
-   STORE_INT64 R0, 99i
    RETURN 0u
 
 )");
@@ -1687,15 +982,12 @@ bb_0:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckDivFoldZeroDivisor")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
 
     build.inst(IrCmd::CHECK_DIV_INT64, build.constInt64(100), build.constInt64(0), fallback);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(99));
     build.inst(IrCmd::RETURN, build.constUint(0));
 
     build.beginBlock(fallback);
@@ -1716,15 +1008,12 @@ bb_1:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64CheckDivFoldOverflow")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
     IrOp fallback = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
 
     build.inst(IrCmd::CHECK_DIV_INT64, build.constInt64(INT64_MIN), build.constInt64(-1), fallback);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(99));
     build.inst(IrCmd::RETURN, build.constUint(0));
 
     build.beginBlock(fallback);
@@ -1745,8 +1034,6 @@ bb_1:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ConversionConstFold")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -1754,11 +1041,6 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ConversionConstFold")
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(0), build.inst(IrCmd::INT64_TO_NUM, build.constInt64(42)));
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), build.inst(IrCmd::INT64_TO_NUM, build.constInt64(0)));
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(2), build.inst(IrCmd::INT64_TO_NUM, build.constInt64(-100)));
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::NUM_TO_INT64, build.constDouble(42.0)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::NUM_TO_INT64, build.constDouble(0.0)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::NUM_TO_INT64, build.constDouble(-100.0)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(6), build.inst(IrCmd::NUM_TO_INT64, build.constDouble(3.7)));
 
     build.inst(IrCmd::RETURN, build.constUint(0));
 
@@ -1770,83 +1052,6 @@ bb_0:
    STORE_DOUBLE R0, 42
    STORE_DOUBLE R1, 0
    STORE_DOUBLE R2, -100
-   STORE_INT64 R3, 42i
-   STORE_INT64 R4, 0i
-   STORE_INT64 R5, -100i
-   STORE_INT64 R6, 3i
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64NumToInt64OutOfRangeNotFolded")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::NUM_TO_INT64, build.constDouble(1e19)));
-    build.inst(
-        IrCmd::STORE_INT64,
-        build.vmReg(1),
-        build.inst(IrCmd::NUM_TO_INT64, build.inst(IrCmd::DIV_NUM, build.constDouble(0.0), build.constDouble(0.0)))
-    );
-    build.inst(
-        IrCmd::STORE_INT64,
-        build.vmReg(2),
-        build.inst(IrCmd::NUM_TO_INT64, build.inst(IrCmd::DIV_NUM, build.constDouble(1.0), build.constDouble(0.0)))
-    );
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    // 1e19 is beyond INT64_MAX, so it shouldn't fold
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = NUM_TO_INT64 1e+19
-   STORE_INT64 R0, %0
-   %3 = NUM_TO_INT64 nan
-   STORE_INT64 R1, %3
-   %6 = NUM_TO_INT64 inf
-   STORE_INT64 R2, %6
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64ShiftBoundary63")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::BITLSHIFT_INT64, build.constInt64(1), build.constInt64(63)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::BITRSHIFT_INT64, build.constInt64(INT64_MIN), build.constInt64(63)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::BITARSHIFT_INT64, build.constInt64(-1), build.constInt64(63)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(3), build.inst(IrCmd::BITARSHIFT_INT64, build.constInt64(INT64_MAX), build.constInt64(63)));
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(4), build.inst(IrCmd::BITLSHIFT_INT64, build.constInt64(INT64_MIN), build.constInt64(-63)));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(5), build.inst(IrCmd::BITRSHIFT_INT64, build.constInt64(1), build.constInt64(-63)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constantFold();
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, -9223372036854775808i
-   STORE_INT64 R1, 1i
-   STORE_INT64 R2, -1i
-   STORE_INT64 R3, 0i
-   STORE_INT64 R4, 1i
-   STORE_INT64 R5, -9223372036854775808i
    RETURN 0u
 
 )");
@@ -1932,29 +1137,36 @@ bb_1:
 )");
 }
 
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64SplitTvalueStoreConstProp")
+TEST_CASE_FIXTURE(IrBuilderFixture, "CheckCmpFloatConstFold")
 {
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
+    IrOp block = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.block(IrBlockKind::Internal);
 
-    IrOp entry = build.block(IrBlockKind::Internal);
+    build.beginBlock(block);
 
-    build.beginBlock(entry);
+    build.inst(IrCmd::CHECK_CMP_FLOAT, build.constDouble(16777216.0), build.constDouble(16777217.0), build.cond(IrCondition::Equal), fallback);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(0), build.constDouble(42.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tnumber));
+    IrOp nan = build.inst(IrCmd::DIV_NUM, build.constDouble(0.0), build.constDouble(0.0));
+    build.inst(IrCmd::CHECK_CMP_FLOAT, nan, build.constDouble(1.0), build.cond(IrCondition::LessEqual), fallback);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(0), build.constDouble(24.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tnumber));
+    build.inst(IrCmd::RETURN, build.constUint(0));
 
-    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tinteger));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(42));
-
-    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+    build.beginBlock(fallback);
+    build.inst(IrCmd::RETURN, build.constUint(1));
 
     updateUseCounts(build.function);
-    computeCfgInfo(build.function);
-    constPropInBlockChains(build);
-    markDeadStoresInBlockChains(build);
+    constantFold();
 
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 bb_0:
-   STORE_TAG R0, tinteger
-   STORE_INT64 R0, 42i
-   RETURN R0, 1i
+   STORE_DOUBLE R0, 42
+   STORE_TAG R0, tnumber
+   JUMP bb_1
+
+bb_1:
+   RETURN 1u
 
 )");
 }
@@ -2485,131 +1697,6 @@ bb_0:
    STORE_TAG R9, %18
    STORE_INT R10, %14
    STORE_DOUBLE R11, %16
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "RememberInt64Values")
-{
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(42));
-
-    // We know the constant from this load
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), build.inst(IrCmd::LOAD_INT64, build.vmReg(0)));
-
-    // Redundant store of same constant should be removed
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.constInt64(42));
-
-    // Override with unknown invalidates
-    build.inst(IrCmd::STORE_INT64, build.vmReg(0), build.inst(IrCmd::LOAD_INT64, build.vmReg(5)));
-
-    // So now the load has to be made
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), build.inst(IrCmd::LOAD_INT64, build.vmReg(0)));
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constPropInBlockChains(build);
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   STORE_INT64 R0, 42i
-   STORE_INT64 R1, 42i
-   %4 = LOAD_INT64 R5
-   STORE_INT64 R0, %4
-   STORE_INT64 R2, %4
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64NumRoundtripElimination")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // NUM_TO_INT64(INT64_TO_NUM(x)) => x
-    IrOp intVal = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-    IrOp dblVal = build.inst(IrCmd::INT64_TO_NUM, intVal);
-    IrOp backToInt = build.inst(IrCmd::NUM_TO_INT64, dblVal);
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), backToInt);
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constPropInBlockChains(build);
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   STORE_INT64 R1, %0
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64StoreForwardToLoad")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // Store a computed int64 value
-    IrOp val = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), val);
-
-    // Loading back should forward to the stored value
-    IrOp loaded = build.inst(IrCmd::LOAD_INT64, build.vmReg(1));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(2), loaded);
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constPropInBlockChains(build);
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   STORE_INT64 R1, %0
-   STORE_INT64 R2, %0
-   RETURN 0u
-
-)");
-}
-
-TEST_CASE_FIXTURE(IrBuilderFixture, "Int64DuplicateStoreRemoval")
-{
-    ScopedFastFlag integerFlags[3] = {{FFlag::LuauIntegerType2, true}, {FFlag::LuauIntegerLibrary, true}, {FFlag::LuauCodegenInteger3, true}};
-
-    IrOp block = build.block(IrBlockKind::Internal);
-
-    build.beginBlock(block);
-
-    // Store a computed value
-    IrOp val = build.inst(IrCmd::LOAD_INT64, build.vmReg(0));
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), val);
-
-    // Store the same value to the same register
-    build.inst(IrCmd::STORE_INT64, build.vmReg(1), val);
-
-    build.inst(IrCmd::RETURN, build.constUint(0));
-
-    updateUseCounts(build.function);
-    constPropInBlockChains(build);
-
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
-bb_0:
-   %0 = LOAD_INT64 R0
-   STORE_INT64 R1, %0
    RETURN 0u
 
 )");
@@ -3478,8 +2565,6 @@ bb_fallback_1:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "NumericSimplifications")
 {
-    ScopedFastFlag luauCodegenSubstituteReplacements{FFlag::LuauCodegenSubstituteReplacements, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -3528,8 +2613,6 @@ bb_0:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "FloatSimplifications")
 {
-    ScopedFastFlag luauCodegenSubstituteReplacements{FFlag::LuauCodegenSubstituteReplacements, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -3584,8 +2667,6 @@ bb_0:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "DoubleContractionDeduplication")
 {
-    ScopedFastFlag luauCodegenSubstituteReplacements{FFlag::LuauCodegenSubstituteReplacements, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -3626,8 +2707,6 @@ bb_0:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "FloatContractionDeduplication")
 {
-    ScopedFastFlag luauCodegenSubstituteReplacements{FFlag::LuauCodegenSubstituteReplacements, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -3671,8 +2750,6 @@ bb_0:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "IntegerConversionDeduplication")
 {
-    ScopedFastFlag luauCodegenSubstituteReplacements{FFlag::LuauCodegenSubstituteReplacements, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -4041,8 +3118,6 @@ bb_3:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "TagsAreJoinedFromFallbackPredecessor")
 {
-    ScopedFastFlag luauCodegenPropagateFallbackTags{FFlag::LuauCodegenPropagateFallbackTags, true};
-
     IrOp entry = build.block(IrBlockKind::Internal);
     IrOp fallback = build.fallbackBlock(0u);
     IrOp exit = build.block(IrBlockKind::Internal);
@@ -4096,8 +3171,6 @@ bb_2:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "TagsEstablishedBeforeFallbackBranchPropagateThroughMerge")
 {
-    ScopedFastFlag luauCodegenPropagateFallbackTags{FFlag::LuauCodegenPropagateFallbackTags, true};
-
     IrOp entry = build.block(IrBlockKind::Internal);
     IrOp fallback = build.fallbackBlock(0u);
     IrOp merge = build.block(IrBlockKind::Internal);
@@ -4158,8 +3231,6 @@ bb_2:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "FallbackClobberDoesNotPropagateOverwrittenTag")
 {
-    ScopedFastFlag luauCodegenPropagateFallbackTags{FFlag::LuauCodegenPropagateFallbackTags, true};
-
     IrOp entry = build.block(IrBlockKind::Internal);
     IrOp fallback = build.fallbackBlock(0u);
     IrOp merge = build.block(IrBlockKind::Internal);
@@ -4212,8 +3283,6 @@ bb_2:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "FallbackMultipleBranchPointsFromSameBlockIntersect")
 {
-    ScopedFastFlag luauCodegenPropagateFallbackTags{FFlag::LuauCodegenPropagateFallbackTags, true};
-
     IrOp entry = build.block(IrBlockKind::Internal);
     IrOp fallback = build.fallbackBlock(0u);
     IrOp merge = build.block(IrBlockKind::Internal);
@@ -4276,8 +3345,6 @@ bb_2:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "FallbackReachedByFoldedUnconditionalJump")
 {
-    ScopedFastFlag luauCodegenPropagateFallbackTags{FFlag::LuauCodegenPropagateFallbackTags, true};
-
     IrOp entry = build.block(IrBlockKind::Internal);
     IrOp fallback = build.fallbackBlock(0u);
     IrOp merge = build.block(IrBlockKind::Internal);
@@ -4334,8 +3401,6 @@ bb_2:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "DeadPredecessorDoesNotPreventTagPropagation")
 {
-    ScopedFastFlag luauCodegenSkipDeadPredecessorTags{FFlag::LuauCodegenSkipDeadPredecessorTags, true};
-
     IrOp entry = build.block(IrBlockKind::Internal);
     IrOp deadBlock = build.block(IrBlockKind::Internal);
     IrOp liveBlock = build.block(IrBlockKind::Internal);
@@ -4398,6 +3463,78 @@ bb_3:
 bb_4:
 ; predecessors: bb_2
 ; in regs: R0
+   RETURN R0, 1i
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "ForwardSplitStore1")
+{
+    build.beginBlock(build.block(IrBlockKind::Internal));
+
+    IrOp number = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(1), build.constTag(tnumber), number);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(2), build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(1)));
+
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    updateUseCounts(build.function);
+    constPropInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_DOUBLE R0
+   STORE_SPLIT_TVALUE R1, tnumber, %0
+   STORE_DOUBLE R2, %0
+   RETURN 0u
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "ForwardSplitStore2")
+{
+    IrOp entry = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(0);
+    IrOp fallback2 = build.fallbackBlock(1);
+
+    build.beginBlock(entry);
+
+    IrOp table = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+    IrOp node = build.inst(IrCmd::GET_SLOT_NODE_ADDR, table, build.constUint(0), build.vmConst(1));
+    build.inst(IrCmd::CHECK_SLOT_MATCH, node, build.vmConst(1), fallback);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(2), build.inst(IrCmd::LOAD_TVALUE, node, build.constInt(0)));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(1), build.constTag(ttable), table);
+
+    // Second load through the same table stored with a split instruction can disappear
+    IrOp copy = build.inst(IrCmd::LOAD_POINTER, build.vmReg(1));
+    IrOp otherNode = build.inst(IrCmd::GET_SLOT_NODE_ADDR, copy, build.constUint(2), build.vmConst(1));
+    build.inst(IrCmd::CHECK_SLOT_MATCH, otherNode, build.vmConst(1), fallback2);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(3), build.inst(IrCmd::LOAD_TVALUE, otherNode, build.constInt(0)));
+
+    build.inst(IrCmd::RETURN, build.vmReg(2), build.constInt(2));
+
+    build.beginBlock(fallback);
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+
+    // Will not be needed after the optimization
+    build.beginBlock(fallback2);
+    build.inst(IrCmd::RETURN, build.vmReg(1), build.constInt(1));
+
+    updateUseCounts(build.function);
+    constPropInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_POINTER R0
+   %1 = GET_SLOT_NODE_ADDR %0, 0u, K1
+   CHECK_SLOT_MATCH %1, K1, bb_fallback_1
+   %3 = LOAD_TVALUE %1, 0i
+   STORE_TVALUE R2, %3
+   STORE_SPLIT_TVALUE R1, ttable, %0
+   STORE_TVALUE R3, %3
+   RETURN R2, 2i
+
+bb_fallback_1:
    RETURN R0, 1i
 
 )");
@@ -4589,8 +3726,6 @@ bb_1:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "NoLinearExtractionForBlockWithCall")
 {
-    ScopedFastFlag luauCodegenLinearNoCall{FFlag::LuauCodegenLinearNoCall, true};
-
     IrOp block1 = build.block(IrBlockKind::Internal);
     IrOp fallback1 = build.fallbackBlock(0u);
     IrOp block2 = build.block(IrBlockKind::Internal);
@@ -4667,8 +3802,6 @@ bb_6:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "NoLinearExtractionForChainWithCall")
 {
-    ScopedFastFlag luauCodegenLinearNoCall{FFlag::LuauCodegenLinearNoCall, true};
-
     IrOp block1 = build.block(IrBlockKind::Internal);
     IrOp fallback1 = build.fallbackBlock(0u);
     IrOp block2 = build.block(IrBlockKind::Internal);
@@ -4745,9 +3878,6 @@ bb_6:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "NoLinearExtractionForChainWithPcall")
 {
-    ScopedFastFlag luauCodegenLinearNoCall{FFlag::LuauCodegenLinearNoCall, true};
-    ScopedFastFlag luauCodegenNoLinearFastpcall{FFlag::LuauCodegenNoLinearFastpcall, true};
-
     IrOp block1 = build.block(IrBlockKind::Internal);
     IrOp fallback1 = build.fallbackBlock(0u);
     IrOp block2 = build.block(IrBlockKind::Internal);
@@ -4824,8 +3954,6 @@ bb_6:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "NoLinearExtractionForChainWithCallLiveOut")
 {
-    ScopedFastFlag luauCodegenLinearNoCall{FFlag::LuauCodegenLinearNoCall, true};
-
     IrOp blockStart = build.block(IrBlockKind::Internal);
     IrOp fallbackStart = build.fallbackBlock(0u);
     IrOp target1 = build.block(IrBlockKind::Internal);
@@ -4923,6 +4051,133 @@ bb_7:
 
 bb_8:
    RETURN R0, 0i
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "EntryBlockBackEdgeTagPropagation")
+{
+    IrOp entry = build.block(IrBlockKind::Internal);
+    IrOp target = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(0u);
+    IrOp cont1 = build.block(IrBlockKind::Internal);
+    IrOp cont2 = build.block(IrBlockKind::Internal);
+    IrOp cont3 = build.block(IrBlockKind::Internal);
+
+    build.beginBlock(entry);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(2), build.constTag(tnumber));
+    build.inst(IrCmd::JUMP, target);
+
+    build.beginBlock(target);
+    IrOp tag0 = build.inst(IrCmd::LOAD_TAG, build.vmReg(0));
+    build.inst(IrCmd::CHECK_TAG, tag0, build.constTag(ttable), build.vmExit(0));
+    IrOp tag1 = build.inst(IrCmd::LOAD_TAG, build.vmReg(1));
+    build.inst(IrCmd::CHECK_TAG, tag1, build.constTag(tnumber), fallback); // Fallback edge to trigger linear block creation
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(3), build.inst(IrCmd::LOAD_POINTER, build.vmReg(0)));
+    build.inst(IrCmd::JUMP, cont1);
+
+    // Blocks to satisfy the minimal linear block path length
+    build.beginBlock(cont1);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(4), build.constDouble(1.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(4), build.constTag(tnumber));
+    build.inst(IrCmd::JUMP, cont2);
+
+    build.beginBlock(cont2);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(5), build.constDouble(2.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(5), build.constTag(tnumber));
+    build.inst(IrCmd::JUMP, cont3);
+
+    build.beginBlock(cont3);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(6), build.constDouble(3.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(6), build.constTag(tnumber));
+    build.inst(IrCmd::JUMP, entry); // Jump to entry
+
+    build.beginBlock(fallback);
+    build.inst(IrCmd::JUMP, target);
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    createLinearBlocks(build);
+
+    // Entry block has an implicit function entry predecessor with no tags established
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; predecessors: bb_5
+; successors: bb_1
+; in regs: R0, R1
+; out regs: R0, R1
+   STORE_TAG R2, tnumber
+   JUMP bb_linear_6
+; glued to: bb_linear_6
+
+bb_1:
+; predecessors: bb_0, bb_fallback_2
+; successors: bb_fallback_2, bb_3
+; in regs: R0, R1
+; out regs: R0, R1
+   %2 = LOAD_TAG R0
+   CHECK_TAG %2, ttable, exit(0)
+   %4 = LOAD_TAG R1
+   CHECK_TAG %4, tnumber, bb_fallback_2
+   %6 = LOAD_POINTER R0
+   STORE_POINTER R3, %6
+   JUMP bb_3
+; glued to: bb_3
+
+bb_fallback_2:
+; predecessors: bb_1
+; successors: bb_1
+; in regs: R0, R1
+; out regs: R0, R1
+   JUMP bb_1
+
+bb_3:
+; predecessors: bb_1
+; successors: bb_4
+; in regs: R0, R1
+; out regs: R0, R1
+   STORE_DOUBLE R4, 1
+   STORE_TAG R4, tnumber
+   JUMP bb_4
+; glued to: bb_4
+
+bb_4:
+; predecessors: bb_3
+; successors: bb_5
+; in regs: R0, R1
+; out regs: R0, R1
+   STORE_DOUBLE R5, 2
+   STORE_TAG R5, tnumber
+   JUMP bb_5
+; glued to: bb_5
+
+bb_5:
+; predecessors: bb_4
+; successors: bb_0
+; in regs: R0, R1
+; out regs: R0, R1
+   STORE_DOUBLE R6, 3
+   STORE_TAG R6, tnumber
+   JUMP bb_0
+
+bb_linear_6:
+; predecessors: bb_0
+; in regs: R0, R1
+; out regs: R0, R1
+   %19 = LOAD_TAG R0
+   CHECK_TAG %19, ttable, exit(0)
+   %21 = LOAD_TAG R1
+   CHECK_TAG %21, tnumber, bb_fallback_2
+   %23 = LOAD_POINTER R0
+   STORE_POINTER R3, %23
+   STORE_DOUBLE R4, 1
+   STORE_TAG R4, tnumber
+   STORE_DOUBLE R5, 2
+   STORE_TAG R5, tnumber
+   STORE_DOUBLE R6, 3
+   STORE_TAG R6, tnumber
+   JUMP bb_0
 
 )");
 }
@@ -5526,6 +4781,174 @@ bb_fallback_1:
 )");
 }
 
+TEST_CASE_FIXTURE(IrBuilderFixture, "BufferLengthChecksIndexUsedBeforeGuard")
+{
+    ScopedFastFlag luauCodegenBufferMergeStrict{FFlag::LuauCodegenBufferMergeStrict, true};
+
+    IrOp block = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(0u);
+
+    build.beginBlock(block);
+
+    IrOp buffer1 = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+    IrOp buffer2 = build.inst(IrCmd::LOAD_POINTER, build.vmReg(1));
+    IrOp x = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(2));
+    IrOp scaled = build.inst(IrCmd::MUL_NUM, x, build.constDouble(3.0));
+    IrOp prevSource = build.inst(IrCmd::SUB_NUM, scaled, build.constDouble(249.0));
+    IrOp prevIndex = build.inst(IrCmd::NUM_TO_INT, prevSource);
+    IrOp currSource = build.inst(IrCmd::SUB_NUM, scaled, build.constDouble(250.0));
+    IrOp currIndex = build.inst(IrCmd::NUM_TO_INT, currSource);
+
+    // At x = 83.33333333333331, this rounds to exactly zero while currSource is slightly negative
+    IrOp rounded = build.inst(IrCmd::ADD_NUM, scaled, build.constDouble(1000.0));
+    IrOp roundedSource = build.inst(IrCmd::SUB_NUM, rounded, build.constDouble(1250.0));
+    IrOp roundedIndex = build.inst(IrCmd::NUM_TO_INT, roundedSource);
+
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer1, roundedIndex, build.constInt(0), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer1, currIndex, build.constInt(0), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::BUFFER_WRITEI8, buffer1, currIndex, build.constInt(42), build.constTag(tbuffer));
+
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer2, prevIndex, build.constInt(0), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer2, currIndex, build.constInt(0), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::BUFFER_WRITEI8, buffer2, currIndex, build.constInt(24), build.constTag(tbuffer));
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    build.beginBlock(fallback);
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    updateUseCounts(build.function);
+    constPropInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_POINTER R0
+   %1 = LOAD_POINTER R1
+   %2 = LOAD_DOUBLE R2
+   %3 = MUL_NUM %2, 3
+   %4 = SUB_NUM %3, 249
+   %5 = NUM_TO_INT %4
+   %6 = SUB_NUM %3, 250
+   %7 = NUM_TO_INT %6
+   %8 = ADD_NUM %3, 1000
+   %9 = SUB_NUM %8, 1250
+   %10 = NUM_TO_INT %9
+   CHECK_BUFFER_LEN %0, %10, 0i, 1i, %2, bb_fallback_1
+   BUFFER_WRITEI8 %0, %7, 42i, tbuffer
+   CHECK_BUFFER_LEN %1, %5, -1i, 1i, %2, bb_fallback_1
+   BUFFER_WRITEI8 %1, %7, 24i, tbuffer
+   RETURN 0u
+
+bb_fallback_1:
+   RETURN 0u
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "BufferLengthChecksDirectOffsetUsedBeforeGuard")
+{
+    ScopedFastFlag luauCodegenBufferMergeStrict{FFlag::LuauCodegenBufferMergeStrict, true};
+
+    IrOp block = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(0u);
+
+    build.beginBlock(block);
+
+    IrOp buffer1 = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+    IrOp buffer2 = build.inst(IrCmd::LOAD_POINTER, build.vmReg(1));
+    IrOp prevSource = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(2));
+    IrOp prevIndex = build.inst(IrCmd::NUM_TO_INT, prevSource);
+    IrOp currSource = build.inst(IrCmd::ADD_NUM, prevSource, build.constDouble(1.0));
+    IrOp currIndex = build.inst(IrCmd::NUM_TO_INT, currSource);
+
+    // At prevSource = -0.5, rebasing changes this write index from 0 to 1 before the exactness guard
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer1, currIndex, build.constInt(0), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::BUFFER_WRITEI8, buffer1, currIndex, build.constInt(42), build.constTag(tbuffer));
+
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer2, prevIndex, build.constInt(0), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer2, currIndex, build.constInt(0), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::BUFFER_WRITEI8, buffer2, currIndex, build.constInt(24), build.constTag(tbuffer));
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    build.beginBlock(fallback);
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    updateUseCounts(build.function);
+    constPropInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_POINTER R0
+   %1 = LOAD_POINTER R1
+   %2 = LOAD_DOUBLE R2
+   %3 = NUM_TO_INT %2
+   %4 = ADD_NUM %2, 1
+   %5 = NUM_TO_INT %4
+   CHECK_BUFFER_LEN %0, %5, 0i, 1i, undef, bb_fallback_1
+   BUFFER_WRITEI8 %0, %5, 42i, tbuffer
+   CHECK_BUFFER_LEN %1, %3, 0i, 2i, %2, bb_fallback_1
+   BUFFER_WRITEI8 %1, %5, 24i, tbuffer
+   RETURN 0u
+
+bb_fallback_1:
+   RETURN 0u
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "BufferLengthChecksZeroOffset")
+{
+    ScopedFastFlag luauCodegenBufferMergeStrict{FFlag::LuauCodegenBufferMergeStrict, true};
+
+    IrOp block = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(0u);
+
+    build.beginBlock(block);
+
+    IrOp buffer = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+    IrOp x = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(1));
+    IrOp scaled = build.inst(IrCmd::MUL_NUM, x, build.constDouble(3.0));
+    IrOp rounded = build.inst(IrCmd::ADD_NUM, scaled, build.constDouble(1000.0));
+    IrOp prevSource = build.inst(IrCmd::SUB_NUM, rounded, build.constDouble(1249.0));
+    IrOp prevIndex = build.inst(IrCmd::NUM_TO_INT, prevSource);
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer, prevIndex, build.constInt(0), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::BUFFER_WRITEI8, buffer, prevIndex, build.constInt(24), build.constTag(tbuffer));
+
+    // At x = 83.33333333333331, the indexes would disagree so the guard should exit based on 'x'
+    IrOp currSource = build.inst(IrCmd::SUB_NUM, scaled, build.constDouble(249.0));
+    IrOp currIndex = build.inst(IrCmd::NUM_TO_INT, currSource);
+    IrOp index = build.inst(IrCmd::ADD_INT, currIndex, build.constInt(-1));
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer, currIndex, build.constInt(-1), build.constInt(1), build.undef(), fallback);
+    build.inst(IrCmd::BUFFER_WRITEI8, buffer, index, build.constInt(42), build.constTag(tbuffer));
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    build.beginBlock(fallback);
+    build.inst(IrCmd::RETURN, build.constUint(0));
+
+    updateUseCounts(build.function);
+    constPropInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_POINTER R0
+   %1 = LOAD_DOUBLE R1
+   %2 = MUL_NUM %1, 3
+   %3 = ADD_NUM %2, 1000
+   %4 = SUB_NUM %3, 1249
+   %5 = NUM_TO_INT %4
+   CHECK_BUFFER_LEN %0, %5, -1i, 1i, %1, bb_fallback_1
+   BUFFER_WRITEI8 %0, %5, 24i, tbuffer
+   %8 = SUB_NUM %2, 249
+   %9 = NUM_TO_INT %8
+   %10 = ADD_INT %9, -1i
+   BUFFER_WRITEI8 %0, %10, 42i, tbuffer
+   RETURN 0u
+
+bb_fallback_1:
+   RETURN 0u
+
+)");
+}
+
 TEST_CASE_FIXTURE(IrBuilderFixture, "BufferLengthChecksNegativeIndex")
 {
     IrOp block = build.block(IrBlockKind::Internal);
@@ -5624,6 +5047,55 @@ bb_0:
    STORE_DOUBLE R1, 1000000
    STORE_TAG R1, tnumber
    JUMP bb_fallback_1
+
+bb_fallback_1:
+   RETURN R0, 1u
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "BufferLengthCheckIntVsDouble")
+{
+    IrOp block = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(0u);
+
+    build.beginBlock(block);
+    IrOp buffer = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+
+    IrOp x = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(1));
+    IrOp x0 = build.inst(IrCmd::MUL_NUM, x, build.constDouble(0.0));
+    IrOp intX = build.inst(IrCmd::NUM_TO_INT, x0);
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer, intX, build.constInt(0), build.constInt(1), x0, fallback);
+    build.inst(IrCmd::BUFFER_READU8, buffer, intX, build.constTag(tbuffer));
+
+    IrOp y = build.inst(IrCmd::MUL_NUM, x, build.constDouble(4.0));
+    IrOp y0 = build.inst(IrCmd::MUL_NUM, y, build.constDouble(0.0));
+    IrOp intY = build.inst(IrCmd::NUM_TO_INT, y0);
+    build.inst(IrCmd::CHECK_BUFFER_LEN, buffer, intY, build.constInt(0), build.constInt(1), y0, fallback);
+    build.inst(IrCmd::BUFFER_READU8, buffer, intY, build.constTag(tbuffer));
+
+    build.inst(IrCmd::RETURN, build.vmReg(2), build.constUint(1));
+
+    build.beginBlock(fallback);
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constUint(1));
+
+    updateUseCounts(build.function);
+    constPropInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_POINTER R0
+   %1 = LOAD_DOUBLE R1
+   %2 = MUL_NUM %1, 0
+   %3 = NUM_TO_INT %2
+   CHECK_BUFFER_LEN %0, %3, 0i, 1i, %2, bb_fallback_1
+   %5 = BUFFER_READU8 %0, %3, tbuffer
+   %6 = MUL_NUM %1, 4
+   %7 = MUL_NUM %6, 0
+   %8 = NUM_TO_INT %7
+   CHECK_BUFFER_LEN %0, %8, 0i, 1i, %7, bb_fallback_1
+   %10 = BUFFER_READU8 %0, %8, tbuffer
+   RETURN R2, 1u
 
 bb_fallback_1:
    RETURN R0, 1u
@@ -5867,6 +5339,291 @@ bb_0:
    STORE_TVALUE R1, %6
    STORE_TAG R1, tboolean
    RETURN R1, 1i
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "RegisterLinkStorePropagation")
+{
+    ScopedFastFlag luauCodegenUseLinkedReg{FFlag::LuauCodegenUseLinkedReg, true};
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    IrOp body = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(1u);
+    IrOp block1 = build.block(IrBlockKind::Internal);
+    IrOp block2 = build.block(IrBlockKind::Internal);
+    IrOp block3 = build.block(IrBlockKind::Internal);
+
+    build.beginBlock(entry);
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(0)), build.constTag(ttable), build.vmExit(0));
+    IrOp original = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(0));
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(9), original);
+    build.inst(IrCmd::JUMP, body);
+
+    build.beginBlock(body);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(2), build.inst(IrCmd::LOAD_TVALUE, build.vmReg(0)));
+    build.inst(IrCmd::SET_SAVEDPC, build.constUint(1));
+    IrOp table = build.inst(IrCmd::NEW_TABLE, build.constUint(0), build.constUint(0));
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(0), table);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(ttable));
+    build.inst(IrCmd::CHECK_GC);
+
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(1)), build.constTag(ttable), fallback);
+    IrOp lengthTable = build.inst(IrCmd::LOAD_POINTER, build.vmReg(1));
+    build.inst(IrCmd::CHECK_NO_METATABLE, lengthTable, fallback);
+    IrOp length = build.inst(IrCmd::INT_TO_NUM, build.inst(IrCmd::TABLE_LEN, lengthTable));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(8), length);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(8), build.constTag(tnumber));
+    build.inst(IrCmd::JUMP, block1);
+
+    // Chain to force linearization to activate
+    build.beginBlock(fallback);
+    build.inst(IrCmd::SET_SAVEDPC, build.constUint(2));
+    build.inst(IrCmd::DO_LEN, build.vmReg(8), build.vmReg(1));
+    build.inst(IrCmd::JUMP, block1);
+
+    build.beginBlock(block1);
+    build.inst(IrCmd::JUMP, block2);
+
+    build.beginBlock(block2);
+    build.inst(IrCmd::JUMP, block3);
+
+    build.beginBlock(block3);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(3), build.inst(IrCmd::LOAD_TVALUE, build.vmReg(2)));
+    build.inst(IrCmd::RETURN, build.vmReg(3), build.constInt(1));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    createLinearBlocks(build);
+
+    // Linear block at the end must use the initial %2 value and not NEW_TABLE
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; successors: bb_1
+; in regs: R0, R1
+; out regs: R0, R1
+   %0 = LOAD_TAG R0
+   CHECK_TAG %0, ttable, exit(0)
+   %2 = LOAD_TVALUE R0, 0i, ttable
+   STORE_TVALUE R9, %2
+   JUMP bb_1
+; glued to: bb_1
+
+bb_1:
+; predecessors: bb_0
+; successors: bb_fallback_2, bb_fallback_2, bb_3
+; in regs: R0, R1
+; out regs: R2
+   STORE_TVALUE R2, %2
+   SET_SAVEDPC 1u
+   %8 = NEW_TABLE 0u, 0u
+   STORE_POINTER R0, %8
+   CHECK_GC
+   %12 = LOAD_TAG R1
+   CHECK_TAG %12, ttable, bb_fallback_2
+   %14 = LOAD_POINTER R1
+   CHECK_NO_METATABLE %14, bb_fallback_2
+   %16 = TABLE_LEN %14
+   %17 = INT_TO_NUM %16
+   STORE_DOUBLE R8, %17
+   STORE_TAG R8, tnumber
+   JUMP bb_linear_6
+; glued to: bb_linear_6
+
+bb_fallback_2:
+; predecessors: bb_1, bb_1
+; successors: bb_3
+; in regs: R1, R2
+; out regs: R2
+   SET_SAVEDPC 2u
+   DO_LEN R8, R1
+   JUMP bb_3
+
+bb_3:
+; predecessors: bb_1, bb_fallback_2
+; successors: bb_4
+; in regs: R2
+; out regs: R2
+   JUMP bb_4
+; glued to: bb_4
+
+bb_4:
+; predecessors: bb_3
+; successors: bb_5
+; in regs: R2
+; out regs: R2
+   JUMP bb_5
+; glued to: bb_5
+
+bb_5:
+; predecessors: bb_4
+; in regs: R2
+   %26 = LOAD_TVALUE R2, 0i, ttable
+   STORE_TVALUE R3, %26
+   RETURN R3, 1i
+
+bb_linear_6:
+; predecessors: bb_1
+; in regs: R2
+   STORE_TVALUE R3, %2
+   RETURN R3, 1i
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "RegisterLinkVectorComponentPropagation")
+{
+    ScopedFastFlag luauCodegenUseLinkedReg{FFlag::LuauCodegenUseLinkedReg, true};
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    IrOp body = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(1u);
+    IrOp block1 = build.block(IrBlockKind::Internal);
+    IrOp block2 = build.block(IrBlockKind::Internal);
+    IrOp block3 = build.block(IrBlockKind::Internal);
+
+    build.beginBlock(entry);
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(0)), build.constTag(tvector), build.vmExit(0));
+    IrOp original = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(0));
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(9), original);
+    build.inst(IrCmd::JUMP, body);
+
+    build.beginBlock(body);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(2), build.inst(IrCmd::LOAD_TVALUE, build.vmReg(0)));
+    build.inst(IrCmd::STORE_VECTOR, build.vmReg(0), build.constDouble(1.0), build.constDouble(2.0), build.constDouble(3.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tvector));
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(3), build.inst(IrCmd::LOAD_TVALUE, build.vmReg(2)));
+
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(1)), build.constTag(ttable), fallback);
+    IrOp lengthTable = build.inst(IrCmd::LOAD_POINTER, build.vmReg(1));
+    build.inst(IrCmd::CHECK_NO_METATABLE, lengthTable, fallback);
+    IrOp length = build.inst(IrCmd::INT_TO_NUM, build.inst(IrCmd::TABLE_LEN, lengthTable));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(8), length);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(8), build.constTag(tnumber));
+    build.inst(IrCmd::JUMP, block1);
+
+    // Chain to force linearization to activate
+    build.beginBlock(fallback);
+    build.inst(IrCmd::SET_SAVEDPC, build.constUint(2));
+    build.inst(IrCmd::DO_LEN, build.vmReg(8), build.vmReg(1));
+    build.inst(IrCmd::JUMP, block1);
+
+    build.beginBlock(block1);
+    build.inst(IrCmd::JUMP, block2);
+
+    build.beginBlock(block2);
+    build.inst(IrCmd::JUMP, block3);
+
+    build.beginBlock(block3);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(4), build.inst(IrCmd::LOAD_TVALUE, build.vmReg(2)));
+    for (int i = 0; i < 3; ++i)
+    {
+        IrOp component = build.inst(IrCmd::LOAD_FLOAT, build.vmReg(3), build.constInt(i * 4));
+        IrOp number = build.inst(IrCmd::FLOAT_TO_NUM, component);
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(5 + i), number);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(5 + i), build.constTag(tnumber));
+    }
+    build.inst(IrCmd::RETURN, build.vmReg(4), build.constInt(4));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    createLinearBlocks(build);
+
+    // Linear block at the end cannot propagate 1/2/3 constants of the replacement vector
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; successors: bb_1
+; in regs: R0, R1
+; out regs: R0, R1
+   %0 = LOAD_TAG R0
+   CHECK_TAG %0, tvector, exit(0)
+   %2 = LOAD_TVALUE R0, 0i, tvector
+   STORE_TVALUE R9, %2
+   JUMP bb_1
+; glued to: bb_1
+
+bb_1:
+; predecessors: bb_0
+; successors: bb_fallback_2, bb_fallback_2, bb_3
+; in regs: R0, R1
+; out regs: R2, R3
+   STORE_TVALUE R2, %2
+   STORE_VECTOR R0, 1, 2, 3
+   STORE_TVALUE R3, %2
+   %11 = LOAD_TAG R1
+   CHECK_TAG %11, ttable, bb_fallback_2
+   %13 = LOAD_POINTER R1
+   CHECK_NO_METATABLE %13, bb_fallback_2
+   %15 = TABLE_LEN %13
+   %16 = INT_TO_NUM %15
+   STORE_DOUBLE R8, %16
+   STORE_TAG R8, tnumber
+   JUMP bb_linear_6
+; glued to: bb_linear_6
+
+bb_fallback_2:
+; predecessors: bb_1, bb_1
+; successors: bb_3
+; in regs: R1, R2, R3
+; out regs: R2, R3
+   SET_SAVEDPC 2u
+   DO_LEN R8, R1
+   JUMP bb_3
+
+bb_3:
+; predecessors: bb_1, bb_fallback_2
+; successors: bb_4
+; in regs: R2, R3
+; out regs: R2, R3
+   JUMP bb_4
+; glued to: bb_4
+
+bb_4:
+; predecessors: bb_3
+; successors: bb_5
+; in regs: R2, R3
+; out regs: R2, R3
+   JUMP bb_5
+; glued to: bb_5
+
+bb_5:
+; predecessors: bb_4
+; in regs: R2, R3
+   %25 = LOAD_TVALUE R2, 0i, tvector
+   STORE_TVALUE R4, %25
+   %27 = LOAD_FLOAT R3, 0i
+   %28 = FLOAT_TO_NUM %27
+   STORE_DOUBLE R5, %28
+   STORE_TAG R5, tnumber
+   %31 = LOAD_FLOAT R3, 4i
+   %32 = FLOAT_TO_NUM %31
+   STORE_DOUBLE R6, %32
+   STORE_TAG R6, tnumber
+   %35 = LOAD_FLOAT R3, 8i
+   %36 = FLOAT_TO_NUM %35
+   STORE_DOUBLE R7, %36
+   STORE_TAG R7, tnumber
+   RETURN R4, 4i
+
+bb_linear_6:
+; predecessors: bb_1
+; in regs: R2, R3
+   STORE_TVALUE R4, %2
+   %44 = EXTRACT_VEC %2, 0i
+   %45 = FLOAT_TO_NUM %44
+   STORE_DOUBLE R5, %45
+   STORE_TAG R5, tnumber
+   %48 = EXTRACT_VEC %2, 1i
+   %49 = FLOAT_TO_NUM %48
+   STORE_DOUBLE R6, %49
+   STORE_TAG R6, tnumber
+   %52 = EXTRACT_VEC %2, 2i
+   %53 = FLOAT_TO_NUM %52
+   STORE_DOUBLE R7, %53
+   STORE_TAG R7, tnumber
+   RETURN R4, 4i
 
 )");
 }
@@ -6848,6 +6605,84 @@ bb_0:
 )");
 }
 
+TEST_CASE_FIXTURE(IrBuilderFixture, "VersionLimitChecks")
+{
+    IrOp entry = build.block(IrBlockKind::Internal);
+    IrOp unrelated = build.block(IrBlockKind::Internal);
+    IrOp next = build.block(IrBlockKind::Internal);
+    IrOp fallback = build.fallbackBlock(0u);
+
+    build.beginBlock(entry);
+    build.inst(IrCmd::JUMP, next);
+
+    build.beginBlock(unrelated);
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(0));
+
+    // 'entry' will be glued to this block which reaches the limit
+    build.beginBlock(next);
+
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), build.constDouble(5.0));
+    IrOp value = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(1)); // Generates a SUBSTITUTE instruction
+
+    // Fallback entry is recorded with R3 as a number
+    build.inst(IrCmd::STORE_TAG, build.vmReg(3), build.constTag(tnumber));
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(4)), build.constTag(tnumber), fallback);
+
+    for (int i = 0; i < 175000; i++)
+        build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(0), build.constTag(tnumber), build.constDouble(1.0));
+
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tnumber));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(0), build.constDouble(1.0));
+
+    // Fallback is entered after the limit with R3 as a string
+    build.inst(IrCmd::STORE_TAG, build.vmReg(3), build.constTag(tstring));
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(4)), build.constTag(tnumber), fallback);
+
+    IrOp sum = build.inst(IrCmd::ADD_NUM, value, value); // SUBSTITUTE is used
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(2), sum);
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(0));
+
+    build.beginBlock(fallback);
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(3)), build.constTag(tnumber), build.vmExit(1));
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(0));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+
+    IrFunction& function = build.function;
+
+    // Check that blocks are correctly chained together despite the limit
+    IrBlock& entryBlock = function.blockOp(entry);
+    IrBlock& nextBlock = function.blockOp(next);
+
+    REQUIRE(entryBlock.expectedNextBlock == function.getBlockIndex(nextBlock));
+    CHECK(nextBlock.sortkey == entryBlock.sortkey);
+    CHECK(nextBlock.chainkey == entryBlock.chainkey + 1);
+
+    // Check that all substitutions have been applied
+    for (uint32_t index = nextBlock.start; index <= nextBlock.finish; index++)
+    {
+        for (IrOp op : function.instructions[index].ops)
+        {
+            if (op.kind == IrOpKind::Inst)
+                CHECK(function.instOp(op).cmd != IrCmd::SUBSTITUTE);
+        }
+    }
+
+    // Check that fallback entry tags do not come from a stale state
+    IrBlock& fallbackBlock = function.blockOp(fallback);
+    bool hasTagCheck = false;
+
+    for (uint32_t index = fallbackBlock.start; index <= fallbackBlock.finish; index++)
+    {
+        if (function.instructions[index].cmd == IrCmd::CHECK_TAG)
+            hasTagCheck = true;
+    }
+
+    CHECK(hasTagCheck);
+}
+
 TEST_SUITE_END();
 
 TEST_SUITE_BEGIN("DeadStoreRemoval");
@@ -7249,6 +7084,46 @@ bb_0:
 ; in regs: R1, R2
    %3 = LOAD_DOUBLE R2
    STORE_SPLIT_TVALUE R0, tnumber, %3
+   RETURN R0, 1i
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "TableInsertMultretPreservesResultTagStore")
+{
+    ScopedFastFlag luauCodegenVmRegEffects{FFlag::LuauCodegenVmRegEffects, true};
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    build.beginBlock(entry);
+
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(0), build.constDouble(1.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tnumber));
+    build.inst(
+        IrCmd::INVOKE_FASTCALL,
+        build.constUint(LBF_TABLE_INSERT),
+        build.vmReg(0),
+        build.vmReg(1),
+        build.vmReg(2),
+        build.undef(),
+        build.constInt(2),
+        build.constInt(-1)
+    );
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(0), build.constDouble(2.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tnumber));
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    markDeadStoresInBlockChains(build);
+
+    // DSE removes the earlier stores, so the number tag must still be written after INVOKE_FASTCALL
+    CHECK_EQ("\n" + toString(build.function, IncludeUseInfo::No), R"(
+bb_0:
+; in regs: R1, R2
+   %2 = INVOKE_FASTCALL 52u, R0, R1, R2, undef, 2i, -1i
+   STORE_DOUBLE R0, 2
+   STORE_TAG R0, tnumber
    RETURN R0, 1i
 
 )");
@@ -8167,6 +8042,31 @@ bb_3:
 )");
 }
 
+TEST_CASE_FIXTURE(IrBuilderFixture, "DseCmpAnySideEffects")
+{
+    IrOp block = build.block(IrBlockKind::Internal);
+
+    build.beginBlock(block);
+
+    IrOp result = build.inst(IrCmd::CMP_ANY, build.vmReg(0), build.vmReg(0), build.cond(IrCondition::Equal));
+    build.inst(IrCmd::STORE_INT, build.vmReg(1), result);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tboolean));
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(0));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    markDeadStoresInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; in regs: R0
+   %0 = CMP_ANY R0, R0, eq
+   RETURN R0, 0i
+
+)");
+}
+
 TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncBasic")
 {
     IrOp block = build.block(IrBlockKind::Internal);
@@ -8194,6 +8094,47 @@ bb_0:
 bb_exit_1:
    STORE_TAG R1, tnumber
    STORE_DOUBLE R1, 2
+   JUMP exit(1)
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncConstantStoreAcrossCall")
+{
+    ScopedFastFlag luauCodegenDseStackRange{FFlag::LuauCodegenDseStackRange, true};
+
+    IrOp block = build.block(IrBlockKind::Internal);
+
+    build.beginBlock(block);
+
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(3)), build.constTag(tnumber), build.vmExit(0));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(1), build.constTag(tnumber), build.constDouble(2.0));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(3), build.constDouble(1.0));
+
+    build.inst(IrCmd::CALL, build.vmReg(2), build.constInt(0), build.constInt(1));
+
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(2)), build.constTag(tnumber), build.vmExit(1));
+    build.inst(IrCmd::RETURN, build.vmReg(2), build.constInt(1));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    markDeadStoresInBlockChains(build);
+
+    // R3 is invalicated by the call and should not be present inside the exit sync
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; in regs: R2, R3
+   %0 = LOAD_TAG R3
+   CHECK_TAG %0, tnumber, exit(0)
+   CALL R2, 0i, 1i
+   %5 = LOAD_TAG R2
+   CHECK_TAG %5, tnumber, bb_exit_1
+   ; exit sync: R1, {}
+   RETURN R2, 1i
+
+bb_exit_1:
+   STORE_SPLIT_TVALUE R1, tnumber, 2
    JUMP exit(1)
 
 )");
@@ -8233,6 +8174,52 @@ bb_exit_1:
    %7 = ADD_NUM %0, 1
    STORE_TAG R1, tnumber
    STORE_DOUBLE R1, %7
+   JUMP exit(1)
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncStringLenAcrossGc")
+{
+    ScopedFastFlag luauCodegenNoStringLenSink{FFlag::LuauCodegenNoStringLenSink, true};
+
+    build.beginBlock(build.block(IrBlockKind::Internal));
+
+    IrOp string = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+    IrOp length = build.inst(IrCmd::STRING_LEN, string);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), build.inst(IrCmd::INT_TO_NUM, length));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tnumber));
+
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(0), build.constDouble(0.0));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tnumber));
+
+    build.inst(IrCmd::CHECK_GC);
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(2)), build.constTag(tnumber), build.vmExit(1));
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    markDeadStoresInBlockChains(build);
+
+    // STRING_LEN cannot cross a CHECK_GC into the exit sync block
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; in regs: R0, R2
+   %0 = LOAD_POINTER R0
+   %1 = STRING_LEN %0
+   STORE_DOUBLE R0, 0
+   STORE_TAG R0, tnumber
+   CHECK_GC
+   %8 = LOAD_TAG R2
+   CHECK_TAG %8, tnumber, bb_exit_1
+   ; exit sync: R1, {%1}
+   RETURN R0, 1i
+
+bb_exit_1:
+   %11 = INT_TO_NUM %1
+   STORE_TAG R1, tnumber
+   STORE_DOUBLE R1, %11
    JUMP exit(1)
 
 )");
@@ -8578,8 +8565,6 @@ bb_exit_1:
 }
 TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncMultiUseSink")
 {
-    ScopedFastFlag luauCodegenVmExitSyncMultiUse{FFlag::LuauCodegenVmExitSyncMultiUse, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -8630,8 +8615,6 @@ bb_exit_2:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncMultiUseChainedDependency1")
 {
-    ScopedFastFlag luauCodegenVmExitSyncMultiUse{FFlag::LuauCodegenVmExitSyncMultiUse, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -8679,8 +8662,6 @@ bb_exit_1:
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncMultiUseChainedDependency2")
 {
-    ScopedFastFlag luauCodegenVmExitSyncMultiUse{FFlag::LuauCodegenVmExitSyncMultiUse, true};
-
     IrOp block = build.block(IrBlockKind::Internal);
 
     build.beginBlock(block);
@@ -8728,6 +8709,336 @@ bb_exit_1:
    JUMP exit(1)
 
 )");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncHintedPartialStoreTag")
+{
+    IrOp block = build.block(IrBlockKind::Internal);
+    build.beginBlock(block);
+
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(1)), build.constTag(tnumber), build.vmExit(0));
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(2)), build.constTag(tnumber), build.vmExit(0));
+
+    IrOp load = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+    IrOp add = build.inst(IrCmd::ADD_NUM, load, build.constDouble(1.0));
+
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), add);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(2), build.constDouble(6.0));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(3), build.constTag(tnumber), add);
+    build.inst(IrCmd::CHECK_SAFE_ENV, build.vmExit(1));
+
+    IrOp result = build.inst(IrCmd::UINT_TO_NUM, build.inst(IrCmd::NUM_TO_UINT, add));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(0), build.constTag(tnumber), result);
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    markDeadStoresInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; in regs: R0, R1, R2
+   %0 = LOAD_TAG R1
+   CHECK_TAG %0, tnumber, exit(0)
+   %2 = LOAD_TAG R2
+   CHECK_TAG %2, tnumber, exit(0)
+   %4 = LOAD_DOUBLE R0
+   %5 = ADD_NUM %4, 1
+   CHECK_SAFE_ENV bb_exit_1
+   ; exit sync: R3, R2, R1, {%5}
+   %10 = NUM_TO_UINT %5
+   %11 = UINT_TO_NUM %10
+   STORE_SPLIT_TVALUE R0, tnumber, %11
+   RETURN R0, 1i
+
+bb_exit_1:
+   STORE_SPLIT_TVALUE R3, tnumber, %5
+   STORE_DOUBLE R2, 6
+   STORE_TAG R1, tnumber
+   STORE_DOUBLE R1, %5
+   JUMP exit(1)
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncFastcallResultTags")
+{
+    ScopedFastFlag luauCodegenDseResultTags{FFlag::LuauCodegenDseResultTags, true};
+
+    build.beginBlock(build.block(IrBlockKind::Internal));
+    build.inst(IrCmd::FASTCALL, build.constUint(LBF_MATH_MODF), build.vmReg(1), build.vmReg(4), build.constInt(1));
+    build.inst(IrCmd::FASTCALL, build.constUint(LBF_MATH_FREXP), build.vmReg(2), build.vmReg(4), build.constInt(2));
+
+    IrOp load = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+    IrOp add = build.inst(IrCmd::ADD_NUM, load, build.constDouble(1.0));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), add);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tnumber));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(2), add);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(2), build.constTag(tnumber));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(3), add);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(3), build.constTag(tnumber));
+    build.inst(IrCmd::CHECK_SAFE_ENV, build.vmExit(1));
+
+    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_INT, build.vmReg(1), build.constInt(1));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(2), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_INT, build.vmReg(2), build.constInt(1));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(3), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_INT, build.vmReg(3), build.constInt(1));
+    IrOp result = build.inst(IrCmd::UINT_TO_NUM, build.inst(IrCmd::NUM_TO_UINT, add));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(0), build.constTag(tnumber), result);
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    markDeadStoresInBlockChains(build);
+
+    // Exit sync needs to write out tags of dead stores from certain fastcalls as lazy spills might have used those slots
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; in regs: R0, R4
+   FASTCALL 20u, R1, R4, 1i
+   FASTCALL 14u, R2, R4, 2i
+   %2 = LOAD_DOUBLE R0
+   %3 = ADD_NUM %2, 1
+   CHECK_SAFE_ENV bb_exit_1
+   ; exit sync: R3, R2, R1, {%3}
+   %17 = NUM_TO_UINT %3
+   %18 = UINT_TO_NUM %17
+   STORE_SPLIT_TVALUE R0, tnumber, %18
+   RETURN R0, 1i
+
+bb_exit_1:
+   STORE_TAG R3, tnumber
+   STORE_DOUBLE R3, %3
+   STORE_TAG R2, tnumber
+   STORE_DOUBLE R2, %3
+   STORE_TAG R1, tnumber
+   STORE_DOUBLE R1, %3
+   JUMP exit(1)
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncLengthResultTag")
+{
+    ScopedFastFlag luauCodegenDseResultTags{FFlag::LuauCodegenDseResultTags, true};
+
+    build.beginBlock(build.block(IrBlockKind::Internal));
+    build.inst(IrCmd::DO_LEN, build.vmReg(1), build.vmReg(2));
+
+    IrOp load = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+    IrOp add = build.inst(IrCmd::ADD_NUM, load, build.constDouble(1.0));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), add);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tnumber));
+    build.inst(IrCmd::CHECK_SAFE_ENV, build.vmExit(1));
+
+    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_INT, build.vmReg(1), build.constInt(1));
+    IrOp result = build.inst(IrCmd::UINT_TO_NUM, build.inst(IrCmd::NUM_TO_UINT, add));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(0), build.constTag(tnumber), result);
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    markDeadStoresInBlockChains(build);
+
+    // Exit sync needs to write out tags of dead stores from DO_LEN as lazy spills might have used those slots
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; in regs: R0, R2
+   DO_LEN R1, R2
+   %1 = LOAD_DOUBLE R0
+   %2 = ADD_NUM %1, 1
+   CHECK_SAFE_ENV bb_exit_1
+   ; exit sync: R1, {%2}
+   %8 = NUM_TO_UINT %2
+   %9 = UINT_TO_NUM %8
+   STORE_SPLIT_TVALUE R0, tnumber, %9
+   RETURN R0, 1i
+
+bb_exit_1:
+   STORE_TAG R1, tnumber
+   STORE_DOUBLE R1, %2
+   JUMP exit(1)
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "DseVmExitSyncConstantTvalue")
+{
+    ScopedFastFlag luauCodegenSinkConstantLoads{FFlag::LuauCodegenSinkConstantLoads, true};
+
+    build.beginBlock(build.block(IrBlockKind::Internal));
+
+    IrOp value = build.inst(IrCmd::LOAD_TVALUE, build.vmConst(5), build.constInt(0), build.constTag(tstring));
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(1), value);
+    build.inst(IrCmd::CHECK_TAG, build.inst(IrCmd::LOAD_TAG, build.vmReg(0)), build.constTag(tnumber), build.vmExit(1));
+    build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+
+    updateUseCounts(build.function);
+    computeCfgInfo(build.function);
+    constPropInBlockChains(build);
+    markDeadStoresInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+; in regs: R0
+   %2 = LOAD_TAG R0
+   CHECK_TAG %2, tnumber, bb_exit_1
+   ; exit sync: R1, {}
+   RETURN R0, 1i
+
+bb_exit_1:
+   %5 = LOAD_TVALUE K5, 0i, tstring
+   STORE_TVALUE R1, %5
+   JUMP exit(1)
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "PackedBufferStoreForwardingAndPartialWrite")
+{
+    build.beginBlock(build.block(IrBlockKind::Internal));
+
+    IrOp pointer = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+    IrOp vector = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(1));
+    build.inst(IrCmd::BUFFER_WRITEF32X4, pointer, build.constInt(0), vector, build.constTag(tuserdata));
+
+    IrOp forwarded = build.inst(IrCmd::BUFFER_READF32X4, pointer, build.constInt(0), build.constTag(tuserdata));
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(2), forwarded);
+    build.inst(IrCmd::BUFFER_WRITEF32, pointer, build.constInt(12), build.constDouble(99), build.constTag(tuserdata));
+
+    IrOp reloaded = build.inst(IrCmd::BUFFER_READF32X4, pointer, build.constInt(0), build.constTag(tuserdata));
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(3), reloaded);
+    build.inst(IrCmd::RETURN, build.vmReg(2), build.constInt(2));
+
+    updateUseCounts(build.function);
+    constPropInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_POINTER R0
+   %1 = LOAD_TVALUE R1
+   BUFFER_WRITEF32X4 %0, 0i, %1, tuserdata
+   STORE_TVALUE R2, %1
+   BUFFER_WRITEF32 %0, 12i, 99, tuserdata
+   %6 = BUFFER_READF32X4 %0, 0i, tuserdata
+   STORE_TVALUE R3, %6
+   RETURN R2, 2i
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "PackedBufferVectorLanes")
+{
+    ScopedFastFlag luauCodegenMultiLaneDot{FFlag::LuauCodegenMultiLaneDot, true};
+
+    build.beginBlock(build.block(IrBlockKind::Internal));
+
+    IrOp vector = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(0));
+    IrOp tagged = build.inst(IrCmd::TAG_VECTOR, vector);
+    IrOp untagged = build.inst(IrCmd::UNTAG_VECTOR, tagged);
+    IrOp duplicate = build.inst(IrCmd::UNTAG_VECTOR, untagged);
+    IrOp three = build.inst(IrCmd::DOT_VEC, tagged, duplicate, build.constInt(3));
+    IrOp four = build.inst(IrCmd::DOT_VEC, tagged, duplicate, build.constInt(4));
+
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), build.inst(IrCmd::FLOAT_TO_NUM, three));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(2), build.inst(IrCmd::FLOAT_TO_NUM, four));
+    build.inst(IrCmd::RETURN, build.vmReg(1), build.constInt(2));
+
+    updateUseCounts(build.function);
+    constPropInBlockChains(build);
+
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_TVALUE R0
+   %1 = TAG_VECTOR %0
+   %2 = UNTAG_VECTOR %1
+   %4 = DOT_VEC %0, %2, 3i
+   %5 = DOT_VEC %1, %2, 4i
+   %6 = FLOAT_TO_NUM %4
+   STORE_DOUBLE R1, %6
+   %8 = FLOAT_TO_NUM %5
+   STORE_DOUBLE R2, %8
+   RETURN R1, 2i
+
+)");
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "kill_large_dead_block_chain")
+{
+    ScopedFastFlag luauCodegenIterativeKill{FFlag::LuauCodegenIterativeKill, true};
+    constexpr uint32_t kBlockCount = 4096;
+
+    for (uint32_t i = 0; i < kBlockCount; i++)
+        build.block(IrBlockKind::Internal);
+
+    for (uint32_t i = 0; i < kBlockCount; i++)
+    {
+        build.beginBlock({IrOpKind::Block, i});
+
+        if (i + 1 < kBlockCount)
+            build.inst(IrCmd::JUMP, {IrOpKind::Block, i + 1});
+        else
+            build.inst(IrCmd::RETURN, build.constUint(0));
+    }
+
+    updateUseCounts(build.function);
+    kill(build.function, build.function.instructions[build.function.blocks[0].finish]);
+
+    CHECK(build.function.blocks[0].kind == IrBlockKind::Internal);
+    CHECK(build.function.blocks[0].start == 0);
+    CHECK(build.function.blocks[0].finish == 0);
+
+    for (uint32_t i = 1; i < kBlockCount; i++)
+    {
+        CAPTURE(i);
+        CHECK(build.function.blocks[i].kind == IrBlockKind::Dead);
+        CHECK(build.function.blocks[i].useCount == 0);
+        CHECK(build.function.blocks[i].start == ~0u);
+        CHECK(build.function.blocks[i].finish == ~0u);
+    }
+
+    for (const IrInst& inst : build.function.instructions)
+    {
+        CHECK(inst.cmd == IrCmd::NOP);
+        CHECK(inst.useCount == 0);
+        CHECK(inst.ops.empty());
+    }
+}
+
+TEST_CASE_FIXTURE(IrBuilderFixture, "kill_large_instruction_chain")
+{
+    ScopedFastFlag luauCodegenIterativeKill{FFlag::LuauCodegenIterativeKill, true};
+    constexpr uint32_t kInstCount = 4096;
+
+    build.beginBlock(build.block(IrBlockKind::Internal));
+    IrOp value = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+
+    for (uint32_t i = 1; i < kInstCount; i++)
+        value = build.inst(IrCmd::ADD_NUM, value, value);
+
+    IrOp ret = build.inst(IrCmd::RETURN, build.constUint(0));
+    updateUseCounts(build.function);
+    addUse(build.function, value);
+    removeUse(build.function, value);
+
+    for (uint32_t i = 0; i < kInstCount; i++)
+    {
+        CAPTURE(i);
+        const IrInst& inst = build.function.instructions[i];
+        CHECK(inst.cmd == IrCmd::NOP);
+        CHECK(inst.useCount == 0);
+        CHECK(inst.ops.empty());
+    }
+
+    CHECK(build.function.instOp(ret).cmd == IrCmd::RETURN);
+    CHECK(build.function.blocks[0].kind == IrBlockKind::Internal);
+    CHECK(build.function.blocks[0].finish == uint32_t(ret.index));
 }
 
 TEST_SUITE_END();
@@ -8794,8 +9105,6 @@ bb_0:
 }
 TEST_CASE_FIXTURE(IrBuilderFixture, "LoadOriginNoRedirectAfterCapturedMutation")
 {
-    ScopedFastFlag luauCodegenOriginVerifyMatch{FFlag::LuauCodegenOriginVerifyMatch, true};
-
     IrOp entry = build.block(IrBlockKind::Internal);
 
     build.beginBlock(entry);

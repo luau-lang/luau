@@ -178,6 +178,19 @@ std::optional<ConfigTable> extractConfig(const std::string& source, const Interr
     return serializeTable(L, error);
 }
 
+std::optional<ConfigTable> extractConfigFromBytecode(const std::string& bytecode, const InterruptCallbacks& callbacks, std::string* error)
+{
+    std::unique_ptr<lua_State, void (*)(lua_State*)> state{luaL_newstate(), lua_close};
+    lua_State* L = state.get();
+    luaL_openlibs(L);
+    luaL_sandbox(L);
+
+    if (std::optional<std::string> loadError = loadFromBytecode(L, bytecode))
+        RETURN_WITH_ERROR(*loadError);
+
+    return executeAndExtractConfig(L, callbacks, error);
+}
+
 static std::optional<std::string> createLuauConfigFromLuauTable(
     Config& config,
     const ConfigTable& luauTable,

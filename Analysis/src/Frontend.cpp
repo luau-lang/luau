@@ -1,6 +1,7 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "Luau/Frontend.h"
 
+#include "Luau/Ast.h"
 #include "Luau/BuiltinDefinitions.h"
 #include "Luau/Common.h"
 #include "Luau/Clone.h"
@@ -10,7 +11,7 @@
 #include "Luau/ConstraintSolver.h"
 #include "Luau/ControlFlowGraph.h"
 #include "Luau/DataFlowGraph.h"
-#include "Luau/DenseHash2.h"
+#include "Luau/DenseHash.h"
 #include "Luau/DumpCFG.h"
 #include "Luau/DcrLogger.h"
 #include "Luau/ExpectedTypeVisitor.h"
@@ -41,11 +42,8 @@
 LUAU_FASTINT(LuauTypeInferIterationLimit)
 LUAU_FASTINT(LuauTypeInferRecursionLimit)
 LUAU_FASTINT(LuauTarjanChildLimit)
-LUAU_FASTINTVARIABLE(LuauCyclicSccWarningThreshold, 4)
 
-LUAU_FASTFLAGVARIABLE(LuauKnowsTheDataModel3)
-LUAU_FASTFLAGVARIABLE(LuauFrontendSourceNodeErase)
-LUAU_FASTFLAG(LuauSolverV2)
+LUAU_FASTFLAGVARIABLE(LuauKnowsTheDataModel4)
 LUAU_FASTFLAGVARIABLE(DebugLuauLogSolverToJson)
 LUAU_FASTFLAGVARIABLE(DebugLuauLogSolverToJsonFile)
 LUAU_FASTFLAGVARIABLE(DebugLuauForbidInternalTypes)
@@ -58,6 +56,8 @@ LUAU_FLAGVERSION(LuauExportValueTypecheck, 2)
 LUAU_FASTFLAGVARIABLE(LuauCyclicRequireTypeInference)
 LUAU_FLAGVERSION(LuauCyclicRequireTypeInference, 6)
 LUAU_FASTFLAGVARIABLE(LuauCyclicRequireTopLevelAccessError)
+LUAU_FASTFLAGVARIABLE(LuauCyclicRequireClearTypeGraphs)
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 
 LUAU_FASTFLAGVARIABLE(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(DebugLuauCFG)
@@ -282,7 +282,7 @@ ErrorVec accumulateErrors(
     const ModuleName& name
 )
 {
-    DenseHashSet2<ModuleName> seen;
+    DenseHashSet<ModuleName> seen;
     std::vector<ModuleName> queue{name};
 
     ErrorVec result;
@@ -362,7 +362,7 @@ std::vector<RequireCycle> getRequireCycles(
 {
     std::vector<RequireCycle> result;
 
-    DenseHashSet2<const SourceNode*> seen;
+    DenseHashSet<const SourceNode*> seen;
     std::vector<const SourceNode*> stack;
     std::vector<const SourceNode*> path;
 
@@ -472,19 +472,6 @@ Frontend::Frontend(SolverMode mode, FileResolver* fileResolver, ConfigResolver* 
 {
 }
 
-Frontend::Frontend(FileResolver* fileResolver, ConfigResolver* configResolver, const FrontendOptions& options)
-    : useNewLuauSolver(FFlag::LuauSolverV2 ? SolverMode::New : SolverMode::Old)
-    , builtinTypes(NotNull{&builtinTypes_})
-    , fileResolver(fileResolver)
-    , moduleResolver(this)
-    , moduleResolverForAutocomplete(this)
-    , globals(builtinTypes, getLuauSolverMode())
-    , globalsForAutocomplete(builtinTypes, getLuauSolverMode())
-    , configResolver(configResolver)
-    , options(options)
-{
-}
-
 void Frontend::setLuauSolverMode(SolverMode mode)
 {
     useNewLuauSolver.store(mode);
@@ -511,7 +498,7 @@ void Frontend::parseModules(const std::vector<ModuleName>& names)
 {
     LUAU_TIMETRACE_SCOPE("Frontend::parseModules", "Frontend");
 
-    DenseHashSet2<Luau::ModuleName> seen;
+    DenseHashSet<Luau::ModuleName> seen;
 
     for (const ModuleName& name : names)
     {
@@ -557,7 +544,7 @@ CheckResult Frontend::check(const ModuleName& name, std::optional<FrontendOption
     if (FFlag::LuauCyclicRequireTypeInference)
         computeSCCs(buildQueue);
 
-    DenseHashSet2<Luau::ModuleName> seen;
+    DenseHashSet<Luau::ModuleName> seen;
     std::vector<BuildQueueItem> buildQueueItems;
     addBuildQueueItems(buildQueueItems, buildQueue, cycleDetected, seen, frontendOptions);
     LUAU_ASSERT(!buildQueueItems.empty());
@@ -639,7 +626,7 @@ std::vector<ModuleName> Frontend::checkQueuedModules(
     std::vector<ModuleName> currModuleQueue;
     std::swap(currModuleQueue, moduleQueue);
 
-    DenseHashSet2<Luau::ModuleName> seen;
+    DenseHashSet<Luau::ModuleName> seen;
 
     std::shared_ptr<BuildQueueWorkState> state = std::make_shared<BuildQueueWorkState>();
 
@@ -968,7 +955,7 @@ bool Frontend::parseGraph(
         Permanent
     };
 
-    DenseHashMap2<SourceNode*, Mark> seen;
+    DenseHashMap<SourceNode*, Mark> seen;
     std::vector<SourceNode*> stack;
     std::vector<SourceNode*> path;
     bool cyclic = false;
@@ -1091,7 +1078,7 @@ static std::vector<ModuleSCCPtr> computeTarjanSCCs(
     if (N == 0)
         return {};
 
-    DenseHashMap2<ModuleName, size_t> nameToVertex;
+    DenseHashMap<ModuleName, size_t> nameToVertex;
     for (size_t i = 0; i < N; i++)
         nameToVertex[buildQueue[i]] = i;
 
@@ -1261,12 +1248,12 @@ void Frontend::addBuildQueueItems(
     std::vector<BuildQueueItem>& items,
     std::vector<ModuleName>& buildQueue,
     bool cycleDetected,
-    DenseHashSet2<Luau::ModuleName>& seen,
+    DenseHashSet<Luau::ModuleName>& seen,
     const FrontendOptions& frontendOptions
 )
 {
     // Map SCC pointer to item index for grouping SCC members into a single BuildQueueItem
-    DenseHashMap2<ModuleSCC*, size_t> sccToItemIndex;
+    DenseHashMap<ModuleSCC*, size_t> sccToItemIndex;
 
     for (const ModuleName& moduleName : buildQueue)
     {
@@ -1382,12 +1369,12 @@ static void applyInternalLimitScaling(SourceNode& sourceNode, const ModulePtr mo
 
 struct CyclicTopLevelAccessVisitor : public AstVisitor
 {
-    NotNull<const DenseHashMap2<Name, ModuleName>> peerImports;
+    NotNull<const DenseHashMap<Name, ModuleName>> peerImports;
     NotNull<std::vector<TypeError>> errors;
     ModuleName moduleName;
 
     CyclicTopLevelAccessVisitor(
-        NotNull<const DenseHashMap2<Name, ModuleName>> peerImports,
+        NotNull<const DenseHashMap<Name, ModuleName>> peerImports,
         NotNull<std::vector<TypeError>> errors,
         ModuleName moduleName
     )
@@ -1443,7 +1430,7 @@ static void errorOnCyclicTopLevelAccess(const SourceModule& sourceModule, const 
     if (!rootScope || rootScope->importedModules.empty())
         return;
 
-    DenseHashSet2<ModuleName> peerSet;
+    DenseHashSet<ModuleName> peerSet;
     for (const auto& member : sccMembers)
     {
         if (member != sourceModule.name)
@@ -1453,7 +1440,7 @@ static void errorOnCyclicTopLevelAccess(const SourceModule& sourceModule, const 
     if (peerSet.empty())
         return;
 
-    DenseHashMap2<Name, ModuleName> peerImports;
+    DenseHashMap<Name, ModuleName> peerImports;
     for (const auto& [localName, importedModule] : rootScope->importedModules)
     {
         if (peerSet.contains(importedModule))
@@ -1476,6 +1463,7 @@ void Frontend::checkSCCBuildQueueItem(BuildQueueItem& item)
 
     TypeCheckLimits typeCheckLimits = makeTypeCheckLimits(item.options);
 
+    InternalErrorReporter iceHandler{onInternalError};
     UnifierSharedState unifierState{NotNull{&iceHandler}};
     unifierState.counters.recursionLimit = FInt::LuauTypeInferRecursionLimit;
     unifierState.counters.iterationLimit = typeCheckLimits.unifierIterationLimit.value_or(FInt::LuauTypeInferIterationLimit);
@@ -1608,7 +1596,7 @@ void Frontend::checkSCCBuildQueueItem(BuildQueueItem& item)
         NotNull{rootScope.get()},
         {},
         {},
-        DenseHashMap2<Scope*, TypeId>{},
+        DenseHashMap<Scope*, TypeId>{},
         {},
         std::move(mergedDeferredConstraints),
     };
@@ -1646,7 +1634,7 @@ void Frontend::checkSCCBuildQueueItem(BuildQueueItem& item)
 
     // Partition CG + solver errors to the appropriate modules by moduleName
     {
-        DenseHashMap2<ModuleName, ModulePtr> nameToModule;
+        DenseHashMap<ModuleName, ModulePtr> nameToModule;
         for (const BuildQueueModuleInfo& moduleInfo : item.modules)
             nameToModule[moduleInfo.name] = moduleInfo.module;
 
@@ -1672,6 +1660,8 @@ void Frontend::checkSCCBuildQueueItem(BuildQueueItem& item)
 
         module->scopes = std::move(cgData[i].cgScopes);
         module->type = sourceModule.type;
+
+        iceHandler.moduleName = sourceModule.name;
 
         if (module->timeout || module->cancelled)
         {
@@ -1760,31 +1750,41 @@ void Frontend::checkSCCBuildQueueItem(BuildQueueItem& item)
             errorOnCyclicTopLevelAccess(*moduleInfo.sourceModule, moduleInfo.module, scc->members);
     }
 
-    // Emit a warning on every SCC member if the cycle is large enough.
-    if (FInt::LuauCyclicSccWarningThreshold > 0 && scc->members.size() >= static_cast<size_t>(FInt::LuauCyclicSccWarningThreshold))
+    if (FFlag::LuauCyclicRequireClearTypeGraphs && !item.options.retainFullTypeGraphs)
     {
         for (BuildQueueModuleInfo& moduleInfo : item.modules)
         {
-            Location loc{};
-            for (const auto& [depName, depLoc] : moduleInfo.sourceNode->requireLocations)
-            {
-                if (depName != moduleInfo.name)
-                {
-                    for (const ModuleName& member : scc->members)
-                    {
-                        if (member == depName)
-                        {
-                            loc = depLoc;
-                            break;
-                        }
-                    }
-                    if (loc != Location{})
-                        break;
-                }
-            }
+            Module& module = *moduleInfo.module;
 
-            moduleInfo.module->errors.emplace_back(loc, moduleInfo.name, CyclicModuleGraphTooLarge{scc->members.size(), scc->members});
+            // copyErrors needs to allocate into interfaceTypes as it copies
+            // types out of the shared arena, so we unfreeze it here.
+            unfreeze(module.interfaceTypes);
+            copyErrors(module.errors, module.interfaceTypes, builtinTypes);
+            freeze(module.interfaceTypes);
+
+            module.defArena.allocator.clear();
+            module.keyArena.allocator.clear();
+
+            module.astTypes.clear();
+            module.astTypePacks.clear();
+            module.astExpectedTypes.clear();
+            module.astOriginalCallTypes.clear();
+            module.astOverloadResolvedTypes.clear();
+            module.astForInNextTypes.clear();
+            module.astResolvedTypes.clear();
+            module.astResolvedTypePacks.clear();
+            module.astTypeReferenceLookupFailures.clear();
+            module.astTypePackReferenceLookupFailures.clear();
+            module.astCompoundAssignResultTypes.clear();
+            if (FFlag::DebugLuauUserDefinedClasses)
+                module.astClassInstanceTypes.clear();
+            module.astScopes.clear();
+            module.upperBoundContributors.clear();
+            module.scopes.clear();
         }
+
+        // Clear the shared arena after all modules have copied the types their errors refer to.
+        scc->sharedArena->clear();
     }
 }
 
@@ -1946,7 +1946,11 @@ void Frontend::checkBuildQueueItem(BuildQueueItem& item)
         module->astForInNextTypes.clear();
         module->astResolvedTypes.clear();
         module->astResolvedTypePacks.clear();
+        module->astTypeReferenceLookupFailures.clear();
+        module->astTypePackReferenceLookupFailures.clear();
         module->astCompoundAssignResultTypes.clear();
+        if (FFlag::DebugLuauUserDefinedClasses)
+            module->astClassInstanceTypes.clear();
         module->astScopes.clear();
         module->upperBoundContributors.clear();
         module->scopes.clear();
@@ -2229,7 +2233,7 @@ void Frontend::traverseDependents(const ModuleName& name, std::function<bool(Sou
         if (!processSubtree(sourceNode))
             continue;
 
-        const Set<ModuleName>& dependents = sourceNode.dependents;
+        const DenseHashSet<ModuleName>& dependents = sourceNode.dependents;
         queue.insert(queue.end(), dependents.begin(), dependents.end());
     }
 }
@@ -2359,18 +2363,17 @@ ModulePtr check(
 
     std::unique_ptr<ConstraintGraph> cgraph = std::make_unique<ConstraintGraph>(builtinTypes);
 
-    CFG::CFGAllocator cfgAllocator;
-    std::unique_ptr<CFG::ControlFlowGraph> cfg;
-    std::unique_ptr<CFG::TypeStateMap> state;
-    if (FFlag::DebugLuauCFG && mode != Mode::Definition)
+    CFGAllocator cfgAllocator;
+    std::unique_ptr<ControlFlowGraph> cfg;
+    std::unique_ptr<TypeStateMap> state;
+    if (FFlag::DebugLuauCFG)
     {
-        cfg = CFG::CFGBuilder::makeCFG(NotNull{&cfgAllocator}, sourceModule.root);
+        cfg = CFGBuilder::makeCFG(NotNull{&cfgAllocator}, sourceModule.root);
         if (FFlag::DebugLuauLogCFG)
             printf("%s", dumpCFG(*cfg).c_str());
         if (FFlag::DebugLuauDumpCFGJson)
             printf("%s\n", dumpCFGJson(*cfg).c_str());
-        state =
-            std::make_unique<CFG::TypeStateMap>(NotNull{module->internalTypes.get()}, NotNull{parentScope.get()}, builtinTypes, NotNull{cfg.get()});
+        state = std::make_unique<TypeStateMap>(NotNull{module->internalTypes.get()}, NotNull{parentScope.get()}, builtinTypes, NotNull{cfg.get()});
         state->computeTypes();
     }
 
@@ -2589,6 +2592,8 @@ ModulePtr Frontend::check(
                 prepareModuleScope(name, scope, forAutocomplete);
         };
 
+        InternalErrorReporter iceHandler{onInternalError, sourceModule.name};
+
         try
         {
             return Luau::check(
@@ -2618,6 +2623,8 @@ ModulePtr Frontend::check(
     }
     else
     {
+        InternalErrorReporter iceHandler{onInternalError, sourceModule.name};
+
         TypeChecker typeChecker(
             forAutocomplete ? globalsForAutocomplete.globalScope : globals.globalScope,
             forAutocomplete ? &moduleResolverForAutocomplete : &moduleResolver,
@@ -2671,29 +2678,22 @@ std::pair<SourceNode*, SourceModule*> Frontend::getSourceNode(const ModuleName& 
 
     if (!source)
     {
-        if (FFlag::LuauFrontendSourceNodeErase)
+        if (auto it = sourceNodes.find(name); it != sourceNodes.end())
         {
-            if (auto it = sourceNodes.find(name); it != sourceNodes.end())
+            // Remove this module from the dependents set of each of its dependencies
+            for (const ModuleName& dep : it->second->requireSet)
             {
-                // Remove this module from the dependents set of each of its dependencies
-                for (const ModuleName& dep : it->second->requireSet)
-                {
-                    if (auto depIt = sourceNodes.find(dep); depIt != sourceNodes.end())
-                        depIt->second->dependents.erase(name);
-                }
-
-                sourceNodes.erase(it);
+                if (auto depIt = sourceNodes.find(dep); depIt != sourceNodes.end())
+                    depIt->second->dependents.erase(name);
             }
 
-            sourceModules.erase(name);
-            requireTrace.erase(name);
-            moduleResolver.eraseModule(name);
-            moduleResolverForAutocomplete.eraseModule(name);
+            sourceNodes.erase(it);
         }
-        else
-        {
-            sourceModules.erase(name);
-        }
+
+        sourceModules.erase(name);
+        requireTrace.erase(name);
+        moduleResolver.eraseModule(name);
+        moduleResolverForAutocomplete.eraseModule(name);
 
         return {nullptr, nullptr};
     }

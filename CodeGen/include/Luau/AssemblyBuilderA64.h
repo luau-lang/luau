@@ -147,7 +147,7 @@ public:
     void tbnz(RegisterA64 src, uint8_t bit, Label& label);
 
     // Address of embedded data
-    void adr(RegisterA64 dst, const void* ptr, size_t size);
+    void adr(RegisterA64 dst, const void* ptr, size_t size, size_t align);
     void adr(RegisterA64 dst, uint64_t value);
     void adr(RegisterA64 dst, float value);
     void adr(RegisterA64 dst, double value);
@@ -176,6 +176,7 @@ public:
     void fsqrt(RegisterA64 dst, RegisterA64 src);
     void fsub(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
     void faddp(RegisterA64 dst, RegisterA64 src);
+    void faddp(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
     void fmla(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
 
     // Vector component manipulation

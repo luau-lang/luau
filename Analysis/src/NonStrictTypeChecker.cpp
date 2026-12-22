@@ -9,6 +9,7 @@
 #include "Luau/Normalize.h"
 #include "Luau/RecursionCounter.h"
 #include "Luau/Simplify.h"
+#include "Luau/StackPusher.h"
 #include "Luau/Subtyping.h"
 #include "Luau/TimeTrace.h"
 #include "Luau/ToString.h"
@@ -22,47 +23,10 @@
 LUAU_FASTFLAG(DebugLuauMagicTypes)
 
 LUAU_FASTINTVARIABLE(LuauNonStrictTypeCheckerRecursionLimit, 300)
-LUAU_FASTFLAGVARIABLE(LuauAddRecursionCounterToNonStrictTypeChecker)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 
 namespace Luau
 {
-
-/* Push a scope onto the end of a stack for the lifetime of the StackPusher instance.
- * NonStrictTypeChecker uses this to maintain knowledge about which scope encloses every
- * given AstNode.
- */
-struct StackPusher
-{
-    std::vector<NotNull<Scope>>* stack;
-    NotNull<Scope> scope;
-
-    explicit StackPusher(std::vector<NotNull<Scope>>& stack, Scope* scope)
-        : stack(&stack)
-        , scope(scope)
-    {
-        stack.emplace_back(scope);
-    }
-
-    ~StackPusher()
-    {
-        if (stack)
-        {
-            LUAU_ASSERT(stack->back() == scope);
-            stack->pop_back();
-        }
-    }
-
-    StackPusher(const StackPusher&) = delete;
-    StackPusher&& operator=(const StackPusher&) = delete;
-
-    StackPusher(StackPusher&& other)
-        : stack(std::exchange(other.stack, nullptr))
-        , scope(other.scope)
-    {
-    }
-};
-
 
 struct NonStrictContext
 {
@@ -168,9 +132,10 @@ struct NonStrictTypeChecker
     Normalizer normalizer;
     Subtyping subtyping;
     NotNull<const DataFlowGraph> dfg;
-    DenseHashSet2<TypeId> noTypeFunctionErrors;
+    DenseHashSet<TypeId> noTypeFunctionErrors;
+    TypeFunctionAbsenceCache typeFunctionAbsenceCache;
     std::vector<NotNull<Scope>> stack;
-    DenseHashMap2<TypeId, TypeId> cachedNegations;
+    DenseHashMap<TypeId, TypeId> cachedNegations;
 
     const NotNull<TypeCheckLimits> limits;
 
@@ -204,6 +169,19 @@ struct NonStrictTypeChecker
             return std::nullopt;
     }
 
+    void visitTypeArguments(const AstArray<AstTypeOrPack>& typeArguments)
+    {
+        for (const AstTypeOrPack& typeArgument : typeArguments)
+        {
+            LUAU_ASSERT(typeArgument.type || typeArgument.typePack);
+            if (typeArgument.type)
+                visit(typeArgument.type);
+            else
+                visit(typeArgument.typePack);
+        }
+    }
+
+
     TypeId flattenPack(TypePackId pack)
     {
         pack = follow(pack);
@@ -236,7 +214,7 @@ struct NonStrictTypeChecker
             return instance;
 
         TypeFunctionContext context{arena, builtinTypes, stack.back(), NotNull{&normalizer}, typeFunctionRuntime, ice, limits, NotNull{&subtyping}};
-        ErrorVec errors = reduceTypeFunctions(instance, location, NotNull{&context}, true).errors;
+        ErrorVec errors = reduceTypeFunctions(instance, location, NotNull{&context}, true, &typeFunctionAbsenceCache).errors;
 
         if (errors.empty())
             noTypeFunctionErrors.insert(instance);
@@ -315,13 +293,9 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstStatBlock* block)
     {
-        std::optional<RecursionCounter> _rc;
-        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
-        {
-            _rc.emplace(&nonStrictRecursionCount);
-            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
-                return {};
-        }
+        RecursionCounter _rc(&nonStrictRecursionCount);
+        if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+            return {};
 
         auto StackPusher = pushStack(block);
         NonStrictContext ctx;
@@ -506,14 +480,93 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstStatClass* declClass)
     {
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+        bool hasPrivateProp = false;
+        bool hasConstructor = false;
+
         for (auto prop : declClass->members)
         {
-            if (auto property = get_if<AstClassProperty>(&prop))
-                visit(property->ty);
-            else if (auto method = get_if<AstClassMethod>(&prop))
-                visit(method->function);
-            else
-                LUAU_ASSERT(!"Unknown class field");
+            Luau::visit(
+                overloaded{
+                    [&](const AstClassProperty& classProp)
+                    {
+                        visit(classProp.ty);
+
+                        if (classProp.access == AstClassAccess::Private)
+                            hasPrivateProp = true;
+                    },
+                    [&](const AstClassMethod& method)
+                    {
+                        visit(method.function);
+
+                        if (method.functionName == "__init")
+                            hasConstructor = true;
+                    }
+                },
+                prop
+            );
+        }
+
+        if (hasPrivateProp && !hasConstructor)
+            reportError(MissingConstructor{declClass->getName().value, "", true}, declClass->location);
+
+        if (declClass->super)
+        {
+            // Subtlety: The extends clause names an expression, so the type of this
+            // expression will be the class object, not the instance type that we're
+            // inheriting from.
+            const ExternType* superInstanceEtv = getClassInstanceType(lookupType(declClass->super));
+            if (!superInstanceEtv)
+                return {};
+
+            bool constructorDefined = false;
+
+            for (auto prop : declClass->members)
+            {
+                if (auto property = get_if<AstClassProperty>(&prop))
+                {
+                    // Slightly inefficient: we walk the inheritance chain for each property
+                    if (std::optional<Name> ancestor = propInInheritanceChain(superInstanceEtv, property->name.value))
+                    {
+                        reportError(
+                            IllegalClassPropertyOverride{property->name.value, Name{declClass->getName().value}, *ancestor}, property->nameLocation
+                        );
+                    }
+                }
+                else if (auto method = get_if<AstClassMethod>(&prop))
+                {
+                    if (method->functionName == "__eq" || method->functionName == "__lt" || method->functionName == "__le")
+                    {
+                        Name methodName = Name{method->functionName.value};
+                        for (const ExternType* curr = superInstanceEtv; curr; curr = get<ExternType>(follow(curr->parent)))
+                        {
+                            if (!curr->metatable)
+                                continue;
+
+                            if (const TableType* mt = get<TableType>(follow(*curr->metatable)))
+                            {
+                                if (mt->props.count(methodName) != 0)
+                                {
+                                    reportError(
+                                        IncompatibleClassMethodOverride{methodName, Name{declClass->getName().value}, Name{curr->name}},
+                                        method->nameLocation
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    else if (method->functionName == "__init")
+                        constructorDefined = true;
+                }
+            }
+
+            if (!constructorDefined)
+            {
+                if (std::optional<Name> ancestor = propInInheritanceChain(superInstanceEtv, "__init"))
+                    reportError(MissingConstructor{Name(declClass->getName().value), *ancestor, false}, declClass->location);
+            }
         }
 
         return {};
@@ -531,13 +584,9 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstExpr* expr, ValueContext context)
     {
-        std::optional<RecursionCounter> _rc;
-        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
-        {
-            _rc.emplace(&nonStrictRecursionCount);
-            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
-                return {};
-        }
+        RecursionCounter _rc(&nonStrictRecursionCount);
+        if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+            return {};
 
         auto pusher = pushStack(expr);
         if (auto e = expr->as<AstExprGroup>())
@@ -547,8 +596,6 @@ struct NonStrictTypeChecker
         else if (auto e = expr->as<AstExprConstantBool>())
             return visit(e);
         else if (auto e = expr->as<AstExprConstantNumber>())
-            return visit(e);
-        else if (auto e = expr->as<AstExprConstantInteger>())
             return visit(e);
         else if (auto e = expr->as<AstExprConstantString>())
             return visit(e);
@@ -609,11 +656,6 @@ struct NonStrictTypeChecker
         return {};
     }
 
-    NonStrictContext visit(AstExprConstantInteger* expr)
-    {
-        return {};
-    }
-
     NonStrictContext visit(AstExprConstantString* expr)
     {
         return {};
@@ -647,6 +689,7 @@ struct NonStrictTypeChecker
     NonStrictContext visit(AstExprCall* call)
     {
         visit(call->func, ValueContext::RValue);
+        visitTypeArguments(call->typeArguments);
         for (auto arg : call->args)
             visit(arg, ValueContext::RValue);
 
@@ -677,8 +720,24 @@ struct NonStrictTypeChecker
             }
             arguments.insert(arguments.end(), call->args.begin(), call->args.end());
 
+            size_t argumentCount = arguments.size();
+            bool hasVariadicTail = false;
+
+            if (!arguments.empty())
+            {
+                AstExpr* last = arguments.back();
+                TypePackId* tp = module->astTypePacks.find(last);
+
+                if (tp && (last->is<AstExprCall>() || last->is<AstExprVarargs>()))
+                {
+                    auto [head, tail] = flatten(*tp);
+                    argumentCount = arguments.size() - 1 + head.size();
+                    hasVariadicTail = tail.has_value();
+                }
+            }
+
             std::vector<TypeId> argTypes;
-            argTypes.reserve(arguments.size());
+            argTypes.reserve(argumentCount);
 
             // Move all the types over from the argument typepack for `fn`
             TypePackIterator curr = begin(fn->argTypes);
@@ -691,7 +750,7 @@ struct NonStrictTypeChecker
             {
                 if (const VariadicTypePack* vtp = get<VariadicTypePack>(follow(*argTail)))
                 {
-                    while (argTypes.size() < arguments.size())
+                    while (argTypes.size() < argumentCount)
                     {
                         argTypes.push_back(vtp->ty);
                     }
@@ -699,14 +758,14 @@ struct NonStrictTypeChecker
             }
 
             std::string functionName = getFunctionNameAsString(*call->func).value_or("");
-            if (arguments.size() > argTypes.size())
+            if (argumentCount > argTypes.size())
             {
                 // We are passing more arguments than we expect, so we should error
-                reportError(CheckedFunctionIncorrectArgs{std::move(functionName), argTypes.size(), arguments.size()}, call->location);
+                reportError(CheckedFunctionIncorrectArgs{std::move(functionName), argTypes.size(), argumentCount}, call->location);
                 return fresh;
             }
 
-            for (size_t i = 0; i < arguments.size(); i++)
+            for (size_t i = 0; i < arguments.size() && i < argumentCount; i++)
             {
                 // For example, if the arg is "hi"
                 // The actual arg type is string
@@ -741,17 +800,17 @@ struct NonStrictTypeChecker
                     reportError(CheckedFunctionCallError{argTypes[i], *runTimeFailureType, functionName, i}, arg->location);
                 }
             }
-            if (arguments.size() < argTypes.size())
+            if (argumentCount < argTypes.size() && !hasVariadicTail)
             {
                 // We are passing fewer arguments than we expect
                 // so we need to ensure that the rest of the args are optional.
                 bool remainingArgsOptional = true;
-                for (size_t i = arguments.size(); i < argTypes.size(); i++)
+                for (size_t i = argumentCount; i < argTypes.size(); i++)
                     remainingArgsOptional = remainingArgsOptional && isOptional(argTypes[i]);
 
                 if (!remainingArgsOptional)
                 {
-                    reportError(CheckedFunctionIncorrectArgs{std::move(functionName), argTypes.size(), arguments.size()}, call->location);
+                    reportError(CheckedFunctionIncorrectArgs{std::move(functionName), argTypes.size(), argumentCount}, call->location);
                     return fresh;
                 }
             }
@@ -802,13 +861,9 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstExprTable* table)
     {
-        std::optional<RecursionCounter> _rc;
-        if (FFlag::LuauAddRecursionCounterToNonStrictTypeChecker)
-        {
-            _rc.emplace(&nonStrictRecursionCount);
-            if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
-                return {};
-        }
+        RecursionCounter _rc(&nonStrictRecursionCount);
+        if (FInt::LuauNonStrictTypeCheckerRecursionLimit > 0 && nonStrictRecursionCount >= FInt::LuauNonStrictTypeCheckerRecursionLimit)
+            return {};
 
         for (auto [_, key, value] : table->items)
         {
@@ -865,13 +920,7 @@ struct NonStrictTypeChecker
 
     NonStrictContext visit(AstExprInstantiate* instantiate)
     {
-        for (const AstTypeOrPack& param : instantiate->typeArguments)
-        {
-            if (param.type)
-                visit(param.type);
-            else
-                visit(param.typePack);
-        }
+        visitTypeArguments(instantiate->typeArguments);
 
         return visit(instantiate->expr, ValueContext::RValue);
     }
@@ -931,6 +980,13 @@ struct NonStrictTypeChecker
 
         if (alias.has_value())
         {
+            // Generic defaults should be resolved before the corresponding type parameter is added to the alias scope.
+            // At this point however, the parameter is present in the scope because of how `ConstraintGenerator` is set up.
+            // As a result, we can't use `scope->lookupType` to check for the existence of the type, because it will find
+            // the parameter incorrectly, and thus accept a self-referece as a default value.
+            if (!ty->prefix && module->astTypeReferenceLookupFailures.contains(ty))
+                return reportError(UnknownSymbol{ty->name.value, UnknownSymbol::Context::Type}, ty->location);
+
             size_t typesRequired = alias->typeParams.size();
             size_t packsRequired = alias->typePackParams.size();
 
@@ -1132,7 +1188,16 @@ struct NonStrictTypeChecker
         LUAU_ASSERT(scope);
 
         if (std::optional<TypePackId> alias = scope->lookupPack(tp->genericName.value))
+        {
+            // Generic defaults should be resolved before the corresponding type parameter is added to the alias scope.
+            // At this point however, the parameter is present in the scope because of how `ConstraintGenerator` is set up.
+            // As a result, we can't use `scope->lookupPack` to check for the existence of the type pack, because it will find
+            // the parameter incorrectly, and thus accept a self-referece as a default value.
+            if (module->astTypePackReferenceLookupFailures.contains(tp))
+                return reportError(UnknownSymbol{tp->genericName.value, UnknownSymbol::Context::Type}, tp->location);
+
             return;
+        }
 
         if (scope->lookupType(tp->genericName.value))
             return reportError(
@@ -1148,7 +1213,7 @@ struct NonStrictTypeChecker
 
     void visitGenerics(AstArray<AstGenericType*> generics, AstArray<AstGenericTypePack*> genericPacks)
     {
-        DenseHashSet2<AstName> seen;
+        DenseHashSet<AstName> seen;
 
         for (const auto* g : generics)
         {

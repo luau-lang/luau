@@ -3,10 +3,9 @@
 
 #include "Luau/Common.h"
 #include "Luau/Constraint.h"
-#include "Luau/DenseHash2.h"
+#include "Luau/DenseHash.h"
 #include "Luau/Location.h"
 #include "Luau/Scope.h"
-#include "Luau/Set.h"
 #include "Luau/TxnLog.h"
 #include "Luau/TypeInfer.h"
 #include "Luau/TypePack.h"
@@ -18,8 +17,6 @@
 #include <algorithm>
 #include <string>
 
-LUAU_FASTFLAG(LuauIntegerType2)
-LUAU_FASTFLAGVARIABLE(LuauBetterInferredGenericNames)
 LUAU_FASTFLAGVARIABLE(LuauNamedCycleTypes)
 
 /*
@@ -60,8 +57,8 @@ struct FindCyclicTypes final : TypeVisitor
     FindCyclicTypes& operator=(const FindCyclicTypes&) = delete;
 
     bool exhaustive = false;
-    Luau::Set<TypeId> visited;
-    Luau::Set<TypePackId> visitedPacks;
+    Luau::DenseHashSet<TypeId> visited;
+    Luau::DenseHashSet<TypePackId> visitedPacks;
     std::set<TypeId> cycles;
     std::set<TypePackId> cycleTPs;
 
@@ -77,17 +74,17 @@ struct FindCyclicTypes final : TypeVisitor
 
     bool visit(TypeId ty) override
     {
-        return visited.insert(ty);
+        return visited.try_insert(ty);
     }
 
     bool visit(TypePackId tp) override
     {
-        return visitedPacks.insert(tp);
+        return visitedPacks.try_insert(tp);
     }
 
     bool visit(TypeId ty, const FreeType& ft) override
     {
-        if (!visited.insert(ty))
+        if (!visited.try_insert(ty))
             return false;
         LUAU_ASSERT(ft.lowerBound);
         LUAU_ASSERT(ft.upperBound);
@@ -98,7 +95,7 @@ struct FindCyclicTypes final : TypeVisitor
 
     bool visit(TypeId ty, const TableType& ttv) override
     {
-        if (!visited.insert(ty))
+        if (!visited.try_insert(ty))
             return false;
 
         if (ttv.name || ttv.syntheticName)
@@ -167,12 +164,12 @@ struct StringifierState
     ToStringOptions& opts;
     ToStringResult& result;
 
-    DenseHashMap2<TypeId, std::string> cycleNames;
-    DenseHashMap2<TypePackId, std::string> cycleTpNames;
-    Set<void*> seen;
+    DenseHashMap<TypeId, std::string> cycleNames;
+    DenseHashMap<TypePackId, std::string> cycleTpNames;
+    DenseHashSet<void*> seen;
     // `$$$` was chosen as the tombstone for `usedNames` since it is not a valid name syntactically and is relatively short for string comparison
     // reasons.
-    DenseHashSet2<std::string> usedNames;
+    DenseHashSet<std::string> usedNames;
     size_t indentation = 0;
 
     bool exhaustive;
@@ -216,9 +213,7 @@ struct StringifierState
         if (!n.empty())
             return n;
 
-        const bool isForGeneric = FFlag::LuauBetterInferredGenericNames
-            ? nullptr != get<GenericType>(follow(ty))
-            : false;
+        const bool isForGeneric = nullptr != get<GenericType>(follow(ty));
 
         for (int count = 0; count < 256; ++count)
         {
@@ -243,10 +238,7 @@ struct StringifierState
         if (!n.empty())
             return n;
 
-        const bool isForGeneric =
-            FFlag::LuauBetterInferredGenericNames
-            ? nullptr != get<GenericTypePack>(follow(ty))
-            : false;
+        const bool isForGeneric = nullptr != get<GenericTypePack>(follow(ty));
 
         for (int count = 0; count < 256; ++count)
         {
@@ -660,13 +652,6 @@ struct TypeStringifier
         case PrimitiveType::Table:
             state.emit("table");
             return;
-        case PrimitiveType::Integer:
-            if (FFlag::LuauIntegerType2)
-            {
-                state.emit("integer");
-                return;
-            }
-            [[fallthrough]];
         default:
             LUAU_ASSERT(!"Unknown primitive type");
             throw InternalCompilerError("Unknown primitive type " + std::to_string(ptv.type));
@@ -842,6 +827,7 @@ struct TypeStringifier
             if (ttv.indexer->isReadOnly)
                 state.emit("read ");
             stringify(ttv.indexer->indexResultType);
+
             state.emit("}");
 
             state.unsee(&ttv);
@@ -904,19 +890,18 @@ struct TypeStringifier
 
     void operator()(TypeId ty, const MetatableType& mtv)
     {
-        state.result.invalid = true;
         if (!state.exhaustive && mtv.syntheticName)
         {
             state.emitAndRecordSpan(*mtv.syntheticName, ty);
             return;
         }
 
-        state.emit("{ @metatable ");
-        stringify(mtv.metatable);
+        state.emit("setmetatable<");
+        stringify(mtv.table);
         state.emit(",");
         state.newline();
-        stringify(mtv.table);
-        state.emit(" }");
+        stringify(mtv.metatable);
+        state.emit(">");
     }
 
     void operator()(TypeId ty, const ExternType& etv)
@@ -1447,8 +1432,8 @@ void TypeStringifier::stringify(TypePackId tpid, const std::vector<std::optional
 static void assignCycleNames(
     const std::set<TypeId>& cycles,
     const std::set<TypePackId>& cycleTPs,
-    DenseHashMap2<TypeId, std::string>& cycleNames,
-    DenseHashMap2<TypePackId, std::string>& cycleTpNames,
+    DenseHashMap<TypeId, std::string>& cycleNames,
+    DenseHashMap<TypePackId, std::string>& cycleTpNames,
     bool exhaustive
 )
 {
@@ -1492,8 +1477,8 @@ static void assignCycleNames(
 static void assignCycleNames2(
     const std::set<TypeId>& cycles,
     const std::set<TypePackId>& cycleTPs,
-    DenseHashMap2<TypeId, std::string>& cycleNames,
-    DenseHashMap2<TypePackId, std::string>& cycleTpNames,
+    DenseHashMap<TypeId, std::string>& cycleNames,
+    DenseHashMap<TypePackId, std::string>& cycleTpNames,
     bool ignoreSyntheticName
 )
 {
@@ -1970,7 +1955,7 @@ std::string dump(const std::vector<TypePackId>& typePacks)
     return toStringVector(typePacks, dumpOptions());
 }
 
-std::string dump(DenseHashMap2<TypeId, TypeId>& types)
+std::string dump(DenseHashMap<TypeId, TypeId>& types)
 {
     std::string s = "{";
     ToStringOptions& opts = dumpOptions();
@@ -1984,7 +1969,7 @@ std::string dump(DenseHashMap2<TypeId, TypeId>& types)
     return s;
 }
 
-std::string dump(DenseHashMap2<TypePackId, TypePackId>& types)
+std::string dump(DenseHashMap<TypePackId, TypePackId>& types)
 {
     std::string s = "{";
     ToStringOptions& opts = dumpOptions();
@@ -2105,18 +2090,13 @@ std::string toString(const Constraint& constraint, ToStringOptions& opts)
         {
             return "function_check " + tos(c.fn) + " " + tos(c.argsPack);
         }
-        else if constexpr (std::is_same_v<T, DEPRECATED_PrimitiveTypeConstraint>)
-        {
-            if (c.expectedType)
-                return "prim " + tos(c.freeType) + "[expected: " + tos(*c.expectedType) + "] as " + tos(c.primitiveType);
-            else
-                return "prim " + tos(c.freeType) + " as " + tos(c.primitiveType);
-        }
         else if constexpr (std::is_same_v<T, HasPropConstraint>)
         {
-            std::string s = tos(c.resultType) + " ~ hasProp " + tos(c.subjectType) + ", \"" + c.prop + "\" ctx=" + std::to_string(int(c.context));
+            std::string s = tos(c.resultType) + " ~ hasProp " + tos(c.subjectType) + ", \"" + c.prop + "\" ";
             if (c.inConditional)
                 s += " (inConditional)";
+            if (FFlag::DebugLuauUserDefinedClasses && c.privateField)
+                s += " (privateField)";
             return s;
         }
         else if constexpr (std::is_same_v<T, HasIndexerConstraint>)
@@ -2124,7 +2104,12 @@ std::string toString(const Constraint& constraint, ToStringOptions& opts)
             return tos(c.resultType) + " ~ hasIndexer " + tos(c.subjectType) + " " + tos(c.indexType);
         }
         else if constexpr (std::is_same_v<T, AssignPropConstraint>)
-            return tos(c.propType) + " ~ assignProp " + tos(c.lhsType) + " " + c.propName + " " + tos(c.rhsType);
+        {
+            std::string s = tos(c.propType) + " ~ assignProp " + tos(c.lhsType) + " " + c.propName + " " + tos(c.rhsType);
+            if (FFlag::DebugLuauUserDefinedClasses && c.privateField)
+                s += " (privateField)";
+            return s;
+        }
         else if constexpr (std::is_same_v<T, AssignIndexConstraint>)
             return "assignIndex " + tos(c.lhsType) + " " + tos(c.indexType) + " " + tos(c.rhsType);
         else if constexpr (std::is_same_v<T, UnpackConstraint>)

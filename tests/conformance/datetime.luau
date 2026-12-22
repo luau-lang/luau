@@ -46,6 +46,13 @@ assert(os.time({ year = 2100, month = 6, day = 100000, hour = 0, min = 0, sec = 
 assert(os.time({ year = 2100, month = -600, day = 10, hour = 0, min = 0, sec = 0}) == 2522707200)
 assert(os.time({ year = 2100, month = 600, day = 10, hour = 0, min = 0, sec = 0}) == 5678380800)
 
+pcall(os.time, { year = -2^31, month = 1, day = 1, hour = 0, min = 0, sec = 0})
+pcall(os.time, { year = 2000, month = -2^31, day = 1, hour = 0, min = 0, sec = 0})
+pcall(os.time, { year = 2000, month = 1, day = -2^31, hour = 0, min = 0, sec = 0})
+pcall(os.time, { year = 2^31 - 1, month = 1, day = 1, hour = 0, min = 0, sec = 0})
+pcall(os.time, { year = 2000, month = 2^31 - 1, day = 1, hour = 0, min = 0, sec = 0})
+pcall(os.time, { year = 2000, month = 1, day = 2^31 - 1, hour = 0, min = 0, sec = 0})
+
 local function checkDateTable (t)
   local D = os.date("!*t", t)
   assert(os.time(D) == t)

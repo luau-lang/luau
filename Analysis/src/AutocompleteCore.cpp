@@ -26,13 +26,10 @@
 LUAU_FASTINT(LuauTypeInferIterationLimit)
 LUAU_FASTINT(LuauTypeInferRecursionLimit)
 LUAU_FASTFLAGVARIABLE(DebugLuauMagicVariableNames)
-LUAU_FASTFLAGVARIABLE(LuauAutocompleteDotMethodConversion)
 LUAU_FASTFLAG(LuauExportValueSyntax)
-LUAU_FASTFLAGVARIABLE(LuauAutocompleteMetatableInheritance)
-LUAU_FASTFLAGVARIABLE(LuauAutocompleteSkipErrorTypeInUnion)
-LUAU_FASTFLAGVARIABLE(LuauCheckTypeForDeprecated)
-LUAU_FLAGVERSION(LuauCheckTypeForDeprecated, 2)
-LUAU_FASTFLAGVARIABLE(LuauUseExplicitTypeArgsInGenerics)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 
 static constexpr std::array<std::string_view, 13> kStatementStartingKeywords =
     {"while", "if", "local", "repeat", "function", "do", "for", "return", "break", "continue", "type", "export", "const"};
@@ -135,32 +132,20 @@ static std::optional<TypeId> findExpectedTypeAt(const Module& module, AstNode* n
         {
             const FunctionType* ftv = nullptr;
 
-            if (FFlag::LuauUseExplicitTypeArgsInGenerics)
-            {
-                TypeId funcType = nullptr;
+            TypeId funcType = nullptr;
 
-                if (const TypeId* resolvedType = module.astOverloadResolvedTypes.find(exprCall))
-                    funcType = *resolvedType;
+            if (const TypeId* resolvedType = module.astOverloadResolvedTypes.find(exprCall))
+                funcType = *resolvedType;
 
-                if (!funcType)
-                {
-                    auto it = module.astTypes.find(exprCall->func);
-                    if (!it)
-                        return std::nullopt;
-                    funcType = *it;
-                }
-
-                ftv = get<FunctionType>(follow(funcType));
-            }
-            else
+            if (!funcType)
             {
                 auto it = module.astTypes.find(exprCall->func);
-
                 if (!it)
                     return std::nullopt;
-
-                ftv = get<FunctionType>(follow(*it));
+                funcType = *it;
             }
+
+            ftv = get<FunctionType>(follow(funcType));
 
             if (!ftv)
                 return std::nullopt;
@@ -278,7 +263,6 @@ static TypeCorrectKind checkTypeCorrectKind(
 
 static bool isTypeDeprecated(TypeId ty)
 {
-    LUAU_ASSERT(FFlag::LuauCheckTypeForDeprecated);
     ty = follow(ty);
 
     auto check = [](auto candidate)
@@ -349,56 +333,8 @@ static void autocompleteProps(
         return;
     seen.insert(ty);
 
-    auto DEPRECATED_isWrongIndexer = [typeArena, builtinTypes, &module, rootTy, indexType](Luau::TypeId type)
-    {
-        if (indexType == PropIndexType::Key)
-            return false;
-
-        bool calledWithSelf = indexType == PropIndexType::Colon;
-
-        auto isCompatibleCall = [typeArena, builtinTypes, &module, rootTy, calledWithSelf](const FunctionType* ftv)
-        {
-            // Strong match with definition is a success
-            if (calledWithSelf == ftv->hasSelf)
-                return true;
-
-            // Calls on extern types require strict match between how function is declared and how it's called
-            if (get<ExternType>(rootTy))
-                return false;
-
-            // When called with ':', but declared without 'self', it is invalid if a function has incompatible first argument or no arguments at all
-            // When called with '.', but declared with 'self', it is considered invalid if first argument is compatible
-            if (std::optional<TypeId> firstArgTy = first(ftv->argTypes))
-            {
-                if (checkTypeMatch(module, rootTy, *firstArgTy, NotNull{module.getModuleScope().get()}, typeArena, builtinTypes))
-                    return calledWithSelf;
-            }
-
-            return !calledWithSelf;
-        };
-
-        if (const FunctionType* ftv = get<FunctionType>(type))
-            return !isCompatibleCall(ftv);
-
-        // For intersections, any part that is successful makes the whole call successful
-        if (const IntersectionType* itv = get<IntersectionType>(type))
-        {
-            for (auto subType : itv->parts)
-            {
-                if (const FunctionType* ftv = get<FunctionType>(Luau::follow(subType)))
-                {
-                    if (isCompatibleCall(ftv))
-                        return false;
-                }
-            }
-        }
-
-        return calledWithSelf;
-    };
-
-    // Classification used only when FFlag::LuauAutocompleteDotMethodConversion is enabled. Splits
-    // the wrong-indexer case into "wrong, but auto-fixable by rewriting '.' to ':'" vs. "wrong for
-    // some other reason", and otherwise mirrors isWrongIndexer.
+    // Splits the wrong-indexer case into "wrong, but auto-fixable by rewriting '.' to ':'" vs.
+    // "wrong for some other reason".
     enum class IndexerStatus
     {
         Ok,
@@ -492,19 +428,10 @@ static void autocompleteProps(
                 ParenthesesRecommendation parens =
                     indexType == PropIndexType::Key ? ParenthesesRecommendation::None : getParenRecommendation(ty, nodes, typeCorrect);
 
-                bool replaceDot = false;
-                bool wrong = false;
-                if (FFlag::LuauAutocompleteDotMethodConversion)
-                {
-                    IndexerStatus s = classifyIndexer(type);
-                    replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
-                    wrong = (s == IndexerStatus::WrongOther);
-                }
-                else
-                {
-                    wrong = DEPRECATED_isWrongIndexer(type);
-                }
-                bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
+                IndexerStatus s = classifyIndexer(type);
+                const bool replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
+                const bool wrong = (s == IndexerStatus::WrongOther);
+                const bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
 
                 result[stringSingleton->value] = AutocompleteEntry{
                     AutocompleteEntryKind::String,
@@ -548,22 +475,15 @@ static void autocompleteProps(
 
                 bool replaceDot = false;
                 bool wrong = false;
-                if (FFlag::LuauAutocompleteDotMethodConversion)
-                {
-                    IndexerStatus s = classifyIndexer(type);
-                    replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
-                    wrong = (s == IndexerStatus::WrongOther);
-                }
-                else
-                {
-                    wrong = DEPRECATED_isWrongIndexer(type);
-                }
+                IndexerStatus s = classifyIndexer(type);
+                replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
+                wrong = (s == IndexerStatus::WrongOther);
                 bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
 
                 result[name] = AutocompleteEntry{
                     AutocompleteEntryKind::Property,
                     type,
-                    prop.deprecated || (FFlag::LuauCheckTypeForDeprecated && isTypeDeprecated(type)),
+                    prop.deprecated || isTypeDeprecated(type),
                     wrong,
                     typeCorrect,
                     containingExternType,
@@ -603,12 +523,95 @@ static void autocompleteProps(
         }
     };
 
+    auto fillPrivateProps = [&](const DenseHashMap<std::string, TypeId>& props)
+    {
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+        for (const auto& [propName, propTy] : props)
+        {
+            if (propName == kParseNameError)
+                continue;
+
+            TypeId followedPropTy = follow(propTy);
+
+            TypeCorrectKind typeCorrect = indexType == PropIndexType::Key
+                                              ? TypeCorrectKind::Correct
+                                              : checkTypeCorrectKind(module, typeArena, builtinTypes, nodes.back(), {{}, {}}, propTy);
+
+            ParenthesesRecommendation parens =
+                indexType == PropIndexType::Key ? ParenthesesRecommendation::None : getParenRecommendation(propTy, nodes, typeCorrect);
+
+            IndexerStatus s = classifyIndexer(followedPropTy);
+            bool replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
+            bool wrong = (s == IndexerStatus::WrongOther);
+            bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
+
+            result[propName] = AutocompleteEntry{
+                AutocompleteEntryKind::Property,
+                followedPropTy,
+                false, // TODO CLI-200853: we will allow attributes on methods in the future
+                wrong,
+                typeCorrect,
+                containingExternType,
+                std::nullopt,
+                std::nullopt,
+                {},
+                parens,
+                {},
+                withSelf,
+                replaceDot
+            };
+        }
+    };
+
     if (auto cls = get<ExternType>(ty))
     {
         containingExternType = containingExternType.value_or(cls);
         fillProps(cls->props);
-        if (cls->parent)
-            autocompleteProps(module, typeArena, builtinTypes, rootTy, *cls->parent, indexType, nodes, result, seen, containingExternType);
+        if (std::optional<TypeId> parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(cls) : cls->parent)
+            autocompleteProps(module, typeArena, builtinTypes, rootTy, *parent, indexType, nodes, result, seen, containingExternType);
+
+        if (FFlag::DebugLuauUserDefinedClasses && cls->relation)
+        {
+            TypeId instanceTy = ty, classTy = ty;
+            if (const Obj* obj = cls->relation->get_if<Obj>())
+                instanceTy = follow(obj->ty);
+            else if (const Klass* klass = cls->relation->get_if<Klass>())
+                classTy = follow(klass->ty);
+            else
+                LUAU_UNREACHABLE();
+
+            bool inClassBody = false;
+            for (AstNode* node : nodes)
+            {
+                if (!node->is<AstStatClass>())
+                    continue;
+
+                const AstStatClass* classNode = node->as<AstStatClass>();
+
+                // We use the start of the nodes because edits under fragment AC could move the ends
+                if (classNode->location.begin == cls->definitionLocation->begin && cls->definitionModuleName == module.name)
+                {
+                    inClassBody = true;
+                    break;
+                }
+            }
+
+            if (inClassBody)
+            {
+                // Add private static props
+                LUAU_ASSERT(is<ExternType>(classTy));
+                if (const ExternType* classExtern = get<ExternType>(classTy))
+                    fillPrivateProps(classExtern->privateProps);
+
+                // Add private instance props if needed
+                if (cls->relation->get_if<Klass>())
+                {
+                    LUAU_ASSERT(is<ExternType>(instanceTy));
+                    if (const ExternType* instanceExtern = get<ExternType>(instanceTy))
+                        fillPrivateProps(instanceExtern->privateProps);
+                }
+            }
+        }
     }
     else if (auto tbl = get<TableType>(ty))
     {
@@ -629,8 +632,7 @@ static void autocompleteProps(
     {
         autocompleteProps(module, typeArena, builtinTypes, rootTy, mt->table, indexType, nodes, result, seen);
 
-        const TableType* mtable =
-            FFlag::LuauAutocompleteMetatableInheritance ? getTableType(follow(mt->metatable)) : get<TableType>(follow(mt->metatable));
+        const TableType* mtable = getTableType(follow(mt->metatable));
         if (mtable)
             fillMetatableProps(mtable);
     }
@@ -654,21 +656,8 @@ static void autocompleteProps(
         auto iter = begin(u);
         auto endIter = end(u);
 
-        if (FFlag::LuauAutocompleteSkipErrorTypeInUnion)
-        {
-            while (iter != endIter && isSkippableTypeInUnion(*iter))
-                ++iter;
-        }
-        else
-        {
-            while (iter != endIter)
-            {
-                if (isNil(*iter))
-                    ++iter;
-                else
-                    break;
-            }
-        }
+        while (iter != endIter && isSkippableTypeInUnion(*iter))
+            ++iter;
 
         if (iter == endIter)
             return;
@@ -694,21 +683,10 @@ static void autocompleteProps(
                     innerSeen.insert(ty);
             }
 
-            if (FFlag::LuauAutocompleteSkipErrorTypeInUnion)
+            if (isSkippableTypeInUnion(*iter))
             {
-                if (isSkippableTypeInUnion(*iter))
-                {
-                    ++iter;
-                    continue;
-                }
-            }
-            else
-            {
-                if (isNil(*iter))
-                {
-                    ++iter;
-                    continue;
-                }
+                ++iter;
+                continue;
             }
 
             autocompleteProps(module, typeArena, builtinTypes, rootTy, *iter, indexType, nodes, inner, innerSeen);
@@ -1191,6 +1169,15 @@ AutocompleteEntryMap autocompleteTypeNames(
         {
             topType = asType;
         }
+        else if (FFlag::LuauRefactorAutocompleteAncestry && !(*it)->asExpr() && !(*it)->asStat())
+        {
+            // If we are not inside a type or a statement, just go up to the
+            // next node. It probably means we're inside an explicit type pack, as in:
+            //
+            //  local function f(): (num|
+            //
+            continue;
+        }
         else
         {
             parent = *it;
@@ -1529,7 +1516,7 @@ static AutocompleteEntryMap autocompleteStatement(
                 result[n] = {
                     AutocompleteEntryKind::Binding,
                     binding.typeId,
-                    binding.deprecated || (FFlag::LuauCheckTypeForDeprecated && isTypeDeprecated(binding.typeId)),
+                    binding.deprecated || isTypeDeprecated(binding.typeId),
                     false,
                     TypeCorrectKind::None,
                     std::nullopt,
@@ -1623,14 +1610,36 @@ static bool autocompleteIfElseExpression(
     if (!parent)
         return false;
 
-    if (node->is<AstExprIfElse>())
+    if (FFlag::LuauExperimentalIfLocalSyntax)
     {
-        // Don't try to complete when the current node is an if-else expression (i.e. only try to complete when the node is a child of an if-else
-        // expression).
-        return true;
+        if (const AstExprIfElse* selfIfElse = node->as<AstExprIfElse>())
+        {
+            if (selfIfElse->conditionLocal && selfIfElse->conditionEqualsLocation && position >= selfIfElse->conditionEqualsLocation->end)
+                return false;
+            // Don't try to complete when the current node is an if-else expression (i.e. only try to complete when the node is a child of an if-else
+            // expression).
+            return true;
+        }
+    }
+    else
+    {
+        if (node->is<AstExprIfElse>())
+        {
+            // Don't try to complete when the current node is an if-else expression (i.e. only try to complete when the node is a child of an if-else
+            // expression).
+            return true;
+        }
     }
 
     AstExprIfElse* ifElseExpr = parent->as<AstExprIfElse>();
+
+    if (FFlag::LuauExperimentalIfLocalSyntax)
+    {
+        if (ifElseExpr && ifElseExpr->conditionLocal && ifElseExpr->conditionEqualsLocation && position >= ifElseExpr->conditionEqualsLocation->end &&
+            !ifElseExpr->hasThen)
+            return false;
+    }
+
     if (!ifElseExpr || ifElseExpr->condition->location.containsClosed(position))
     {
         return false;
@@ -1654,6 +1663,38 @@ static bool autocompleteIfElseExpression(
     {
         return false;
     }
+}
+
+// True when the cursor could start an `if local`/`while local` binding: the condition is empty or a single name.
+static bool canStartConditionBinding(const AstNode* node, const std::vector<AstNode*>& ancestry, Position position)
+{
+    LUAU_ASSERT(FFlag::LuauExperimentalWhileLocalSyntax && FFlag::LuauExperimentalIfLocalSyntax);
+
+    if (ancestry.size() < 2)
+        return false;
+
+    const AstNode* parent = ancestry.rbegin()[1];
+    const AstExpr* condition = nullptr;
+    bool missingBodyKeyword = false;
+    if (const AstStatWhile* statWhile = parent->as<AstStatWhile>(); statWhile && !statWhile->conditionLocal)
+    {
+        condition = statWhile->condition;
+        missingBodyKeyword = !statWhile->hasDo;
+    }
+    else if (const AstStatIf* statIf = parent->as<AstStatIf>(); statIf && !statIf->conditionLocal)
+    {
+        condition = statIf->condition;
+        missingBodyKeyword = !statIf->thenLocation;
+    }
+
+    if (!condition)
+        return false;
+
+    // An empty condition parses as an error expression past the cursor, so the ancestry ends at the body block.
+    if (node->is<AstStatBlock>())
+        return missingBodyKeyword && condition->is<AstExprError>() && position <= condition->location.end;
+
+    return condition->location == node->location && (node->is<AstExprGlobal>() || node->is<AstExprLocal>() || node->is<AstExprError>());
 }
 
 static AutocompleteContext autocompleteExpression(
@@ -1690,6 +1731,7 @@ static AutocompleteContext autocompleteExpression(
         return AutocompleteContext::Unknown;
     else
     {
+
         // This is inefficient. :(
         ScopePtr scope = scopeAtPosition;
 
@@ -1711,7 +1753,7 @@ static AutocompleteContext autocompleteExpression(
                     result[n] = {
                         AutocompleteEntryKind::Binding,
                         binding.typeId,
-                        binding.deprecated || (FFlag::LuauCheckTypeForDeprecated && isTypeDeprecated(binding.typeId)),
+                        binding.deprecated || isTypeDeprecated(binding.typeId),
                         false,
                         typeCorrect,
                         std::nullopt,
@@ -1726,6 +1768,19 @@ static AutocompleteContext autocompleteExpression(
             scope = scope->parent;
         }
 
+        if (FFlag::LuauRefactorAutocompleteAncestry)
+        {
+            // If we are in a situation like ...
+            //
+            //  function f|()
+            //  end
+            //
+            // ... then fill in all of the bindings that are legal at this position.
+            // It is pretty similar to the rest of this case, but we don't include keywords.
+            if ((node->is<AstExprGlobal>() || node->is<AstExprLocal>()) && ancestry.size() > 2 && ancestry.rbegin()[1]->is<AstStatFunction>())
+                return AutocompleteContext::Expression;
+        }
+
         TypeCorrectKind correctForNil = checkTypeCorrectKind(module, typeArena, builtinTypes, node, position, builtinTypes->nilType);
         TypeCorrectKind correctForTrue = checkTypeCorrectKind(module, typeArena, builtinTypes, node, position, builtinTypes->trueType);
         TypeCorrectKind correctForFalse = checkTypeCorrectKind(module, typeArena, builtinTypes, node, position, builtinTypes->falseType);
@@ -1738,6 +1793,12 @@ static AutocompleteContext autocompleteExpression(
         result["nil"] = {AutocompleteEntryKind::Keyword, builtinTypes->nilType, false, false, correctForNil};
         result["not"] = {AutocompleteEntryKind::Keyword};
         result["function"] = {AutocompleteEntryKind::Keyword, std::nullopt, false, false, correctForFunction};
+
+        if (FFlag::LuauExperimentalWhileLocalSyntax && FFlag::LuauExperimentalIfLocalSyntax && canStartConditionBinding(node, ancestry, position))
+        {
+            result["local"] = {AutocompleteEntryKind::Keyword};
+            result["const"] = {AutocompleteEntryKind::Keyword};
+        }
 
         if (auto ty = findExpectedTypeAt(module, node, position))
             autocompleteStringSingleton(*ty, true, node, position, result);
@@ -2045,31 +2106,20 @@ static std::optional<AutocompleteEntry> makeAnonymousAutofilled(
 
     const FunctionType* outerFunction = nullptr;
 
-    if (FFlag::LuauUseExplicitTypeArgsInGenerics)
-    {
-        TypeId funcType = nullptr;
+    TypeId funcType = nullptr;
 
-        if (const TypeId* resolvedType = module->astOverloadResolvedTypes.find(call))
-            funcType = *resolvedType;
+    if (const TypeId* resolvedType = module->astOverloadResolvedTypes.find(call))
+        funcType = *resolvedType;
 
-        if (!funcType)
-        {
-            TypeId* typeIter = module->astTypes.find(call->func);
-            if (!typeIter)
-                return std::nullopt;
-            funcType = *typeIter;
-        }
-
-        outerFunction = get<FunctionType>(follow(funcType));
-    }
-    else
+    if (!funcType)
     {
         TypeId* typeIter = module->astTypes.find(call->func);
         if (!typeIter)
             return std::nullopt;
-
-        outerFunction = get<FunctionType>(follow(*typeIter));
+        funcType = *typeIter;
     }
+
+    outerFunction = get<FunctionType>(follow(funcType));
 
     if (!outerFunction)
         return std::nullopt;
@@ -2274,6 +2324,17 @@ AutocompleteResult autocomplete_(
               !statWhile->condition->location.containsClosed(position)))
     {
         return autocompleteWhileLoopKeywords(ancestry);
+    }
+    else if (AstStatIf* statIf = node->as<AstStatIf>(); FFlag::LuauExperimentalIfLocalSyntax && statIf && statIf->conditionLocal &&
+                                                        statIf->conditionEqualsLocation && position >= statIf->conditionEqualsLocation->end)
+    {
+        return autocompleteExpression(*module, builtinTypes, typeArena, ancestry, scopeAtPosition, position);
+    }
+    else if (AstStatWhile* statWhile = node->as<AstStatWhile>();
+             FFlag::LuauExperimentalWhileLocalSyntax && statWhile && statWhile->conditionLocal && statWhile->conditionEqualsLocation &&
+             position >= statWhile->conditionEqualsLocation->end && (!statWhile->hasDo || position < statWhile->doLocation.begin))
+    {
+        return autocompleteExpression(*module, builtinTypes, typeArena, ancestry, scopeAtPosition, position);
     }
     else if (AstStatIf* statIf = node->as<AstStatIf>(); statIf && !statIf->elseLocation.has_value())
     {

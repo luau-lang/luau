@@ -21,7 +21,6 @@ const char* const luaT_typenames[] = {
 
     "userdata",
     "number",
-    "integer",
 
 #if LUA_VECTOR_DOUBLE == 0
     "vector",
@@ -122,12 +121,23 @@ const TValue* luaT_gettmbyobj(lua_State* L, const TValue* o, TMS event)
     case LUA_TUSERDATA:
         mt = uvalue(o)->metatable;
         break;
+    case LUA_TCLASS:
+    {
+        // We store a metatable for class objects on the
+        // class object itself, use that.
+        mt = classvalue(o)->metatable;
+        break;
+    }
     case LUA_TOBJECT:
         mt = objectvalue(o)->lclass->instancemetatable;
         break;
     default:
         mt = L->global->mt[ttype(o)];
     }
+
+    if (mt && hasmetacache(mt))
+        return getmetacache(mt, event);
+
     return (mt ? luaH_getstr(mt, L->global->tmname[event]) : luaO_nilobject);
 }
 

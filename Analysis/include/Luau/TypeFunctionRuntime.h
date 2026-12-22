@@ -42,7 +42,6 @@ struct TypeFunctionPrimitiveType
         NilType,
         Boolean,
         Number,
-        Integer,
         String,
         Thread,
         Buffer,
@@ -312,7 +311,7 @@ struct TypeFunctionRuntime
     StateRef state;
 
     // Set of functions which have their environment table initialized
-    DenseHashSet2<AstStatTypeFunction*> initialized;
+    DenseHashSet<AstStatTypeFunction*> initialized;
 
     // Evaluation of type functions should only be performed in the absence of parse errors in the source module
     bool allowEvaluation = true;

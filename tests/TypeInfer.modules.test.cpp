@@ -20,8 +20,6 @@ LUAU_FASTFLAG(LuauExportValueTypecheck)
 LUAU_FASTFLAG(LuauExportTypecheckTypepacks)
 LUAU_FASTFLAG(LuauExportAnnotationBinding)
 LUAU_FASTINT(LuauSolverConstraintLimit)
-LUAU_FASTFLAG(LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier)
-LUAU_FASTFLAG(LuauNewTypePathErrorMessages)
 
 using namespace Luau;
 
@@ -467,13 +465,8 @@ local b: B.T = a
 
     if (!FFlag::DebugLuauForceOldSolver)
     {
-        const std::string expected =
-            FFlag::LuauNewTypePathErrorMessages
-                ? "Expected this to be 'T' from 'game/B', but got 'T' from 'game/A'; \n"
-                  "Expected property `x` to be exactly `string`, but got `number`"
-                : "Expected this to be 'T' from 'game/B', but got 'T' from 'game/A'; \n"
-                  "accessing `x` results in `number` in the latter type and `string` in the former type, and `number` is not exactly "
-                  "`string`";
+        const std::string expected = "Expected this to be 'T' from 'game/B', but got 'T' from 'game/A'; \n"
+                                     "Expected property `x` to be exactly `string`, but got `number`";
         CHECK(expected == toString(result.errors[0]));
     }
     else
@@ -517,13 +510,8 @@ local b: B.T = a
 
     if (!FFlag::DebugLuauForceOldSolver)
     {
-        const std::string expected =
-            FFlag::LuauNewTypePathErrorMessages
-                ? "Expected this to be 'T' from 'game/C', but got 'T' from 'game/B'; \n"
-                  "Expected property `x` to be exactly `string`, but got `number`"
-                : "Expected this to be 'T' from 'game/C', but got 'T' from 'game/B'; \n"
-                  "accessing `x` results in `number` in the latter type and `string` in the former type, and `number` is not exactly "
-                  "`string`";
+        const std::string expected = "Expected this to be 'T' from 'game/C', but got 'T' from 'game/B'; \n"
+                                     "Expected property `x` to be exactly `string`, but got `number`";
         CHECK(expected == toString(result.errors[0]));
     }
     else
@@ -662,9 +650,9 @@ end
 return ReactShallowRenderer
     )";
 
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
+    CheckResult result = check(R"(
 local ReactShallowRenderer = require(game.A);
-    )"));
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "untitled_segfault_number_13")
@@ -693,9 +681,9 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "untitled_segfault_number_13")
         return Response
     )";
 
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
+    CheckResult result = check(R"(
         local _ = require(game.A);
-    )"));
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "spooky_blocked_type_laundered_by_bound_type")
@@ -877,7 +865,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "internal_type_errors_are_only_reported_once"
     ScopedFastFlag sffs[] = {
         {FFlag::DebugLuauForceOldSolver, false},
         {FFlag::DebugLuauMagicTypes, true},
-        {FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier, true},
     };
 
     fileResolver.source["game/A"] = R"(
@@ -897,7 +884,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "scrub_unsealed_tables")
     ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     ScopedFastInt sfi{FInt::LuauSolverConstraintLimit, 5};
-    ScopedFastFlag _{FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier, true};
 
     fileResolver.source["game/A"] = R"(
         type Array<T> = {T}
@@ -972,8 +958,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "invalid_alias_should_export_as_error_type")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "cli_194463_modify_bounds_of_visited_generic_regression")
 {
-    ScopedFastFlag _{FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier, true};
-
     fileResolver.source["game/Container"] = R"(
         local Container = {}
 
@@ -1080,7 +1064,8 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exported_module_initializer_type_packs")
     std::optional<TypeId> exports = first(a->returnType);
     REQUIRE(exports);
     CHECK_EQ(
-        "{ read constAlias: { value: number }, read constDirect: { value: number }, read localAlias: { value: number }, read localDirect: { value: number } }",
+        "{ read constAlias: { value: number }, read constDirect: { value: number }, read localAlias: { value: number }, read localDirect: { value: "
+        "number } }",
         toString(*exports)
     );
 }
@@ -1114,10 +1099,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exported_module_initializer_type_packs_multi
     CHECK_EQ("{ value: number }", toString(requireType(a, "const3")));
     std::optional<TypeId> exports = first(a->returnType);
     REQUIRE(exports);
-    CHECK_EQ(
-        "{ read const1: { value: number }, read const2: { value: number }, read const3: { value: number } }",
-        toString(*exports)
-    );
+    CHECK_EQ("{ read const1: { value: number }, read const2: { value: number }, read const3: { value: number } }", toString(*exports));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "exported_module_mutual_recursive_functions")
@@ -1281,9 +1263,11 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exported_multret")
     )";
 
     CheckResult aResult = getFrontend().check("game/A");
+
     LUAU_REQUIRE_NO_ERRORS(aResult);
 
     CheckResult bResult = getFrontend().check("game/B");
+
     LUAU_REQUIRE_NO_ERRORS(bResult);
 
     ModulePtr b = getFrontend().moduleResolver.getModule("game/B");
@@ -1298,7 +1282,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exported_partial_multret")
 
     fileResolver.source["game/A"] = R"(
         --!strict
-        local function huh()
+        local function huh(): (string, boolean)
             return "huh", false
         end
 
@@ -1315,9 +1299,11 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exported_partial_multret")
     )";
 
     CheckResult aResult = getFrontend().check("game/A");
+
     LUAU_REQUIRE_NO_ERRORS(aResult);
 
     CheckResult bResult = getFrontend().check("game/B");
+
     LUAU_REQUIRE_NO_ERRORS(bResult);
 
     ModulePtr b = getFrontend().moduleResolver.getModule("game/B");
@@ -1340,7 +1326,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "export_class")
             public x: number
             public y: number
 
-            function __tostring(self)
+            function __tostring(self): string
                 return `Point x={self.x} y={self.y}`
             end
         end
@@ -1371,7 +1357,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "non_exported_class")
             public x: number
             public y: number
 
-            function __tostring(self)
+            function __tostring(self): string
                 return `Point x={self.x} y={self.y}`
             end
         end
@@ -1471,7 +1457,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exported_module_annotation_preferred_over_in
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "exported_module_binding_is_readonly")
 {
-    ScopedFastFlag sffs[] ={
+    ScopedFastFlag sffs[] = {
         {FFlag::LuauExportValueSyntax, true},
         {FFlag::DebugLuauForceOldSolver, false},
         {FFlag::LuauExportValueTypecheck, true},
@@ -1514,6 +1500,48 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "exported_module_annotation_mismatch_errors")
     CheckResult result = getFrontend().check("game/A");
     LUAU_REQUIRE_ERROR_COUNT(1, result);
     CHECK(get<TypeMismatch>(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "findAstAncestryOfPosition_descends_into_AstTypePacks")
+{
+    ScopedFastFlag sff[] = {
+        {FFlag::DebugLuauForceOldSolver, false},
+        {FFlag::LuauExportValueSyntax, true},
+        {FFlag::LuauExportValueTypecheck, true},
+    };
+
+    fileResolver.source["game/Other"] = R"(
+        export type EmptyTable = {}
+
+        export function OtherFunction()
+        end
+    )";
+
+    fileResolver.source["game/A"] = R"(
+        const Other = require(game.Other)
+
+        type PopulousTable = {x: number, y: number}
+
+        function foo(t: PopulousTable): Other.EmptyTable
+            Other.OtherFunction()
+            return {}
+        end
+    )";
+
+    auto result = getFrontend().check("game/A");
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    std::vector<AstNode*> ancestry = findAstAncestryOfPosition(getFrontend().getSourceModule("game/A")->root, Position{5, 50}, /*includeTypes*/ true);
+
+    REQUIRE(5 == ancestry.size());
+
+    CHECK(ancestry[3]->is<AstTypePackExplicit>());
+
+    auto tr = ancestry[4]->as<AstTypeReference>();
+    REQUIRE(tr != nullptr);
+
+    CHECK(tr->prefix == "Other");
+    CHECK(tr->name == "EmptyTable");
 }
 
 TEST_SUITE_END();

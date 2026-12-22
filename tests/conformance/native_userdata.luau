@@ -31,6 +31,30 @@ assert(x.Y == -12)
 
 dm(s, t, u)
 
+local function namecallTests(a: vec2, b: vec2)
+	assert(a:Dot(b, b) == 13)
+	assert(a:Dot(table.unpack({b, b})) == 13)
+	
+	local min = a:Min(b, b)
+	assert(min.X == 1 and min.Y == 2)
+
+	local min = a:Min(table.unpack({b, b}))
+	assert(min.X == 1 and min.Y == 2)
+
+	local dot, extra = a:Dot(b)
+	assert(dot == 13 and extra == nil)
+	local min, extra = a:Min(b)
+	assert(min.X == 1 and min.Y == 2 and extra == nil)
+
+	assert(select("#", a:Dot(b)) == 1)
+	assert(select("#", a:Min(b)) == 1)
+
+	assert(ecall(function(a: vec2) return a:Dot() end, a) == "missing argument #2 (vec2 expected)")
+	assert(ecall(function(a: vec2) return a:Min() end, a) == "missing argument #2 (vec2 expected)")
+end
+
+namecallTests(s, t)
+
 local function mu(v: vec2)
 	assert(v.Magnitude == 2)
 	assert(v.Unit.X == 0)

@@ -26,6 +26,7 @@ void getImport(lua_State* L, StkId res, unsigned id, unsigned pc);
 #define CALL_FALLBACK_YIELD 1
 
 Closure* callFallback(lua_State* L, StkId ra, StkId argtop, int nresults);
+Closure* callNamecall(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 int fastPcallSetup(lua_State* L, StkId ra, int pfid, int nparams, int nresults);
 
 const Instruction* executeGETGLOBAL(lua_State* L, const Instruction* pc, StkId base, TValue* k);
@@ -39,6 +40,13 @@ void executeGETVARARGSMultRet(lua_State* L, const Instruction* pc, StkId base, i
 void executeGETVARARGSConst(lua_State* L, StkId base, int rai, int b);
 const Instruction* executeDUPCLOSURE(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executePREPVARARGS(lua_State* L, const Instruction* pc, StkId base, TValue* k);
+const Instruction* executeNEWCLASS(lua_State* L, const Instruction* pc, StkId base, TValue* k);
+const Instruction* executeNEWCLASSMEMBER(lua_State* L, const Instruction* pc, StkId base, TValue* k);
+const Instruction* executeGETPRIVATEFIELD(lua_State* L, const Instruction* pc, StkId base, TValue* k);
+const Instruction* executeSETPRIVATEFIELD(lua_State* L, const Instruction* pc, StkId base, TValue* k);
+
+void callAtomicGc(lua_State* L, void* callee, void* ctx, void* self, int resultReg);
+int callAtomicGcGated(lua_State* L, void* callee, void* ctx, void* self, int resultReg);
 
 } // namespace CodeGen
 } // namespace Luau

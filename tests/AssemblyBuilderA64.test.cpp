@@ -7,6 +7,8 @@
 
 #include <string.h>
 
+LUAU_FASTFLAG(LuauCodegenA64AlignTValue)
+
 using namespace Luau::CodeGen;
 using namespace Luau::CodeGen::A64;
 
@@ -359,11 +361,13 @@ TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "StackOps")
 
 TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "Constants")
 {
+    ScopedFastFlag luauCodegenA64AlignTValue{FFlag::LuauCodegenA64AlignTValue, true};
+
     // clang-format off
     CHECK(check(
         [](AssemblyBuilderA64& build) {
             char arr[12] = "hello world";
-            build.adr(x0, arr, 12);
+            build.adr(x0, arr, 12, 4);
             build.adr(x0, uint64_t(0x1234567887654321));
             build.adr(x0, 1.0);
         },
@@ -375,6 +379,23 @@ TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "Constants")
             0x21, 0x43, 0x65, 0x87, 0x78, 0x56, 0x34, 0x12,
             0x00, 0x00, 0x00, 0x00, // 4b padding to align double
             'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd', 0x0,
+        }));
+
+
+    CHECK(check(
+        [](AssemblyBuilderA64& build) {
+            float x = 1.0f;
+            build.adr(x0, &x, sizeof(x), 4);
+            double y = 1.0f;
+            build.adr(x0, &y, sizeof(y), 8);
+        },
+        {
+            0x10ffffe0, 0x10ffff60
+        },
+        {
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f,
+            0x00, 0x00, 0x00, 0x00, // 4b padding to align to the requested 8b
+            0x00, 0x00, 0x80, 0x3f
         }));
     // clang-format on
 }
@@ -426,6 +447,8 @@ TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "FPMath")
 
     SINGLE_COMPARE(faddp(s29, s28), 0x7E30DB9D);
     SINGLE_COMPARE(faddp(d29, d28), 0x7E70DB9D);
+
+    SINGLE_COMPARE(faddp(q29, q29, q28), 0x6E3CD7BD);
 
     SINGLE_COMPARE(frinta(d1, d2), 0x1E664041);
     SINGLE_COMPARE(frintm(d1, d2), 0x1E654041);
@@ -743,6 +766,54 @@ TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "Nop")
         },
         {0xD503201F, 0xD503201F, 0xD503201F}
     ));
+}
+
+TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "FarDataReferences")
+{
+    // Note: offset is based on the distance from code to data
+    // This can cause an 8 byte increase between constants to appear as an extra page offset increase
+    struct TestCase
+    {
+        uint32_t padding;
+        std::vector<uint32_t> instructions;
+    } cases[] = {
+        // adr x0, #0xfffffffffff00010
+        // adr x1, #0xfffffffffff00008
+        {(1 << 20) - 24, {0x10800080, 0x10800021}},
+
+        // adr x0, #0xfffffffffff00004
+        // adrp x1, #0xfffffffffff00000 ; -256 pages
+        // add x1, x1, #4080
+        {(1 << 20) - 12, {0x10800020, 0x90fff801, 0x913fc021}},
+
+        // adrp x0, #0xfffffffffff00000 ; -256 pages
+        // add x0, x0, #4088
+        // adrp x1, #0xffffffffffeff000 ; -257 pages
+        // add x1, x1, #4080
+        {(1 << 20) - 8, {0x90fff800, 0x913fe000, 0xf0fff7e1, 0x913fc021}},
+
+        // adrp x0, #0xffffffffffeff000 ; -257 pages
+        // add x0, x0, #4088
+        // adrp x1, #0xffffffffffeff000 ; -257 pages
+        // add x1, x1, #4080
+        {(1 << 20) + 4, {0xf0fff7e0, 0x913fe000, 0xf0fff7e1, 0x913fc021}},
+    };
+
+    for (const TestCase& test : cases)
+    {
+        AssemblyBuilderA64 build(/* logger= */ nullptr, /* features= */ 0);
+
+        build.nop(test.padding);
+
+        build.adr(x0, 0.1);
+        build.adr(x1, 0.3);
+        CHECK(build.finalize());
+
+        REQUIRE(build.code.size() == test.padding / 4 + test.instructions.size());
+
+        for (size_t i = 0; i < test.instructions.size(); ++i)
+            CHECK(build.code[test.padding / 4 + i] == test.instructions[i]);
+    }
 }
 
 TEST_SUITE_END();
