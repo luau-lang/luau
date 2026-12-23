@@ -34,6 +34,7 @@ LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
 LUAU_FASTFLAG(LuauCompileConstantModelIife)
 LUAU_FASTFLAG(LuauCompileTableFoldConditionLocals)
+LUAU_FASTFLAG(LuauCompileDebugLineFix)
 
 using namespace Luau;
 
@@ -3857,6 +3858,153 @@ a
 7: LOADN R2 4
 7: SETTABLEKS R2 R1 K4 ['d']
 8: RETURN R0 0
+)");
+}
+
+TEST_CASE("DebugLineInfoCompareJump")
+{
+    ScopedFastFlag sff{FFlag::LuauCompileDebugLineFix, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines);
+    Luau::compileOrThrow(bcb, R"(
+return function(s)
+    return s == "a" and 0
+        or s == "b" and 0.5
+        or 1
+end
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+3: JUMPXEQKS R0 K0 L0 NOT ['a']
+3: LOADN R1 0
+3: RETURN R1 1
+4: L0: JUMPXEQKS R0 K1 L1 NOT ['b']
+4: LOADK R1 K2 [0.5]
+4: RETURN R1 1
+5: L1: LOADN R1 1
+5: RETURN R1 1
+)");
+}
+
+TEST_CASE("DebugLineInfoConditionChain")
+{
+    ScopedFastFlag sff{FFlag::LuauCompileDebugLineFix, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines);
+    Luau::compileOrThrow(bcb, R"(
+return function(flag, a, b, fallback)
+    if
+        flag
+        and a < b
+    then
+        return flag
+            or a < b
+            or fallback
+    end
+    return 0
+end
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+4: JUMPIFNOT R0 L1
+5: JUMPIFNOTLT R1 R2 L1
+7: MOVE R4 R0
+7: JUMPIF R4 L0
+8: LOADB R4 1
+8: JUMPIFLT R1 R2 L0
+9: MOVE R4 R3
+9: L0: RETURN R4 1
+11: L1: LOADN R4 0
+11: RETURN R4 1
+)");
+}
+
+TEST_CASE("DebugLineInfoGetTable")
+{
+    ScopedFastFlag sff{FFlag::LuauCompileDebugLineFix, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines);
+    Luau::compileOrThrow(bcb, R"(
+return function(t, k)
+    return t[
+        k
+    ]
+end
+)");
+
+    CHECK_EQ("\n" + bcb.dumpFunction(0), R"(
+4: GETTABLE R2 R0 R1
+4: RETURN R2 1
+)");
+}
+
+TEST_CASE("DebugLineInfoInlinedCall")
+{
+    ScopedFastFlag sff{FFlag::LuauCompileDebugLineFix, true};
+
+    Luau::BytecodeBuilder bcb;
+    bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines);
+
+    Luau::CompileOptions opts;
+    opts.optimizationLevel = 2;
+    Luau::compileOrThrow(
+        bcb,
+        R"(
+local function inlined()
+    return nil
+end
+local function add1(x) return x + inlined() end
+local function unm1() return -inlined() end
+local function concat1(x) return x .. inlined() end
+local function or1(x) return inlined() or x end
+local function for1() for i = 1, inlined() do print(i) end end
+local function interp1() return `{inlined()}!` end
+return add1, unm1, concat1, or1, for1, interp1
+)",
+        opts
+    );
+
+    CHECK_EQ("\n" + bcb.dumpFunction(1), R"(
+3: LOADNIL R2
+5: ADD R1 R0 R2
+5: RETURN R1 1
+)");
+    CHECK_EQ("\n" + bcb.dumpFunction(2), R"(
+3: LOADNIL R1
+6: MINUS R0 R1
+6: RETURN R0 1
+)");
+    CHECK_EQ("\n" + bcb.dumpFunction(3), R"(
+7: MOVE R2 R0
+3: LOADNIL R3
+7: CONCAT R1 R2 R3
+7: RETURN R1 1
+)");
+    CHECK_EQ("\n" + bcb.dumpFunction(4), R"(
+3: LOADNIL R2
+8: OR R1 R2 R0
+8: RETURN R1 1
+)");
+    CHECK_EQ("\n" + bcb.dumpFunction(5), R"(
+9: LOADN R2 1
+3: LOADNIL R0
+9: LOADN R1 1
+9: FORNPREP R0 L1
+9: L0: GETIMPORT R3 1 [print]
+9: MOVE R4 R2
+9: CALLFB R3 1 0 [0]
+9: FORNLOOP R0 L0
+9: L1: RETURN R0 0
+)");
+    CHECK_EQ("\n" + bcb.dumpFunction(6), R"(
+10: LOADK R0 K0 ['%*!']
+3: LOADNIL R2
+10: NAMECALL R0 R0 K1 ['format']
+10: CALL R0 2 1
+10: RETURN R0 1
 )");
 }
 
