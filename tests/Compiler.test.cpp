@@ -34,6 +34,7 @@ LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
 LUAU_FASTFLAG(LuauCompileConstantModelIife)
 LUAU_FASTFLAG(LuauCompileTableFoldConditionLocals)
+LUAU_FASTFLAG(LuauCompileNoFoldExportedTables)
 
 using namespace Luau;
 
@@ -14321,6 +14322,25 @@ GETTABLEKS R0 R0 K0 ['x']
 RETURN R0 1
 )"
     );
+}
+
+TEST_CASE("FoldConstTablePropsExport")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}, {FFlag::LuauCompileNoFoldExportedTables, true}};
+
+    // the export table is frozen, but other modules can still mutate the exported table itself
+    for (const char* keyword : {"const", "local"})
+    {
+        CHECK_EQ(
+            "\n" + compileFunction(("export " + std::string(keyword) + " t = { x = 1 }\nexport function get() return t.x end").c_str(), 0),
+            R"(
+GETUPVAL R0 U0
+GETTABLEKS R0 R0 K0 ['t']
+GETTABLEKS R0 R0 K1 ['x']
+RETURN R0 1
+)"
+        );
+    }
 }
 
 TEST_CASE("TableFastcall")
