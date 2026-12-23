@@ -3551,6 +3551,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
     case IrCmd::FALLBACK_NEWCLASS:
         LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
         state.invalidate(OP_B(inst));
+        state.invalidateHeapTableData();
         break;
     case IrCmd::FALLBACK_NEWCLASSMEMBER:
     case IrCmd::FALLBACK_SETPRIVATEFIELD:

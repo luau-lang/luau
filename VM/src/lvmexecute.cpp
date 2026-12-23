@@ -3800,10 +3800,10 @@ reentry:
                 TValue* kv = VM_KV(aux);
 
                 VM_PROTECT_PC();
-                setobj2s(L, ra, kv);
 
-                LuauClass* newcls = classvalue(ra);
-                newcls->isopen = (LUAU_INSN_C(insn) & 0x1u) != 0; // bottom bit of C is the isopen flag
+                // Only a template, every evaluation creates a new class
+                const LuauClass* shape = classvalue(kv);
+                LuauClass* newcls = NULL;
 
                 if (super != 0xff)
                 {
@@ -3812,9 +3812,33 @@ reentry:
                     if (LUAU_UNLIKELY(!ttisclass(rb)))
                         luaG_typeerror(L, rb, "extend");
 
-                    LuauClass* inherited = luaR_inheritclass(L, newcls, classvalue(rb));
-                    setclassvalue(L, ra, inherited);
+                    newcls = luaR_inheritclass(L, shape, classvalue(rb));
                 }
+                else
+                {
+                    ScopedDisableGC disablegc{L->global};
+
+                    uint32_t numnames = luaR_offsettomemberlength(shape);
+                    TString** offsettomember = luaM_newarray(L, numnames, TString*, L->activememcat);
+                    memcpy(offsettomember, shape->offsettomember, numnames * sizeof(TString*));
+
+                    newcls = luaR_newclass(
+                        L,
+                        shape->name,
+                        shape->memberstooffset,
+                        offsettomember,
+                        shape->numberofinstancemembers,
+                        luaR_numstaticmembers(shape),
+                        uint8_t(shape->numberofprivatefields),
+                        shape->numberofprivatestaticmembers,
+                        cl->env
+                    );
+                }
+
+                newcls->isopen = (LUAU_INSN_C(insn) & 0x1u) != 0; // bottom bit of C is the isopen flag
+
+                setclassvalue(L, ra, newcls);
+                VM_PROTECT(luaC_checkGC(L));
 
                 VM_NEXT();
             }

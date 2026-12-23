@@ -466,7 +466,7 @@ enum LuauOpcode
 
     // The following instructions appear only in experimental bytecode versions and are subject to change
 
-    // NEWCLASS: reify a class object
+    // NEWCLASS: create a new class object from an unreified one
     // A: target register of class
     // B: source register of superclass, or 0xFF if no superclass
     // C: bottom bit is 1 if the class is open, else 0; upper 7 bits are reserved

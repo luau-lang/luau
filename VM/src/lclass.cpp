@@ -45,9 +45,9 @@ LuauClass* luaR_newblankclass(lua_State* L, TString* name, bool isopen)
 }
 
 /*
- * We rewrite both the `__call` metamethod and the `__init` method because in the inheritance scenario, a LuauClass is cloned from the original and
- * flattened out. This flattened-out LuauClass's constructors need to have their closures updated. Otherwise they point at the old un-flattened
- * LuauClass.
+ * We rewrite both the `__call` metamethod and the `__init` method because evaluating a class declaration always creates a new LuauClass from the one
+ * in the constant table, flattening it out if it inherits. The new LuauClass's constructors need to have their closures updated. Otherwise they point
+ * at the old LuauClass.
  */
 static void luaR_setupconstructor(lua_State* L, LuauClass* classobject, LuaTable* env)
 {
