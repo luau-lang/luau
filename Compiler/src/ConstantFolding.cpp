@@ -12,6 +12,7 @@
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAGVARIABLE(LuauCompileConstantRecordFix)
 LUAU_FASTFLAGVARIABLE(LuauCompileTableFoldConditionLocals)
+LUAU_FASTFLAGVARIABLE(LuauCompileNoFoldExportedTables)
 
 namespace Luau
 {
@@ -733,6 +734,13 @@ struct TableMutationTracker : AstVisitor
         // Aliasing a table reference marks the source as escaped
         for (size_t i = 0; i < node->values.size && i < node->vars.size; ++i)
             markEscaped(node->values.data[i]);
+
+        // Exported tables can be mutated by other modules
+        if (FFlag::LuauCompileNoFoldExportedTables && node->isExported)
+        {
+            for (AstLocal* local : node->vars)
+                escaped.insert(local);
+        }
 
         return true;
     }
