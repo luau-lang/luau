@@ -57,32 +57,6 @@ struct TempBuffer
     }
 };
 
-struct ScopedDisableGC
-{
-public:
-    ScopedDisableGC(global_State* global) noexcept
-        : global{global}
-    {
-        originalGcDisabled = global->gcdisabled;
-        global->gcdisabled = 1;
-    }
-
-    ScopedDisableGC(const ScopedDisableGC&) = delete;
-    ScopedDisableGC(ScopedDisableGC&&) = delete;
-
-    ScopedDisableGC& operator=(const ScopedDisableGC&) = delete;
-    ScopedDisableGC& operator=(ScopedDisableGC&&) = delete;
-
-    ~ScopedDisableGC() noexcept
-    {
-        global->gcdisabled = originalGcDisabled;
-    }
-
-private:
-    global_State* global = nullptr;
-    uint8_t originalGcDisabled = 0;
-};
-
 void luaV_getimport(lua_State* L, LuaTable* env, TValue* k, StkId res, uint32_t id, bool propagatenil)
 {
     int count = id >> 30;

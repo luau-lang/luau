@@ -1779,6 +1779,109 @@ expectpass("class assigned to the local it extends", function()
     assert(foo:add(1, 2) == 3)
 end)
 
+do -- Every evaluation of a class declaration creates a new class
+    local function make(n)
+        local class C
+            public x
+            private _y
+            function __init(self, x)
+                self.x = x
+                self._y = n
+            end
+            private function _sum(self) return self.x + self._y + n end
+            function sum(self) return self:_sum() end
+            function bump(self) n += 1 end
+            function read(self, other) return other._y end
+            function __eq(a, b) return n == 1 end
+            function __tostring(self) return `C{n}` end
+        end
+        return C
+    end
+
+    local A = make(1)
+    local a, a2 = A(10), A(20)
+    local B = make(2)
+    local b, b2 = B(10), B(20)
+
+    assert(A ~= B)
+    assert(class.classof(a) == A and class.classof(b) == B)
+    assert(class.isa(a, A) and not class.isa(a, B) and not class.isa(b, A))
+
+    assert(a:sum() == 12 and b:sum() == 14)
+    assert(tostring(a) == "C1" and tostring(b) == "C2")
+    assert(a == a2 and b ~= b2)
+
+    a:bump()
+    assert(a2:sum() == 23 and b:sum() == 14)
+
+    assert(a:read(a2) == 1)
+    assert(not pcall(a.read, a, b))
+end
+
+do -- Classes created by the same declaration keep their own default constructor, openness and children
+    local function make(n)
+        local open class P
+            public x
+            function get(self) return self.x + n end
+        end
+        return P
+    end
+
+    local P1, P2 = make(1), make(2)
+    assert((P1 { x = 1 }):get() == 2 and (P2 { x = 1 }):get() == 3)
+    assert(not pcall(P1.__init, P2 { x = 1 }, { x = 2 }))
+
+    local function extend(parent)
+        local class D extends parent
+            public y
+        end
+        return D
+    end
+
+    local D1, D2 = extend(P1), extend(P2)
+    local d1, d2 = D1 { x = 1, y = 2 }, D2 { x = 1, y = 2 }
+    assert(d1:get() == 2 and d2:get() == 3)
+    assert(class.isa(d1, P1) and not class.isa(d1, P2) and class.isa(d2, P2))
+end
+
+do -- A class declaration in a loop creates a class per iteration, and unused ones are collected
+    local seen = {}
+    local weak = setmetatable({}, { __mode = "k" })
+    for i = 1, 3 do
+        local class C
+            public x
+            function get(self) return i end
+        end
+        seen[i] = C { x = i }
+        weak[C] = true
+    end
+    for i = 1, 3 do
+        assert(seen[i]:get() == i)
+    end
+
+    collectgarbage()
+    local count = 0
+    for _ in weak do count += 1 end
+    assert(count == 3)
+
+    seen = nil
+    collectgarbage()
+    count = 0
+    for _ in weak do count += 1 end
+    assert(count <= 1) -- a stale register may keep the last class alive
+
+    -- creating classes has to drive the garbage collector on its own
+    local before = collectgarbage("count")
+    local last
+    for i = 1, 50000 do
+        local class Empty
+        end
+        last = Empty
+    end
+    assert(last)
+    assert(collectgarbage("count") - before < 5000)
+end
+
 -- `g` gets inlined into `Inner.n` (at -O2, or at any level since this module has @native functions); `_x` must still refer to `Outer`'s private field
 expectpass("inlined private field access keeps its defining class", function()
     local class Outer
