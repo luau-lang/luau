@@ -44,6 +44,7 @@ LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAGVARIABLE(LuauCompileRequireNoInline)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
 LUAU_FASTFLAG(LuauCompileNoOverflows)
+LUAU_FASTFLAGVARIABLE(LuauCompileDebugLineFix)
 
 namespace Luau
 {
@@ -1394,6 +1395,9 @@ struct Compiler
 
         inlineFrames.pop_back();
 
+        if (FFlag::LuauCompileDebugLineFix)
+            setDebugLine(expr);
+
         if (target != originalTarget)
         {
             for (size_t i = 0; i < targetCount; ++i)
@@ -2237,6 +2241,9 @@ struct Compiler
 
             size_t jumpLabel = bytecode.emitLabel();
 
+            if (FFlag::LuauCompileDebugLineFix)
+                setDebugLine(expr);
+
             bytecode.emitAD(opc, rl, 0);
             bytecode.emitAux(cid | flip);
 
@@ -2249,6 +2256,9 @@ struct Compiler
             uint8_t rr = compileExprAuto(right, rs);
 
             size_t jumpLabel = bytecode.emitLabel();
+
+            if (FFlag::LuauCompileDebugLineFix)
+                setDebugLine(expr);
 
             if (expr->op == AstExprBinary::CompareGt || expr->op == AstExprBinary::CompareGe)
             {
@@ -2333,6 +2343,9 @@ struct Compiler
     // if target is omitted, then the jump behavior is the same - skipJump or fallthrough depending on the truthiness of the expression
     void compileConditionValue(AstExpr* node, const uint8_t* target, std::vector<size_t>& skipJump, bool onlyTruth)
     {
+        if (FFlag::LuauCompileDebugLineFix)
+            setDebugLine(node);
+
         // Optimization: we don't need to compute constant values
         if (const Constant* cv = constants.find(node); cv && cv->type != Constant::Type_Unknown)
         {
@@ -3293,6 +3306,9 @@ struct Compiler
         {
             uint8_t rt = compileExprAuto(expr->expr, rs);
             uint8_t ri = compileExprAuto(expr->index, rs);
+
+            if (FFlag::LuauCompileDebugLineFix)
+                setDebugLine(expr->index);
 
             bytecode.emitABC(LOP_GETTABLE, target, rt, ri);
 
