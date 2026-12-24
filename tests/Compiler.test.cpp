@@ -14458,6 +14458,46 @@ TEST_CASE("ExportLocalBytecodeManyExports")
     CHECK_EQ(settableksCount, 33u);
 }
 
+TEST_CASE("ExportFunctionBytecodeOrder")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}, {FFlag::LuauOptimizeExportTable, true}};
+
+    // exported functions are stored in declaration order, so the same source always compiles to the same bytecode
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+export function a() end
+export local x = 5
+export function b() end
+export function c() end
+export function d() end
+export function e() end
+export function f() end
+)",
+                   6
+               ),
+        R"(
+DUPCLOSURE R0 K9 ['a']
+DUPCLOSURE R1 K10 ['b']
+DUPCLOSURE R2 K11 ['c']
+DUPCLOSURE R3 K12 ['d']
+DUPCLOSURE R4 K13 ['e']
+DUPCLOSURE R5 K14 ['f']
+DUPTABLE R6 8
+SETTABLEKS R0 R6 K0 ['a']
+SETTABLEKS R1 R6 K3 ['b']
+SETTABLEKS R2 R6 K4 ['c']
+SETTABLEKS R3 R6 K5 ['d']
+SETTABLEKS R4 R6 K6 ['e']
+SETTABLEKS R5 R6 K7 ['f']
+GETIMPORT R7 17 [table.freeze]
+MOVE R8 R6
+CALL R7 1 1
+RETURN R7 1
+)"
+    );
+}
+
 TEST_CASE("ExportSyntaxRegression")
 {
     ScopedFastFlag sffs[] = {{FFlag::LuauExportValueSyntax, true}};
