@@ -399,8 +399,12 @@ struct Compiler
 
             if (FFlag::LuauOptimizeExportTable)
             {
-                for (auto& funcLocal : exports.exportedFunctions)
+                // exportedFunctions is ordered by address, so walk the locals in declaration order to keep the bytecode deterministic
+                for (AstLocal* funcLocal : exports.exportedVariables)
                 {
+                    if (!exports.exportedFunctions.contains(funcLocal))
+                        continue;
+
                     int32_t cid = bytecode.addConstantString(sref(funcLocal->name));
                     if (cid < 0)
                         CompileError::raise(funcLocal->location, "Exceeded constant limit; simplify the code to compile");
