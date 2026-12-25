@@ -49,6 +49,7 @@ LUAU_FASTFLAGVARIABLE(LuauSaturateMissingPackWithSharedEmptyPack)
 LUAU_FASTFLAGVARIABLE(LuauEqualityConstraintBinds)
 LUAU_FASTFLAGVARIABLE(LuauAssignIndexHandlesUnions)
 LUAU_FASTFLAGVARIABLE(LuauInfiniteTypeFinderSaturatesArguments)
+LUAU_FASTFLAGVARIABLE(LuauInferOptionalFunctionStatement)
 
 namespace Luau
 {
@@ -2892,14 +2893,16 @@ bool ConstraintSolver::tryDispatch(const PushFunctionTypeConstraint& c, NotNull<
     // `FunctionCheckConstraint`, but that constraint currently does a few
     // different things.
 
-    auto expectedFn = get<FunctionType>(follow(c.expectedFunctionType));
+    TypeId expectedType =
+        FFlag::LuauInferOptionalFunctionStatement ? stripNil(builtinTypes, *arena, c.expectedFunctionType) : follow(c.expectedFunctionType);
+    auto expectedFn = get<FunctionType>(expectedType);
     auto fn = get<FunctionType>(follow(c.functionType));
 
     // If either the expected type or given type aren't functions, then bail.
     if (!expectedFn || !fn)
         return true;
 
-    if (auto instantiated = instantiate(builtinTypes, arena, NotNull{&limits}, constraint->scope, c.expectedFunctionType))
+    if (auto instantiated = instantiate(builtinTypes, arena, NotNull{&limits}, constraint->scope, expectedType))
     {
         expectedFn = get<FunctionType>(*instantiated);
         // If we had a function type before, we better have a function type after.

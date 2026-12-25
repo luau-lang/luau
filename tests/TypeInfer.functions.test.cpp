@@ -25,6 +25,7 @@ LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAG(LuauDoesCallErrorUnwrapsGroups)
 LUAU_FASTFLAG(LuauTraverseScopeToFunction)
+LUAU_FASTFLAG(LuauInferOptionalFunctionStatement)
 
 TEST_SUITE_BEGIN("TypeInferFunctions");
 
@@ -3865,6 +3866,21 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "pcall_example")
     )"));
 
     CHECK_EQ("string", toString(requireType("s")));
+}
+
+TEST_CASE_FIXTURE(Fixture, "bidirectional_function_statement_inference_with_optional_property")
+{
+    ScopedFastFlag _{FFlag::LuauInferOptionalFunctionStatement, true};
+
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        type Action = "Primary" | "Block"
+        local hooks: { use: ((Action) -> ())? } = {}
+        function hooks.use(action)
+            local _ = action
+        end
+    )"));
+
+    CHECK_EQ(toString(requireTypeAlias("Action")), toString(requireTypeAtPosition({4, 23})));
 }
 
 TEST_CASE_FIXTURE(ExternTypeFixture, "bidirectional_function_statement_inference_with_extern")
