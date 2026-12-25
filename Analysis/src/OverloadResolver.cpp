@@ -713,7 +713,7 @@ void OverloadResolver::maybeEmplaceError(
 
             if (reason->isPropertyModifierViolation)
             {
-                std::string reasonStr = explainPropertyModifierViolation(reason->subPath);
+                std::string reasonStr = explainPropertyModifierViolation(*reason);
                 errors->emplace_back(argLocation, moduleName, TypeMismatch{*wantedType, *givenType, std::move(reasonStr), context});
             }
             else

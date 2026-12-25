@@ -3688,7 +3688,7 @@ Reasonings TypeChecker2::explainReasonings_(TID subTy, TID superTy, Location loc
 
         if (reasoning.isPropertyModifierViolation)
         {
-            reason << explainPropertyModifierViolation(reasoning.subPath);
+            reason << explainPropertyModifierViolation(reasoning);
         }
         else
         {
