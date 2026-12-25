@@ -2179,6 +2179,45 @@ static std::optional<AutocompleteEntry> makeAnonymousAutofilled(
     return std::make_optional(std::move(entry));
 }
 
+static const TypeId* getExpectedTableType(const Module& module, const AstExprTable* table, const std::vector<AstNode*>& ancestry)
+{
+    const TypeId* expected = module.astExpectedTypes.find(table);
+    // The cursor can be on the table itself or on a partially typed key.
+    const size_t depth = ancestry.back() == table ? 1 : 2;
+    if (ancestry.size() <= depth + 1)
+        return expected;
+
+    // The parameter of table.freeze is generic, but an annotated local can supply the expected keys.
+    auto call = ancestry.rbegin()[depth]->as<AstExprCall>();
+    if (!call || !matchTableFreeze(*call) || call->args.data[0] != table)
+        return expected;
+
+    AstNode* parent = ancestry.rbegin()[depth + 1];
+    const AstLocal* local = nullptr;
+    if (auto decl = parent->as<AstStatLocal>())
+    {
+        for (size_t i = 0; i < decl->values.size && i < decl->vars.size; ++i)
+            if (decl->values.data[i] == call)
+                local = decl->vars.data[i];
+    }
+    else if (auto assign = parent->as<AstStatAssign>())
+    {
+        for (size_t i = 0; i < assign->values.size && i < assign->vars.size; ++i)
+        {
+            if (auto target = assign->vars.data[i]->as<AstExprLocal>(); target && assign->values.data[i] == call)
+                local = target->local;
+        }
+    }
+
+    if (local && local->annotation)
+    {
+        if (auto ty = module.astResolvedTypes.find(local->annotation))
+            return ty;
+    }
+
+    return expected;
+}
+
 AutocompleteResult autocomplete_(
     const ModulePtr& module,
     NotNull<BuiltinTypes> builtinTypes,
@@ -2373,7 +2412,7 @@ AutocompleteResult autocomplete_(
             // If item doesn't have a key, maybe the value is actually the key
             if (key ? key == node : node->is<AstExprGlobal>() && value == node)
             {
-                if (auto it = module->astExpectedTypes.find(exprTable))
+                if (auto it = getExpectedTableType(*module, exprTable, ancestry))
                 {
                     auto result = autocompleteProps(*module, typeArena, builtinTypes, *it, PropIndexType::Key, ancestry);
 
@@ -2419,7 +2458,7 @@ AutocompleteResult autocomplete_(
     {
         AutocompleteEntryMap result;
 
-        if (auto it = module->astExpectedTypes.find(exprTable))
+        if (auto it = getExpectedTableType(*module, exprTable, ancestry))
         {
             result = autocompleteProps(*module, typeArena, builtinTypes, *it, PropIndexType::Key, ancestry);
 
