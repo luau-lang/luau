@@ -950,6 +950,22 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "setmetatable_expected_type_is_pushed_into_ne
     CHECK_EQ("(DateTime) -> ()", toString(*expectedCallback));
 }
 
+TEST_CASE_FIXTURE(BuiltinsFixture, "setmetatable_rejects_protected_metatable")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        local t = setmetatable({}, { __metatable = "locked" })
+        setmetatable(t, {})
+        local unlocked = setmetatable({}, { __metatable = nil })
+        setmetatable(unlocked, {})
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("cannot change a protected metatable", toString(result.errors[0]));
+    CHECK_EQ(Location({2, 21}, {2, 22}), result.errors[0].location);
+}
+
 TEST_CASE_FIXTURE(BuiltinsFixture, "setmetatable_overrides_1")
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();

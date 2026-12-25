@@ -57,6 +57,7 @@ struct MagicSetMetatable final : MagicFunction
         WithPredicate<TypePackId>
     ) override;
     bool infer(const MagicFunctionCallContext& ctx) override;
+    bool typeCheck(const MagicFunctionTypeCheckContext& ctx) override;
 };
 
 struct MagicAssert final : MagicFunction
@@ -1470,6 +1471,25 @@ std::optional<WithPredicate<TypePackId>> MagicSetMetatable::handleOldSolver(
 
 bool MagicSetMetatable::infer(const MagicFunctionCallContext&)
 {
+    return false;
+}
+
+bool MagicSetMetatable::typeCheck(const MagicFunctionTypeCheckContext& ctx)
+{
+    // Direct calls construct the result without reducing the setmetatable type function.
+    if (!matchSetMetatable(*ctx.callSite))
+        return false;
+
+    std::optional<TypeId> target = first(ctx.arguments);
+    if (!target || !get<MetatableType>(follow(*target)))
+        return false;
+
+    Location location = ctx.callSite->args.data[0]->location;
+    ErrorVec errors;
+    auto protection = findMetatableEntry(ctx.builtinTypes, errors, *target, "__metatable", location);
+    if (protection && !isOptional(*protection))
+        ctx.typechecker->reportError(GenericError{"cannot change a protected metatable"}, location);
+
     return false;
 }
 
