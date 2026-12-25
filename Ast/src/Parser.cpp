@@ -530,12 +530,12 @@ AstStat* Parser::parseStat()
             }
         }
         // TODO: remove with LuauExportValueSyntax
-        else if (FFlag::DebugLuauUserDefinedClasses && AstName(lexer.current().name) == "class")
+        else if (FFlag::DebugLuauUserDefinedClasses && lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "class")
         {
             nextLexeme();
             return parseClassStat(start, AstStatClass::DeclModifier::Export, /* open */ false);
         }
-        else if (FFlag::DebugLuauUserDefinedClasses && AstName(lexer.current().name) == "open")
+        else if (FFlag::DebugLuauUserDefinedClasses && lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "open")
         {
             nextLexeme(); // consume `open`
 

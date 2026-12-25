@@ -3433,6 +3433,16 @@ end
     CHECK(superLocal->local != cls->localName);
 }
 
+TEST_CASE_FIXTURE(Fixture, "export_followed_by_unicode_with_classes")
+{
+    ScopedFastFlag classes{FFlag::DebugLuauUserDefinedClasses, true};
+    ScopedFastFlag evs{FFlag::LuauExportValueSyntax, false};
+
+    ParseResult result = tryParse("export \xe2\x82\xac");
+    REQUIRE(!result.errors.empty());
+    CHECK_EQ("Incomplete statement: expected assignment or a function call", result.errors.front().getMessage());
+}
+
 TEST_CASE_FIXTURE(Fixture, "class_exported_open")
 {
     ScopedFastFlag _{FFlag::DebugLuauUserDefinedClasses, true};
