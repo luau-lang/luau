@@ -2845,6 +2845,31 @@ local t = {
     CHECK_EQ(ac.context, AutocompleteContext::Property);
 }
 
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "suggest_table_keys_inside_table_freeze")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    check(R"(
+        local t: { read field: number, read other: number } = { field = 1, other = 2 }
+        t = table.freeze({ other = 3, fie@1 })
+        local unused, u: { read field: number, read other: number } = 1, table.freeze({ @2 })
+        local table = { freeze = function(t: { unrelated: number }) return { field = 1, other = 2 } end }
+        t = table.freeze({ @3 })
+    )");
+
+    auto partial = autocomplete('1');
+    CHECK(partial.entryMap.count("field"));
+    CHECK_FALSE(partial.entryMap.count("other"));
+
+    auto empty = autocomplete('2');
+    CHECK(empty.entryMap.count("field"));
+    CHECK(empty.entryMap.count("other"));
+
+    auto shadowed = autocomplete('3');
+    CHECK(shadowed.entryMap.count("unrelated"));
+    CHECK_FALSE(shadowed.entryMap.count("field"));
+}
+
 TEST_CASE_FIXTURE(ACFixture, "suggest_table_keys_no_initial_character")
 {
     check(R"(
