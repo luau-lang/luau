@@ -4230,6 +4230,25 @@ TEST_CASE_FIXTURE(Fixture, "read_only_property_with_type_mismatch_reports_both_e
     CHECK(msg.find("`woof` is a read-only property in the latter type, but the former type requires a read-write property") != std::string::npos);
 }
 
+TEST_CASE_FIXTURE(Fixture, "opposite_property_access_modifiers_are_incompatible")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        local function takeWrite(t: { write x: number }) end
+        local function f(r: { read x: unknown }, w: { write x: number })
+            takeWrite(r)
+            r = w
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    const std::string call = toString(result.errors[0]);
+    const std::string assignment = toString(result.errors[1]);
+    CHECK(call.find("`x` is a read-only property in the latter type, but the former type requires a write-only property") != std::string::npos);
+    CHECK(assignment.find("`x` is a write-only property in the latter type, but the former type requires a read-only property") != std::string::npos);
+}
+
 TEST_CASE_FIXTURE(Fixture, "read_only_property_subtype_mismatch_error_message")
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();

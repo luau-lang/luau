@@ -42,7 +42,7 @@ struct SubtypingReasoning
     SubtypingVariance variance = SubtypingVariance::Covariant;
     // Set when the failure is due to a property or indexer modifier mismatch
     // (e.g. the subtype member is read-only but the supertype member requires
-    // read-write). In this case the leaf types at the path ends are the same,
+    // read-write). In this case the leaf types at the path ends can be the same,
     // so a plain "X is not a subtype of X" message would be misleading.
     bool isPropertyModifierViolation = false;
 
@@ -57,10 +57,10 @@ struct SubtypingReasoningHash
 using SubtypingReasonings = DenseHashSet<SubtypingReasoning, SubtypingReasoningHash>;
 inline const SubtypingReasoning kEmptyReasoning = SubtypingReasoning{TypePath::kEmpty, TypePath::kEmpty, SubtypingVariance::Invalid};
 
-// The leaf types at the end of the paths are the same type, so a
+// The leaf types at the end of the paths can be the same type, so a
 // plain "X is not a subtype of X" message would be misleading.
 // Instead, explain that the mismatch is about the access modifier.
-std::string explainPropertyModifierViolation(const Path& subPath);
+std::string explainPropertyModifierViolation(const SubtypingReasoning& reasoning);
 
 /*
  * When we encounter a generic pack over the course of a subtyping test, we need

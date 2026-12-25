@@ -367,12 +367,12 @@ SubtypingResult& SubtypingResult::withPropertyModifierViolation()
     return *this;
 }
 
-std::string explainPropertyModifierViolation(const Path& subPath)
+std::string explainPropertyModifierViolation(const SubtypingReasoning& reasoning)
 {
     std::string propName = "a property";
     bool isReadOnly = true;
     bool renderedIndexerMismatch = false;
-    std::optional<TypePath::Component> last = subPath.last();
+    std::optional<TypePath::Component> last = reasoning.subPath.last();
 
     const TypePath::Property* property = last ? get_if<TypePath::Property>(&*last) : nullptr;
     const TypePath::TypeField* typeField = last ? get_if<TypePath::TypeField>(&*last) : nullptr;
@@ -395,10 +395,14 @@ std::string explainPropertyModifierViolation(const Path& subPath)
             isReadOnly = property->isRead;
         }
 
-        if (isReadOnly)
-            reason = propName + " is a read-only property in the latter type, but the former type requires a read-write property";
-        else
-            reason = propName + " is a write-only property in the latter type, but the former type requires a read-write property";
+        const auto superLast = reasoning.superPath.last();
+        const auto* superProperty = superLast ? get_if<TypePath::Property>(&*superLast) : nullptr;
+        const char* required = "read-write";
+        if (superProperty && superProperty->isRead != isReadOnly)
+            required = superProperty->isRead ? "read-only" : "write-only";
+
+        reason = propName + (isReadOnly ? " is a read-only" : " is a write-only") + " property in the latter type, but the former type requires a " +
+                 required + " property";
     }
 
     return reason;
@@ -3408,12 +3412,14 @@ SubtypingResult Subtyping::isCovariantWith(
         if (superProp.writeTy.has_value() && subProp.writeTy.has_value())
             res.andAlso(isContravariantWith(env, *subProp.writeTy, *superProp.writeTy, scope).withBothComponent(TypePath::Property::write(name)));
 
-        if (superProp.isReadWrite())
+        if ((superProp.readTy && !subProp.readTy) || (superProp.writeTy && !subProp.writeTy))
         {
-            if (subProp.isReadOnly())
-                res.andAlso(SubtypingResult{false}.withBothComponent(TypePath::Property::read(name)).withPropertyModifierViolation());
-            else if (subProp.isWriteOnly())
-                res.andAlso(SubtypingResult{false}.withBothComponent(TypePath::Property::write(name)).withPropertyModifierViolation());
+            // Follow an existing access on each side so both paths can be traversed when reporting the error.
+            const bool read = subProp.isReadOnly();
+            res.andAlso(SubtypingResult{false}
+                            .withSubComponent(TypePath::Property{name, read})
+                            .withSuperComponent(TypePath::Property{name, superProp.isReadWrite() ? read : !read})
+                            .withPropertyModifierViolation());
         }
     }
 
