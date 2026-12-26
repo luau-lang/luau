@@ -49,6 +49,30 @@ struct Unifier2Fixture
 
 TEST_SUITE_BEGIN("Unifier2");
 
+TEST_CASE_FIXTURE(Unifier2Fixture, "a free type already in a union does not constrain the other members")
+{
+    auto [a, freeA] = freshType();
+    auto [b, freeB] = freshType();
+    TypeId either = arena.addType(UnionType{{a, b}});
+
+    CHECK(UnifyResult::Ok == u2.unify(b, either));
+    CHECK(freeA->lowerBound == builtinTypes.neverType);
+    CHECK(freeB->lowerBound == builtinTypes.neverType);
+    CHECK(freeB->upperBound == builtinTypes.unknownType);
+}
+
+TEST_CASE_FIXTURE(Unifier2Fixture, "a free type outside a union still constrains its free members")
+{
+    auto [a, freeA] = freshType();
+    auto [b, freeB] = freshType();
+    TypeId c = freshType().first;
+    TypeId either = arena.addType(UnionType{{a, b}});
+
+    CHECK(UnifyResult::Ok == u2.unify(c, either));
+    CHECK(freeA->lowerBound == c);
+    CHECK(freeB->lowerBound == c);
+}
+
 TEST_CASE_FIXTURE(Unifier2Fixture, "T <: number")
 {
     auto [left, freeLeft] = freshType();

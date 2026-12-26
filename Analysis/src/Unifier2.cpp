@@ -359,6 +359,14 @@ UnifyResult Unifier2::unifyFreeWithType(TypeId subTy, TypeId superTy)
 
     if (const UnionType* superUnion = get<UnionType>(superTy))
     {
+        // As in unify_(TypeId, const UnionType*), T <: T | U imposes no constraints.
+        // Propagating T into every other member needlessly grows their lower bounds.
+        for (TypeId option : superUnion->options)
+        {
+            if (subTy == option)
+                return UnifyResult::Ok;
+        }
+
         propagateToFreeMembers(superUnion->options);
         return doDefault();
     }
