@@ -9,6 +9,8 @@
 #include <string.h>
 #include <stdint.h>
 
+LUAU_FASTFLAGVARIABLE(LuauEscapeInterpCharsOnlyInInterpStrings)
+
 namespace Luau
 {
 
@@ -245,6 +247,8 @@ std::string escape(std::string_view s, bool escapeForInterpString)
     {
         if (c >= ' ' && c != '\\' && c != '\'' && c != '\"' && c != '`' && c != '{')
             r += c;
+        else if (FFlag::LuauEscapeInterpCharsOnlyInInterpStrings && !escapeForInterpString && (c == '`' || c == '{'))
+            r += c; // only special inside an interpolated string
         else
         {
             r += '\\';

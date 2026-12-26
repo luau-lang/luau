@@ -1,9 +1,12 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "Luau/StringUtils.h"
 
+#include "ScopedFlags.h"
 #include "doctest.h"
 
 #include <iostream>
+
+LUAU_FASTFLAG(LuauEscapeInterpCharsOnlyInInterpStrings)
 
 namespace
 {
@@ -122,6 +125,26 @@ TEST_CASE("EditDistanceSupportsUnicode")
 
     // UTF-8 extreme characters
     CHECK_EQ(Luau::editDistance("A block", "R̴̨̢̟̚ŏ̶̳̳͚́ͅb̶̡̻̞̐̿ͅl̸̼͝ợ̷̜͓̒̏͜͝ẍ̴̝̦̟̰́̒́̌ block"), 85);
+}
+
+TEST_CASE("EscapeKeepsBraceAndBacktickOutsideInterpStrings")
+{
+    ScopedFastFlag sff{FFlag::LuauEscapeInterpCharsOnlyInInterpStrings, true};
+
+    CHECK_EQ(Luau::escape("{"), "{");
+    CHECK_EQ(Luau::escape("`"), "`");
+    CHECK_EQ(Luau::escape("a{b}`c`"), "a{b}`c`");
+
+    // Everything else is still escaped
+    CHECK_EQ(Luau::escape("{\n\t\"'\\\1`"), R"({\n\t\"\'\\\001`)");
+}
+
+TEST_CASE("EscapeForInterpStringEscapesBraceAndBacktick")
+{
+    ScopedFastFlag sff{FFlag::LuauEscapeInterpCharsOnlyInInterpStrings, true};
+
+    CHECK_EQ(Luau::escape("a{b}`c`", /* escapeForInterpString */ true), R"(a\{b}\`c\`)");
+    CHECK_EQ(Luau::escape("{\n\"`", /* escapeForInterpString */ true), R"(\{\n\"\`)");
 }
 
 TEST_SUITE_END();

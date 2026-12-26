@@ -30,6 +30,7 @@ LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(LuauEscapeInterpCharsOnlyInInterpStrings)
 
 static constexpr std::array<std::string_view, 13> kStatementStartingKeywords =
     {"while", "if", "local", "repeat", "function", "do", "for", "return", "break", "continue", "type", "export", "const"};
@@ -801,7 +802,8 @@ static void autocompleteStringSingleton(TypeId ty, bool addQuotes, AstNode* node
         if (addQuotes)
             return "\"" + escape(key) + "\"";
 
-        return escape(key);
+        // The key may be going into an existing string literal, and that literal may be a backtick string
+        return escape(key, /* escapeForInterpString = */ FFlag::LuauEscapeInterpCharsOnlyInInterpStrings);
     };
 
     ty = follow(ty);

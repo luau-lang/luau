@@ -14,6 +14,7 @@ LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
+LUAU_FASTFLAG(LuauEscapeInterpCharsOnlyInInterpStrings)
 
 using namespace Luau;
 
@@ -885,6 +886,20 @@ TEST_CASE("escaped_strings_raw")
 {
     const std::string code = R"( local x = [=[\v<((do|load)file|require)\s*\(?['"]\zs[^'"]+\ze['"]]=] )";
     CHECK_EQ(code, prettyPrint(code).code);
+}
+
+TEST_CASE("escaped_strings_brace_and_backtick_without_cst")
+{
+    ScopedFastFlag sff{FFlag::LuauEscapeInterpCharsOnlyInInterpStrings, true};
+
+    // Only the interpolated string needs '{' and '`' escaped
+    const std::string code = R"(local a, b = '{x}`y`', `\{x} {y} \`z\``)";
+    Allocator allocator;
+    AstNameTable names(allocator);
+    ParseResult result = Parser::parse(code.c_str(), code.size(), names, allocator, ParseOptions{});
+    REQUIRE(result.errors.empty());
+
+    CHECK_EQ(code, prettyPrint(*result.root));
 }
 
 TEST_CASE("position_correctly_updated_when_writing_multiline_string")

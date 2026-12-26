@@ -13,6 +13,7 @@ using namespace Luau;
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_DYNAMIC_FASTINT(LuauTypeFunctionSerdeIterationLimit)
 LUAU_FASTFLAG(LuauEZAddBuiltins)
+LUAU_FASTFLAG(LuauEscapeInterpCharsOnlyInInterpStrings)
 
 TEST_SUITE_BEGIN("UserDefinedTypeFunctionTests");
 
@@ -347,6 +348,22 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_strsingleton_methods_work")
     )");
 
     LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_strsingleton_with_brace_is_not_escaped")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+    ScopedFastFlag sff{FFlag::LuauEscapeInterpCharsOnlyInInterpStrings, true};
+
+    CheckResult result = check(R"(
+        type function getbrace()
+            return types.singleton("{")
+        end
+        local x: getbrace<> = "}"
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ(R"(Expected this to be '"{"', but got '"}"')", toString(result.errors[0]));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_union_serialization_works")

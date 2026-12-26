@@ -8,6 +8,7 @@
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauEscapeInterpCharsOnlyInInterpStrings)
 
 TEST_SUITE_BEGIN("TypeSingletons");
 
@@ -87,6 +88,18 @@ TEST_CASE_FIXTURE(Fixture, "string_singletons_escape_chars")
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
     CHECK_EQ(R"(Expected this to be '"\n"', but got '"\000\r"')", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(Fixture, "string_singletons_do_not_escape_brace_or_backtick")
+{
+    ScopedFastFlag sff{FFlag::LuauEscapeInterpCharsOnlyInInterpStrings, true};
+
+    CheckResult result = check(R"(
+        local a: "{x}" = "`y`"
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ(R"(Expected this to be '"{x}"', but got '"`y`"')", toString(result.errors[0]));
 }
 
 TEST_CASE_FIXTURE(Fixture, "bool_singleton_subtype")

@@ -27,6 +27,7 @@ LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
+LUAU_FASTFLAG(LuauEscapeInterpCharsOnlyInInterpStrings)
 
 using namespace Luau;
 
@@ -3554,6 +3555,35 @@ TEST_CASE_FIXTURE(ACFixture, "autocomplete_string_singleton_escape")
     CHECK(ac.entryMap.count("nice\\t\\\"dog\\\""));
 }
 
+TEST_CASE_FIXTURE(ACFixture, "autocomplete_string_singleton_escape_brace_and_backtick")
+{
+    ScopedFastFlag sff{FFlag::LuauEscapeInterpCharsOnlyInInterpStrings, true};
+
+    check(R"(
+        type tag = "{cat}" | "`dog`"
+        local function f(x: tag) end
+        f(@1)
+        f("@2")
+        f(`@3`)
+    )");
+
+    auto ac = autocomplete('1');
+
+    CHECK(ac.entryMap.count(R"("{cat}")"));
+    CHECK(ac.entryMap.count(R"("`dog`")"));
+
+    // Inside an existing string the key has to stay valid in a backtick string too
+    ac = autocomplete('2');
+
+    CHECK(ac.entryMap.count(R"(\{cat})"));
+    CHECK(ac.entryMap.count(R"(\`dog\`)"));
+
+    ac = autocomplete('3');
+
+    CHECK(ac.entryMap.count(R"(\{cat})"));
+    CHECK(ac.entryMap.count(R"(\`dog\`)"));
+}
+
 TEST_CASE_FIXTURE(ACFixture, "function_in_assignment_has_parentheses_2")
 {
     check(R"(
@@ -4030,6 +4060,28 @@ TEST_CASE_FIXTURE(ACBuiltinsFixture, "require_by_string")
     checkEntries(acResult.entryMap, {{"..", "../.."}, {"Folder", "../Folder"}, {"ParentDependency", "../ParentDependency"}});
     acResult = autocomplete("MainModule/Folder/Requirer", Position{9, 36});
     checkEntries(acResult.entryMap, {{"..", "../.."}, {"Folder", "../Folder"}, {"ParentDependency", "../ParentDependency"}});
+}
+
+TEST_CASE_FIXTURE(ACBuiltinsFixture, "require_by_string_escapes_brace_and_backtick")
+{
+    ScopedFastFlag sff{FFlag::LuauEscapeInterpCharsOnlyInInterpStrings, true};
+
+    fileResolver.source["MainModule"] = R"(
+        local info = "MainModule serves as the root directory"
+    )";
+
+    fileResolver.source["MainModule/Requirer"] = R"(
+        local res = require("./")
+    )";
+
+    fileResolver.source["MainModule/{brace}`tick`"] = R"(
+        return {"result"}
+    )";
+
+    // The path has to stay valid if the string being completed is a backtick string
+    AutocompleteResult acResult = autocomplete("MainModule/Requirer", Position{1, 31});
+    REQUIRE(acResult.entryMap.count("{brace}`tick`"));
+    CHECK(acResult.entryMap.at("{brace}`tick`").insertText == R"(./\{brace}\`tick\`)");
 }
 
 TEST_CASE_FIXTURE(ACFixture, "autocomplete_response_perf1" * doctest::timeout(LUAU_TIMEOUT))
