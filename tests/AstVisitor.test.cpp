@@ -8,6 +8,7 @@
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
+LUAU_FASTFLAG(LuauVisitMethodCallTypeArguments)
 
 using namespace Luau;
 
@@ -200,6 +201,27 @@ TEST_CASE_FIXTURE(Fixture, "TryCatchVisitsTryBodyThenCatchBody")
     CHECK(v[8]->is<AstExprCall>());
     CHECK(v[9]->as<AstExprGlobal>()->name == "g");
     CHECK(v[10]->is<AstExprLocal>());
+}
+
+TEST_CASE_FIXTURE(Fixture, "MethodCallTypeArgumentsVisit")
+{
+    ScopedFastFlag sff{FFlag::LuauVisitMethodCallTypeArguments, true};
+
+    AstStatBlock* block = parse(R"(
+        t:f<<A, B>>(1)
+    )");
+
+    AstTypeVisitorTrackingWiths v;
+    block->visit(&v);
+
+    CHECK(v[0]->is<AstStatBlock>());
+    CHECK(v[1]->is<AstStatExpr>());
+    CHECK(v[2]->is<AstExprCall>());
+    CHECK(v[3]->is<AstExprIndexName>());
+    CHECK(v[4]->is<AstExprGlobal>());
+    CHECK(v[5]->is<AstTypeReference>());
+    CHECK(v[6]->is<AstTypeReference>());
+    CHECK(v[7]->is<AstExprConstantNumber>());
 }
 
 TEST_SUITE_END();
