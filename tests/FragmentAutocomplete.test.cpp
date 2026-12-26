@@ -33,6 +33,7 @@ LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 LUAU_FASTFLAG(LuauAutocompleteTypesGlobals)
+LUAU_FASTFLAG(LuauVisitMethodCallTypeArguments)
 
 static std::optional<AutocompleteEntryMap> nullCallback(std::string tag, std::optional<const ExternType*> ptr, std::optional<std::string> contents)
 {
@@ -7295,6 +7296,45 @@ end
             REQUIRE(fragment.result);
             LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "local");
             LUAU_CHECK_HAS_NO_KEY(fragment.result->acResults.entryMap, "const");
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(FragmentAutocompleteBuiltinsFixture, "method_call_with_explicit_type_arguments_suggests_matching_argument")
+{
+    ScopedFastFlag sff{FFlag::LuauVisitMethodCallTypeArguments, true};
+
+    const std::string source = R"(
+local Module = {}
+function Module:echo<T>(value: T): T
+    return value
+end
+
+local text = "hello"
+local count = 42
+)";
+    const std::string updated = R"(
+local Module = {}
+function Module:echo<T>(value: T): T
+    return value
+end
+
+local text = "hello"
+local count = 42
+Module:echo<<string>>(@1)
+)";
+
+    autocompleteFragmentInNewSolver(
+        source,
+        updated,
+        '1',
+        [](FragmentAutocompleteStatusResult& fragment)
+        {
+            REQUIRE(fragment.result);
+            REQUIRE(fragment.result->acResults.entryMap.count("text") == 1);
+            REQUIRE(fragment.result->acResults.entryMap.count("count") == 1);
+            CHECK(fragment.result->acResults.entryMap["text"].typeCorrect == TypeCorrectKind::Correct);
+            CHECK(fragment.result->acResults.entryMap["count"].typeCorrect == TypeCorrectKind::None);
         }
     );
 }

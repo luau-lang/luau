@@ -11,6 +11,7 @@ LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(LuauDoesCallErrorUnwrapsGroups)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(LuauVisitMethodCallTypeArguments)
 
 using namespace Luau;
 
@@ -385,6 +386,21 @@ return bar()
     REQUIRE(2 == result.warnings.size());
     CHECK_EQ(result.warnings[0].text, "Variable 'arg' is never used; prefix with '_' to silence");
     CHECK_EQ(result.warnings[1].text, "Variable 'blarg' is never used; prefix with '_' to silence");
+}
+
+TEST_CASE_FIXTURE(Fixture, "LocalUsedInMethodCallTypeArguments")
+{
+    ScopedFastFlag sff{FFlag::LuauVisitMethodCallTypeArguments, true};
+
+    LintResult result = lint(R"(
+local t = {}
+function t:f<T>() end
+
+local x = 5
+t:f<<typeof(x)>>()
+)");
+
+    REQUIRE(0 == result.warnings.size());
 }
 
 TEST_CASE_FIXTURE(Fixture, "ImportUnused")

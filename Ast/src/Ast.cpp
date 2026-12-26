@@ -5,6 +5,7 @@
 
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAGVARIABLE(LuauVisitMethodCallTypeArguments)
 
 namespace Luau
 {
@@ -247,6 +248,9 @@ void AstExprCall::visit(AstVisitor* visitor)
     if (visitor->visit(this))
     {
         func->visit(visitor);
+
+        if (FFlag::LuauVisitMethodCallTypeArguments)
+            visitTypeOrPackArray(visitor, typeArguments);
 
         for (AstExpr* arg : args)
             arg->visit(visitor);
