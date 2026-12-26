@@ -335,6 +335,25 @@ struct Subtyping
 private:
     DenseHashMap<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash> resultCache;
 
+    // While an extern type is being compared with a table, method and property
+    // results can depend on which extern currently stands in for that table.
+    // Keep those results in a per-receiver cache. Shared extern-to-table
+    // results also record any other tables that appeared on the left, so a
+    // later lookup can ignore the cache if one of those tables is substituted.
+    struct ReceiverScope
+    {
+        TypeId table = nullptr;
+        SubtypingEnvironment::SeenSetCache cache;
+        TypeIds foreignTables;
+        bool sawActiveForeignSubstitution = false;
+    };
+
+    ReceiverScope receiverScope;
+    DenseHashMap<std::pair<TypeId, TypeId>, TypeIds, TypePairHash> resultCacheDeps;
+    TypeIds pendingResultCacheDeps;
+
+    bool cachedResultDependsOnActiveSubstitution(SubtypingEnvironment& env, TypeId subTy, TypeId superTy) const;
+
     SubtypingResult cache(SubtypingEnvironment& env, SubtypingResult res, TypeId subTy, TypeId superTy);
 
     SubtypingResult isCovariantWith(SubtypingEnvironment& env, TypeId subTy, TypeId superTy, NotNull<Scope> scope);
