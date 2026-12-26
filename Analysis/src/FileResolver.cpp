@@ -9,6 +9,8 @@
 #include <string_view>
 #include <utility>
 
+LUAU_FASTFLAG(LuauEscapeInterpCharsOnlyInInterpStrings)
+
 namespace Luau
 {
 
@@ -19,7 +21,8 @@ static std::optional<RequireSuggestions> processRequireSuggestions(std::optional
 
     for (RequireSuggestion& suggestion : *suggestions)
     {
-        suggestion.fullPath = escape(suggestion.fullPath);
+        // The path goes into an existing string literal, which may be a backtick string
+        suggestion.fullPath = escape(suggestion.fullPath, /* escapeForInterpString = */ FFlag::LuauEscapeInterpCharsOnlyInInterpStrings);
     }
 
     return suggestions;
