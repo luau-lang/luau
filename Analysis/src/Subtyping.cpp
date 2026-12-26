@@ -1230,13 +1230,43 @@ static bool hasMappedGenericBounds(const SubtypingEnvironment& env, TypeId subTy
         return DEPRECATED_hasBounds(subTy) || DEPRECATED_hasBounds(superTy);
 }
 
+bool Subtyping::cachedResultDependsOnActiveSubstitution(SubtypingEnvironment& env, TypeId subTy, TypeId superTy) const
+{
+    const TypeIds* deps = resultCacheDeps.find({subTy, superTy});
+    if (!deps)
+        return false;
+
+    for (TypeId ty : *deps)
+    {
+        if (std::optional<TypeId> subst = env.tryFindSubstitution(ty); subst && *subst)
+            return true;
+    }
+
+    return false;
+}
+
 SubtypingResult Subtyping::cache(SubtypingEnvironment& env, SubtypingResult result, TypeId subTy, TypeId superTy)
 {
     const std::pair<TypeId, TypeId> p{subTy, superTy};
 
     if (result.isCacheable)
-        resultCache[p] = result;
+    {
+        // Extern-to-table comparisons bind their own receiver, so independent
+        // results can be reused across sibling nodes. Other comparisons made
+        // while a receiver is bound stay local to that receiver.
+        auto& cacheMap = receiverScope.table && !(is<ExternType>(subTy) && is<TableType>(superTy)) ? receiverScope.cache : resultCache;
+        cacheMap[p] = result;
+        if (&cacheMap == &resultCache)
+            resultCacheDeps[p] = pendingResultCacheDeps;
+    }
 
+    if (receiverScope.table)
+    {
+        for (TypeId ty : pendingResultCacheDeps)
+            receiverScope.foreignTables.insert(ty);
+    }
+
+    pendingResultCacheDeps.clear();
     return result;
 }
 
@@ -1264,15 +1294,33 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
     subTy = follow(subTy);
     superTy = follow(superTy);
 
+    // A table on the left may stand in for the extern currently implementing it.
+    // Leave a table on the right structural so recursive reads check the actual
+    // field type instead of treating the field as the enclosing cycle.
+    TypeId originalSubTy = subTy;
+    if (receiverScope.table && receiverScope.table != originalSubTy && is<TableType>(originalSubTy))
+    {
+        receiverScope.foreignTables.insert(originalSubTy);
+        if (std::optional<TypeId> subst = env.tryFindSubstitution(originalSubTy); subst && *subst)
+            receiverScope.sawActiveForeignSubstitution = true;
+    }
+
     if (std::optional<TypeId> subIt = env.tryFindSubstitution(subTy); subIt && *subIt)
         subTy = *subIt;
 
-    if (std::optional<TypeId> superIt = env.tryFindSubstitution(superTy); superIt && *superIt)
-        subTy = *superIt;
-
-    const SubtypingResult* cachedResult = resultCache.find({subTy, superTy});
-    if (cachedResult)
+    auto& cacheMap = receiverScope.table && !(is<ExternType>(subTy) && is<TableType>(superTy)) ? receiverScope.cache : resultCache;
+    const SubtypingResult* cachedResult = cacheMap.find({subTy, superTy});
+    if (cachedResult && (&cacheMap != &resultCache || !cachedResultDependsOnActiveSubstitution(env, subTy, superTy)))
     {
+        if (receiverScope.table)
+        {
+            if (const TypeIds* deps = resultCacheDeps.find({subTy, superTy}))
+            {
+                for (TypeId ty : *deps)
+                    receiverScope.foreignTables.insert(ty);
+            }
+        }
+
         return *cachedResult;
     }
 
@@ -2956,12 +3004,21 @@ SubtypingResult Subtyping::isCovariantWith(
 {
     SubtypingResult result{true};
 
+    ReceiverScope saved{superTy, {}, {}, false};
+    std::swap(receiverScope, saved);
+
+    // A nested extern may implement the same table with a different receiver.
+    TypeId previous = env.tryFindSubstitution(superTy).value_or(nullptr);
     env.substitutions[superTy] = subTy;
 
     for (const auto& [name, prop] : superTable->props)
     {
         if (auto classProp = lookupExternTypeProp(subExternType, name))
         {
+            // A read of the same recursive pair repeats the enclosing comparison.
+            if (prop.isReadOnly() && classProp->readTy && prop.readTy && follow(*classProp->readTy) == subTy && follow(*prop.readTy) == superTy)
+                continue;
+
             result.andAlso(isCovariantWith(env, *classProp, prop, name, scope));
         }
         else
@@ -3011,7 +3068,17 @@ SubtypingResult Subtyping::isCovariantWith(
     //  - Neither the extern type nor the table has an indexer, which is
     //    also fine.
 
-    env.substitutions[superTy] = nullptr;
+    env.substitutions[superTy] = previous;
+    TypeIds foreignTables = std::move(receiverScope.foreignTables);
+    bool sawActiveForeignSubstitution = receiverScope.sawActiveForeignSubstitution;
+    std::swap(receiverScope, saved);
+
+    // A result computed while another receiver table was substituted is only
+    // valid in that enclosing context. A context-free result can still be
+    // cached, but later lookups must ignore it if one of those tables is bound.
+    pendingResultCacheDeps = std::move(foreignTables);
+    if (sawActiveForeignSubstitution)
+        result.isCacheable = false;
 
     return result;
 }

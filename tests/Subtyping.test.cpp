@@ -1219,6 +1219,386 @@ TEST_CASE_FIXTURE(SubtypeFixture, "Vec2 <: { X: number, Y: number }")
     CHECK_IS_SUBTYPE(vec2Class, xy);
 }
 
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_read_property_on_an_extern_type")
+{
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["X"] = Property::readonly(ty);
+        }
+    );
+
+    CHECK_IS_NOT_SUBTYPE(vec2Class, node);
+
+    TypeId child = cls("ChildNode");
+    getMutable<ExternType>(child)->props["X"] = Property::readonly(child);
+    TypeId parent = cls("ParentNode", {{"X", Property::readonly(child)}});
+    CHECK_IS_SUBTYPE(parent, node);
+    CHECK_IS_SUBTYPE(child, node);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_extern_types_have_distinct_method_receivers")
+{
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["child"] = Property::readonly(ty);
+            tt->props["visit"] = Property::readonly(fn({ty}, {}));
+        }
+    );
+
+    TypeId child = cls("ChildNode");
+    TypeId parent = cls("ParentNode");
+    for (TypeId ty : {parent, child})
+    {
+        ExternType* et = getMutable<ExternType>(ty);
+        et->props["child"] = Property::readonly(child);
+        et->props["visit"] = Property::readonly(fn({ty}, {}));
+    }
+
+    CHECK_IS_SUBTYPE(parent, node);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "a_shared_method_must_accept_each_extern_receiver")
+{
+    for (const char* link : {"child", "youngest"})
+    {
+        TypeId node = cyclicTable(
+            [&](TypeId ty, TableType* tt)
+            {
+                tt->props[link] = Property::readonly(ty);
+                tt->props["visit"] = Property::readonly(fn({ty}, {}));
+            }
+        );
+
+        TypeId child = cls("ChildNode");
+        TypeId parent = cls("ParentNode");
+        TypeId sharedVisit = fn({child}, {});
+        for (TypeId ty : {parent, child})
+        {
+            ExternType* et = getMutable<ExternType>(ty);
+            et->props[link] = Property::readonly(child);
+            et->props["visit"] = Property::readonly(sharedVisit);
+        }
+
+        CHECK_IS_NOT_SUBTYPE(parent, node);
+        CHECK_IS_SUBTYPE(child, node);
+    }
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "standalone_method_cache_does_not_override_the_receiver")
+{
+    TypeId visit = nullptr;
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            visit = fn({ty}, {});
+            tt->props["visit"] = Property::readonly(visit);
+        }
+    );
+
+    TypeId child = cls("ChildNode");
+    TypeId sharedVisit = fn({child}, {});
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(sharedVisit);
+
+    CHECK_IS_NOT_SUBTYPE(sharedVisit, visit);
+    CHECK_IS_SUBTYPE(child, node);
+    CHECK_IS_NOT_SUBTYPE(sharedVisit, visit);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency")
+{
+    TypeId outer = tbl({});
+    TypeId inner = tbl({{"visit", Property::readonly(fn({outer}, {}))}});
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(fn({parent}, {}));
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_write_only")
+{
+    TypeId outer = tbl({});
+    TypeId inner = tbl({{"slot", Property::writeonly(outer)}});
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["slot"] = Property::writeonly(parent);
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_write_only_does_not_poison_parent")
+{
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::writeonly(outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::writeonly(parent);
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_readonly_does_not_poison_parent")
+{
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["visit"] = Property::readonly(fn({outer}, {}));
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(fn({parent}, {}));
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_write_only_table_target_poison")
+{
+    // Write-only comparison is contravariant, so the outer table appears on the
+    // left. A failed standalone Child <: inner result must not be reused when
+    // Parent later stands in for outer.
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::writeonly(outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(parent)->props["x"] = Property::readonly(getBuiltins()->numberType);
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::writeonly(target);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_write_only_table_target_parent_first")
+{
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::writeonly(outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(parent)->props["x"] = Property::readonly(getBuiltins()->numberType);
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::writeonly(target);
+
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_read_write")
+{
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::rw(target, outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::rw(target, parent);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_read_write_parent_first")
+{
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::rw(target, outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::rw(target, parent);
+
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_three_levels")
+{
+    TypeId outer = tbl({});
+    TypeId mid = tbl({});
+    TypeId inner = tbl({{"visit", Property::readonly(fn({outer}, {}))}});
+    getMutable<TableType>(mid)->props["child"] = Property::readonly(inner);
+    getMutable<TableType>(outer)->props["parent"] = Property::readonly(mid);
+
+    TypeId grandparent = cls("Grandparent");
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(fn({grandparent}, {}));
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(grandparent)->props["parent"] = Property::readonly(parent);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_NOT_SUBTYPE(parent, mid);
+    CHECK_IS_SUBTYPE(grandparent, outer);
+    CHECK_IS_SUBTYPE(grandparent, outer);
+    CHECK_IS_NOT_SUBTYPE(parent, mid);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_union")
+{
+    TypeId outer = tbl({});
+    TypeId inner = tbl({{"visit", Property::readonly(fn({join(outer, getBuiltins()->stringType)}, {}))}});
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(fn({join(parent, getBuiltins()->stringType)}, {}));
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_self_read_follows_bound_types")
+{
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["X"] = Property::readonly(ty);
+        }
+    );
+
+    TypeId child = cls("BoundChild");
+    TypeId boundChild = arena.addType(BlockedType{});
+    asMutable(boundChild)->ty.emplace<BoundType>(child);
+    TypeId boundNode = arena.addType(BlockedType{});
+    asMutable(boundNode)->ty.emplace<BoundType>(node);
+    getMutable<ExternType>(child)->props["X"] = Property::readonly(boundChild);
+
+    TypeId boundNodeTable = node;
+    getMutable<TableType>(boundNodeTable)->props["X"] = Property::readonly(boundNode);
+
+    CHECK_IS_SUBTYPE(child, node);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_extern_children_share_their_subtyping_result")
+{
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["left"] = Property::readonly(ty);
+            tt->props["right"] = Property::readonly(ty);
+            tt->props["visit"] = Property::readonly(fn({ty}, {}));
+        }
+    );
+
+    TypeId child = nullptr;
+    for (int i = 0; i < 15; ++i)
+    {
+        TypeId current = cls("Node" + std::to_string(i));
+        ExternType* et = getMutable<ExternType>(current);
+        et->props["left"] = Property::readonly(child ? child : current);
+        et->props["right"] = Property::readonly(child ? child : current);
+        et->props["visit"] = Property::readonly(fn({current}, {}));
+        child = current;
+    }
+
+    CHECK_IS_SUBTYPE(child, node);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_extern_children_with_plain_table_property_share_their_subtyping_result")
+{
+    TypeId meta = tbl({{"id", Property::readonly(getBuiltins()->numberType)}});
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["left"] = Property::readonly(ty);
+            tt->props["right"] = Property::readonly(ty);
+            tt->props["visit"] = Property::readonly(fn({ty}, {}));
+            tt->props["meta"] = Property::readonly(meta);
+        }
+    );
+
+    TypeId child = nullptr;
+    for (int i = 0; i < 15; ++i)
+    {
+        TypeId current = cls("MetaNode" + std::to_string(i));
+        ExternType* et = getMutable<ExternType>(current);
+        et->props["left"] = Property::readonly(child ? child : current);
+        et->props["right"] = Property::readonly(child ? child : current);
+        et->props["visit"] = Property::readonly(fn({current}, {}));
+        et->props["meta"] = Property::readonly(meta);
+        child = current;
+    }
+
+    SubtypingResult result = isSubtype(child, node);
+    CHECK(result.isSubtype);
+    CHECK(!result.normalizationTooComplex);
+}
+
 TEST_CASE_FIXTURE(SubtypeFixture, "Vec2 <: { X: number }")
 {
     TypeId x = tbl({
