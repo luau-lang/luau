@@ -1263,7 +1263,9 @@ SubtypingResult Subtyping::cache(SubtypingEnvironment& env, SubtypingResult resu
     // Extern-to-table comparisons bind their own receiver, so independent
     // results can be reused across sibling nodes. Other comparisons made
     // while a receiver is bound stay local to that receiver.
-    const bool isShared = is<ExternType>(subTy) && is<TableType>(superTy) && !dependsOnActiveSubstitution(env, pendingResultCacheDeps);
+    // The comparison may have bound either type to another one.
+    const bool isShared =
+        is<ExternType>(follow(subTy)) && is<TableType>(follow(superTy)) && !dependsOnActiveSubstitution(env, pendingResultCacheDeps);
 
     if (FFlag::LuauFixRecursiveExternSubtyping)
     {
