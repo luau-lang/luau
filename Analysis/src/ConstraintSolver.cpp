@@ -47,6 +47,7 @@ LUAU_FLAGVERSION(LuauTraverseScopeToFunction, 2)
 LUAU_FASTFLAGVARIABLE(LuauIterableMetatableSelfReference)
 LUAU_FASTFLAGVARIABLE(LuauSaturateMissingPackWithSharedEmptyPack)
 LUAU_FASTFLAGVARIABLE(LuauEqualityConstraintBinds)
+LUAU_FASTFLAGVARIABLE(LuauGeneralizeUnspecifiedTypeArguments)
 LUAU_FASTFLAGVARIABLE(LuauAssignIndexHandlesUnions)
 LUAU_FASTFLAGVARIABLE(LuauInfiniteTypeFinderSaturatesArguments)
 
@@ -3012,7 +3013,10 @@ TypeId ConstraintSolver::instantiateFunctionType(
 
     while (typeParametersIter != ft->generics.end())
     {
-        replacements[*typeParametersIter++] = freshType(arena, builtinTypes, scope, Polarity::Mixed);
+        TypeId freeTy = freshType(arena, builtinTypes, scope, Polarity::Mixed);
+        if (FFlag::LuauGeneralizeUnspecifiedTypeArguments)
+            trackInteriorFreeType(scope, freeTy);
+        replacements[*typeParametersIter++] = freeTy;
     }
 
     DenseHashMap<TypePackId, TypePackId> replacementPacks;
