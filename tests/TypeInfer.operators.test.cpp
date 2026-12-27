@@ -15,6 +15,8 @@ using namespace Luau;
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(LuauSolverAgnosticStringification)
 LUAU_FASTFLAG(LuauSimplifyDisjointReadProps)
+LUAU_FASTFLAG(LuauEqualityConstraintBinds)
+LUAU_FASTFLAG(LuauEqualityConstraintWaitsForBlockedTypes)
 
 TEST_SUITE_BEGIN("TypeInferOperators");
 
@@ -1712,6 +1714,29 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "overload_concat")
     )");
 
     LUAU_CHECK_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "comparing_a_call_result_does_not_leak_internal_types")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauEqualityConstraintBinds, true},
+        {FFlag::LuauEqualityConstraintWaitsForBlockedTypes, true},
+    };
+
+    // Internal types are only reported as escaping when the full type graph is discarded.
+    getFrontend().options.retainFullTypeGraphs = false;
+
+    CheckResult result = check(R"(
+        --!nonstrict
+        local function foo(a, b) end
+        local function bar(d, c)
+            local _ = foo(-c, d) < d
+            local _ = c + d
+        end
+        return bar
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_SUITE_END();

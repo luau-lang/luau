@@ -47,6 +47,7 @@ LUAU_FLAGVERSION(LuauTraverseScopeToFunction, 2)
 LUAU_FASTFLAGVARIABLE(LuauIterableMetatableSelfReference)
 LUAU_FASTFLAGVARIABLE(LuauSaturateMissingPackWithSharedEmptyPack)
 LUAU_FASTFLAGVARIABLE(LuauEqualityConstraintBinds)
+LUAU_FASTFLAGVARIABLE(LuauEqualityConstraintWaitsForBlockedTypes)
 LUAU_FASTFLAGVARIABLE(LuauAssignIndexHandlesUnions)
 LUAU_FASTFLAGVARIABLE(LuauInfiniteTypeFinderSaturatesArguments)
 
@@ -2762,6 +2763,17 @@ bool ConstraintSolver::tryDispatch(const EqualityConstraint& c, NotNull<const Co
 
         auto resultType = follow(c.resultType);
         auto assignmentType = follow(c.assignmentType);
+
+        if (FFlag::LuauEqualityConstraintWaitsForBlockedTypes)
+        {
+            // Binding a free type to a blocked one can leave the constraint that
+            // resolves the blocked type waiting on its own result.
+            if (get<BlockedType>(resultType) || get<PendingExpansionType>(resultType))
+                return block(resultType, constraint);
+
+            if (get<BlockedType>(assignmentType) || get<PendingExpansionType>(assignmentType))
+                return block(assignmentType, constraint);
+        }
 
         if (auto ft = get<FreeType>(resultType); ft && hasNoBounds(ft))
         {
