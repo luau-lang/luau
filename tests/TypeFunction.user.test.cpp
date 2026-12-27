@@ -13,6 +13,8 @@ using namespace Luau;
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_DYNAMIC_FASTINT(LuauTypeFunctionSerdeIterationLimit)
 LUAU_FASTFLAG(LuauEZAddBuiltins)
+LUAU_FASTFLAG(LuauResolveCapturesInTypeFunctions)
+LUAU_FASTFLAG(LuauBanGlobalsInTypeFunctions)
 
 TEST_SUITE_BEGIN("UserDefinedTypeFunctionTests");
 
@@ -3703,6 +3705,28 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "error_when_serializing_environment_but_not_a
 
     // TODO: This probably *should* error, as we cannot include `Foobar` as
     // part of the environment as an unserializable type (error).
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "local_functions_captured_inside_a_type_function")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::LuauBanGlobalsInTypeFunctions, true},
+        {FFlag::LuauResolveCapturesInTypeFunctions, true},
+    };
+
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        --!strict
+        type function F()
+            local function f(): boolean return true end
+            local function g(): boolean return f() end
+            return types.singleton(g())
+        end
+        local result: F<> = true
+    )");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 

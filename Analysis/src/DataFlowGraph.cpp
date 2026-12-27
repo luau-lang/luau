@@ -15,6 +15,7 @@ LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 LUAU_FASTFLAG(LuauBanGlobalsInTypeFunctions)
+LUAU_FASTFLAGVARIABLE(LuauResolveCapturesInTypeFunctions)
 
 namespace Luau
 {
@@ -877,6 +878,11 @@ ControlFlow DataFlowGraphBuilder::visit(AstStatTypeFunction* f)
             DfgScope* unreachable = makeChildScope();
             PushScope ps{scopeStack, unreachable};
             visitExpr(f->body);
+
+            // These captures are about to be discarded, so the module-wide pass
+            // in `build` will never see them.
+            if (FFlag::LuauResolveCapturesInTypeFunctions)
+                resolveCaptures();
         }
         std::swap(temp, scopeStack);
         std::swap(tempCaptures, captures);
