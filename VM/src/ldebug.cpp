@@ -585,13 +585,19 @@ static void getcoverage(Proto* p, int depth, int* buffer, size_t size, void* con
 {
     memset(buffer, -1, size * sizeof(int));
 
-    for (int i = 0; i < p->sizecode; ++i)
+    for (int i = 0; i < p->sizecode;)
     {
-        Instruction insn = p->code[i];
+        int pc = i;
+        Instruction insn = p->code[pc];
+
+        // A breakpoint replaces the opcode but not its AUX word.
+        LuauOpcode op = LuauOpcode(p->debuginsn ? p->debuginsn[pc] : LUAU_INSN_OP(insn));
+        i += Luau::getOpLength(op);
+
         if (LUAU_INSN_OP(insn) != LOP_COVERAGE)
             continue;
 
-        int line = luaG_getline(p, i);
+        int line = luaG_getline(p, pc);
         int hits = LUAU_INSN_E(insn);
 
         LUAU_ASSERT(size_t(line) < size);
