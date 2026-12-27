@@ -69,4 +69,18 @@ assert(c[3].linedefined == 15)
 assert(c[3].depth == 1)
 assert(validate(c[3], {}, {16}))
 
+-- Pad the parameters so FASTCALL3 stores R69 and R70 in AUX, which looks like COVERAGE with 70 hits.
+local function write(flag, data,
+	p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19, p20,
+	p21, p22, p23, p24, p25, p26, p27, p28, p29, p30, p31, p32, p33, p34, p35, p36, p37, p38, p39, p40,
+	p41, p42, p43, p44, p45, p46, p47, p48, p49, p50, p51, p52, p53, p54, p55, p56, p57, p58, p59, p60,
+	p61, p62, p63, p64, p65)
+	if flag then
+		buffer.writeu32(data, 0, 0)
+	end
+end
+
+write(false, buffer.create(4))
+assert(validate(getcoverage(write)[1], {78}, {79}))
+
 return 'OK'
