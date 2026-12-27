@@ -52,6 +52,7 @@ LUAU_FLAGVERSION(LuauBanGlobalsInTypeFunctions, 3)
 LUAU_FASTFLAGVARIABLE(LuauFillInUninitializedGlobals)
 LUAU_FLAGVERSION(LuauFillInUninitializedGlobals, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAG(LuauSetMetatableNilRemovesMetatable)
 LUAU_FLAGVERSION(LuauExperimentalWhileLocalAnalysis, 2)
 
 namespace Luau
@@ -3319,18 +3320,26 @@ InferencePack ConstraintGenerator::checkExprCall(
 
         TypeId resultTy = nullptr;
 
+        const bool removesMetatable = FFlag::LuauSetMetatableNilRemovesMetatable && isNil(follow(mt));
+
+        auto withMetatable = [&](TypeId ty)
+        {
+            TypeId table = findSetmetatableTargetOf(ty);
+            return removesMetatable ? table : arena->addType(MetatableType{table, mt});
+        };
+
         if (isTableUnion(target))
         {
             const UnionType* targetUnion = get<UnionType>(target);
             UnionBuilder ub{arena, builtinTypes};
 
             for (TypeId ty : targetUnion)
-                ub.add(arena->addType(MetatableType{findSetmetatableTargetOf(ty), mt}));
+                ub.add(withMetatable(ty));
 
             resultTy = ub.build();
         }
         else
-            resultTy = arena->addType(MetatableType{findSetmetatableTargetOf(target), mt});
+            resultTy = withMetatable(target);
 
         module->astTypes[call] = resultTy;
 

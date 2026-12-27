@@ -25,6 +25,7 @@ LUAU_DYNAMIC_FASTINTVARIABLE(LuauStepRefineRecursionLimit, 64)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
 LUAU_FASTFLAG(LuauTraverseScopeToFunction)
+LUAU_FASTFLAGVARIABLE(LuauSetMetatableNilRemovesMetatable)
 
 namespace Luau
 {
@@ -2323,8 +2324,10 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
     if (isPending(metatableTy, ctx->solver) && !is<TableType>(metatableTy))
         return {std::nullopt, Reduction::MaybeOk, {metatableTy}, {}};
 
+    const bool removesMetatable = FFlag::LuauSetMetatableNilRemovesMetatable && isNil(metatableTy);
+
     // if the supposed metatable is not a table, we will fail to reduce.
-    if (!get<TableType>(metatableTy) && !get<MetatableType>(metatableTy))
+    if (!removesMetatable && !get<TableType>(metatableTy) && !get<MetatableType>(metatableTy))
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
     if (targetNorm->tables.size() == 1)
@@ -2345,6 +2348,9 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         // table instead.
         if (auto mt = get<MetatableType>(table))
             table = mt->table;
+
+        if (removesMetatable)
+            return {table, Reduction::MaybeOk, {}, {}};
 
         TypeId withMetatable = ctx->arena->addType(MetatableType{table, metatableTy});
 
@@ -2370,7 +2376,7 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         if (auto mt = get<MetatableType>(componentTy))
             componentTy = mt->table;
 
-        TypeId withMetatable = ctx->arena->addType(MetatableType{componentTy, metatableTy});
+        TypeId withMetatable = removesMetatable ? componentTy : ctx->arena->addType(MetatableType{componentTy, metatableTy});
         SimplifyResult simplified = simplifyUnion(ctx->builtins, ctx->arena, result, withMetatable);
 
         if (!simplified.blockedTypes.empty())

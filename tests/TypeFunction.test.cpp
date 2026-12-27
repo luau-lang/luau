@@ -17,6 +17,7 @@ LUAU_DYNAMIC_FASTINT(LuauTypeFamilyApplicationCartesianProductLimit)
 LUAU_FASTFLAG(DebugLuauAssertOnForcedConstraint)
 LUAU_FASTFLAG(LuauReduceTypeFunctionToSyntheticError)
 LUAU_FASTFLAG(LuauInfiniteTypeFinderSaturatesArguments)
+LUAU_FASTFLAG(LuauSetMetatableNilRemovesMetatable)
 
 struct TypeFunctionFixture : Fixture
 {
@@ -1478,6 +1479,29 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "setmetatable_type_function_errors_on_metatab
     CHECK_EQ(toString(mt->metatable), "{ __metatable: \"blocked\" }");
 }
 
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "setmetatable_with_nil_removes_the_metatable")
+{
+    ScopedFastFlag sff{FFlag::LuauSetMetatableNilRemovesMetatable, true};
+
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        --!strict
+        local t = { foo = 123 }
+        setmetatable(t, {})
+        setmetatable(t, nil)
+        local a: number = t.foo
+
+        type Cleared = setmetatable<typeof(setmetatable({ bar = "" }, {})), nil>
+        local b: Cleared = { bar = "" }
+        local c: string = b.bar
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("{ foo: number }", toString(requireType("t"), {true}));
+    CHECK_EQ("{ bar: string }", toString(requireTypeAlias("Cleared"), {true}));
+}
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "setmetatable_type_function_errors_on_invalid_set")
 {
