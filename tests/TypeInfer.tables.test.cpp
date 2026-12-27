@@ -27,6 +27,7 @@ LUAU_FASTINT(LuauPrimitiveInferenceInTableLimit)
 LUAU_FASTFLAG(LuauTraverseScopeToFunction)
 LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAG(LuauEqualityConstraintBinds)
+LUAU_FASTFLAG(LuauComparisonStringLiteralsAreStrings)
 
 TEST_SUITE_BEGIN("TableTests");
 
@@ -1310,6 +1311,30 @@ TEST_CASE_FIXTURE(Fixture, "inequality_operators_imply_exactly_matching_types")
 
     LUAU_REQUIRE_NO_ERRORS(result);
     CHECK_EQ("(number) -> number", toString(requireType("abs")));
+}
+
+TEST_CASE_FIXTURE(Fixture, "comparing_with_a_string_literal_does_not_force_constraints")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauAssertOnForcedConstraint, true},
+        {FFlag::LuauEqualityConstraintBinds, true},
+        {FFlag::LuauComparisonStringLiteralsAreStrings, true},
+    };
+
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        function abs(n)
+            if n < "helo" then
+                return n .. "hi"
+            else
+                return n
+            end
+        end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("(string) -> string", toString(requireType("abs")));
 }
 
 TEST_CASE_FIXTURE(Fixture, "nice_error_when_trying_to_fetch_property_of_boolean")
