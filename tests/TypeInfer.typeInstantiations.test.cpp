@@ -6,6 +6,7 @@
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauGeneralizeUnspecifiedTypeArguments)
 
 TEST_SUITE_BEGIN("TypeInferExplicitTypeInstantiations");
 
@@ -578,6 +579,30 @@ TEST_CASE_FIXTURE(Fixture, "typeof_local_in_type_pack_no_crash")
     )");
 
     LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(Fixture, "unspecified_type_arguments_are_generalized")
+{
+    ScopedFastFlag sff{FFlag::LuauGeneralizeUnspecifiedTypeArguments, true};
+
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        --!strict
+        local function f<A, T>(value: T): T
+            return value
+        end
+        local a = f<<number>>("hello")
+
+        local function g<A, T>(value: T & A): T
+            return value
+        end
+        local b = g<<{ x: number }>>({ x = 1 })
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("string", toString(requireType("a")));
+    CHECK_EQ("{ x: number }", toString(requireType("b")));
 }
 
 TEST_SUITE_END();
