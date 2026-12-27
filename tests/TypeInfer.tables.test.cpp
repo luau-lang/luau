@@ -27,6 +27,7 @@ LUAU_FASTINT(LuauPrimitiveInferenceInTableLimit)
 LUAU_FASTFLAG(LuauTraverseScopeToFunction)
 LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAG(LuauEqualityConstraintBinds)
+LUAU_FASTFLAG(LuauFixRecursiveExternSubtyping)
 
 TEST_SUITE_BEGIN("TableTests");
 
@@ -7012,6 +7013,30 @@ TEST_CASE_FIXTURE(Fixture, "oss_2669_infer_read_only_indexers_5")
     CHECK_EQ("{read boolean}", toString(err2->givenType));
 
     CHECK_EQ("{boolean | number}", toString(requireType("z"), {true}));
+}
+
+TEST_CASE_FIXTURE(Fixture, "a_failed_recursive_comparison_does_not_hide_a_later_error")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauFixRecursiveExternSubtyping, true}};
+
+    // Comparing Left with OtherLeft also compares Right with OtherRight. While that runs, the wrong `n` isn't known yet.
+    CheckResult result = check(R"(
+        type Left = { read right: Right, read n: number }
+        type Right = { read left: Left, read x: any }
+        type OtherLeft = { read right: OtherRight, read n: string }
+        type OtherRight = { read left: OtherLeft, read x: string }
+
+        local function good(left: Left): OtherLeft | { read n: number }
+            return left
+        end
+
+        local function bad(right: Right): OtherRight
+            return right
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ(11, result.errors[0].location.begin.line);
 }
 
 TEST_SUITE_END();

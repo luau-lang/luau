@@ -23,9 +23,12 @@ LUAU_DYNAMIC_FASTINTVARIABLE(LuauSubtypingRecursionLimit, 100)
 LUAU_FASTFLAGVARIABLE(DebugLuauSubtypingCheckPathValidity)
 LUAU_FASTINTVARIABLE(LuauSubtypingReasoningLimit, 100)
 LUAU_FASTINTVARIABLE(LuauSubtypingIterationLimit, 20000)
+LUAU_FASTINTVARIABLE(LuauSubtypingExactIterationLimit, 10000)
+LUAU_FASTINTVARIABLE(LuauSubtypingRetryFailuresLimit, 1000)
 LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAGVARIABLE(LuauSubtypingSkipUnreadReasoning)
 LUAU_FASTFLAGVARIABLE(LuauReworkSubtypingSubstitutions2)
+LUAU_FASTFLAGVARIABLE(LuauFixRecursiveExternSubtyping)
 LUAU_FASTFLAGVARIABLE(LuauErrorSuppressionForIndexers)
 LUAU_FASTFLAGVARIABLE(LuauPackShortCircuitASAP)
 LUAU_FASTFLAGVARIABLE(LuauSubtypingSharedIterationCount)
@@ -231,6 +234,7 @@ SubtypingResult& SubtypingResult::andAlso(SubtypingResult other)
     isErrorSuppressing |= other.isErrorSuppressing;
     normalizationTooComplex |= other.normalizationTooComplex;
     isCacheable &= other.isCacheable;
+    restsOn = std::min(restsOn, other.restsOn);
     errors.insert(errors.end(), other.errors.begin(), other.errors.end());
     genericBoundsMismatches.insert(genericBoundsMismatches.end(), other.genericBoundsMismatches.begin(), other.genericBoundsMismatches.end());
     assumingConstraints |= other.assumingConstraints;
@@ -265,6 +269,7 @@ SubtypingResult& SubtypingResult::orElse(SubtypingResult other)
     isSubtype |= other.isSubtype;
     normalizationTooComplex |= other.normalizationTooComplex;
     isCacheable &= other.isCacheable;
+    restsOn = std::min(restsOn, other.restsOn);
     errors.insert(errors.end(), other.errors.begin(), other.errors.end());
     genericBoundsMismatches.insert(genericBoundsMismatches.end(), other.genericBoundsMismatches.begin(), other.genericBoundsMismatches.end());
 
@@ -1116,7 +1121,7 @@ SubtypingResult Subtyping::isSubtype(TypeId subTy, TypeId superTy, NotNull<Scope
 
     if (result.normalizationTooComplex)
     {
-        if (result.isCacheable)
+        if (result.isCacheable && !FFlag::LuauFixRecursiveExternSubtyping)
             resultCache[{subTy, superTy}] = result;
 
         return result;
@@ -1140,7 +1145,8 @@ SubtypingResult Subtyping::isSubtype(TypeId subTy, TypeId superTy, NotNull<Scope
      * cacheable.
      */
 
-    if (result.isCacheable)
+    // With LuauFixRecursiveExternSubtyping, cache() has already stored it.
+    if (result.isCacheable && !FFlag::LuauFixRecursiveExternSubtyping)
         resultCache[{subTy, superTy}] = result;
 
     return result;
@@ -1230,13 +1236,99 @@ static bool hasMappedGenericBounds(const SubtypingEnvironment& env, TypeId subTy
         return DEPRECATED_hasBounds(subTy) || DEPRECATED_hasBounds(superTy);
 }
 
-SubtypingResult Subtyping::cache(SubtypingEnvironment& env, SubtypingResult result, TypeId subTy, TypeId superTy)
+static int getIterationCount(const SubtypingEnvironment& env)
+{
+    return FFlag::LuauSubtypingSharedIterationCount ? *env.iterationCount : env.iterationCount_DEPRECATED;
+}
+
+static bool dependsOnActiveSubstitution(const SubtypingEnvironment& env, const TypeIds& tables)
+{
+    return std::any_of(
+        tables.begin(),
+        tables.end(),
+        [&](TypeId ty)
+        {
+            return env.tryFindSubstitution(ty).value_or(nullptr) != nullptr;
+        }
+    );
+}
+
+SubtypingResult Subtyping::cache(SubtypingEnvironment& env, SubtypingResult result, TypeId subTy, TypeId superTy, size_t provisionalBefore)
 {
     const std::pair<TypeId, TypeId> p{subTy, superTy};
 
-    if (result.isCacheable)
-        resultCache[p] = result;
+    const bool usedOwnReceiver = pendingResultCacheDeps.contains(superTy);
+    pendingResultCacheDeps.erase(superTy);
 
+    // Extern-to-table comparisons bind their own receiver, so independent
+    // results can be reused across sibling nodes. Other comparisons made
+    // while a receiver is bound stay local to that receiver.
+    // The comparison may have bound either type to another one.
+    const bool isShared =
+        is<ExternType>(follow(subTy)) && is<TableType>(follow(superTy)) && !dependsOnActiveSubstitution(env, pendingResultCacheDeps);
+
+    if (FFlag::LuauFixRecursiveExternSubtyping)
+    {
+        // A success that only assumed itself is final.
+        const size_t depth = seenTypes.size();
+        if (result.isSubtype && result.restsOn >= depth)
+            result.restsOn = SubtypingResult::kNoAssumption;
+
+        // Results that assumed this one now rest on whatever this one rests on. A shared result must also hold without
+        // the receiver that this one may have used, so it waits until the comparison with that receiver is done.
+        const auto settle = [&](const std::pair<TypeId, TypeId>& inner)
+        {
+            bool isFinal = true;
+            for (auto* cacheMap : {&receiverScope.cache, &resultCache})
+            {
+                SubtypingResult* cached = cacheMap->find(inner);
+                if (!cached || cached->restsOn == SubtypingResult::kNoAssumption)
+                    continue;
+
+                // A failure stays a failure without the assumption, but it can lack some reasons, so it is computed again.
+                // After many steps that takes too long, and it is kept until the outermost comparison is done.
+                if (!result.isSubtype && !cached->isSubtype && depth > 1 && getIterationCount(env) >= FInt::LuauSubtypingRetryFailuresLimit)
+                {
+                    cached->restsOn = 1;
+                    isFinal = false;
+                    continue;
+                }
+
+                const bool inShared = cacheMap == &resultCache;
+                if (!result.isSubtype || !result.isCacheable || (inShared && usedOwnReceiver))
+                {
+                    cacheMap->erase(inner);
+                    continue;
+                }
+
+                if (cached->restsOn >= depth)
+                    cached->restsOn = inShared && !isShared ? std::min(result.restsOn, receiverScope.depth) : result.restsOn;
+
+                isFinal &= cached->restsOn == SubtypingResult::kNoAssumption;
+            }
+            return isFinal;
+        };
+
+        provisionalResults.erase(
+            std::remove_if(provisionalResults.begin() + provisionalBefore, provisionalResults.end(), settle), provisionalResults.end()
+        );
+    }
+
+    // A failure that rests on an assumption can lack some reasons, so it isn't kept after the outermost comparison.
+    if (result.isCacheable && (result.restsOn == SubtypingResult::kNoAssumption || seenTypes.size() > 1))
+    {
+        auto& cacheMap = receiverScope.table && !isShared ? receiverScope.cache : resultCache;
+        cacheMap[p] = result;
+        if (FFlag::LuauFixRecursiveExternSubtyping && &cacheMap == &resultCache)
+            resultCacheDeps[p] = pendingResultCacheDeps;
+        if (result.restsOn != SubtypingResult::kNoAssumption)
+            provisionalResults.push_back(p);
+    }
+
+    if (receiverScope.table)
+        receiverScope.foreignTables.insert(pendingResultCacheDeps.begin(), pendingResultCacheDeps.end());
+
+    pendingResultCacheDeps.clear();
     return result;
 }
 
@@ -1264,20 +1356,47 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
     subTy = follow(subTy);
     superTy = follow(superTy);
 
+    // A table on the left may stand in for the extern currently implementing it.
+    // Leave a table on the right structural so recursive reads check the actual
+    // field type instead of treating the field as the enclosing cycle.
+    if (receiverScope.table && is<TableType>(subTy))
+        receiverScope.foreignTables.insert(subTy);
+
     if (std::optional<TypeId> subIt = env.tryFindSubstitution(subTy); subIt && *subIt)
         subTy = *subIt;
 
-    if (std::optional<TypeId> superIt = env.tryFindSubstitution(superTy); superIt && *superIt)
-        subTy = *superIt;
-
-    const SubtypingResult* cachedResult = resultCache.find({subTy, superTy});
-    if (cachedResult)
+    if (!FFlag::LuauFixRecursiveExternSubtyping)
     {
-        return *cachedResult;
+        if (std::optional<TypeId> superIt = env.tryFindSubstitution(superTy); superIt && *superIt)
+            subTy = *superIt;
     }
 
-    cachedResult = env.tryFindSubtypingResult({subTy, superTy});
+    if (receiverScope.table)
+    {
+        if (const SubtypingResult* local = receiverScope.cache.find({subTy, superTy}))
+            return *local;
+    }
+
+    const SubtypingResult* cachedResult = resultCache.find({subTy, superTy});
+    if (cachedResult && receiverScope.table)
+    {
+        const TypeIds& deps = resultCacheDeps[{subTy, superTy}];
+        if (is<ExternType>(subTy) && is<TableType>(superTy) && !dependsOnActiveSubstitution(env, deps))
+            receiverScope.foreignTables.insert(deps.begin(), deps.end());
+        else
+            cachedResult = nullptr;
+    }
     if (cachedResult)
+        return *cachedResult;
+
+    // seenSetCache keeps assumptions that may have failed. Comparisons that involve extern types only
+    // use it once they have taken many steps, so that they don't become too complex.
+    // LuauReworkSubtypingSubstitutions2 clears it after every option of a union, so there it rarely helps.
+    const bool isExact = (receiverScope.table || (FFlag::LuauFixRecursiveExternSubtyping && is<ExternType>(subTy))) &&
+                         (FFlag::LuauReworkSubtypingSubstitutions2 || getIterationCount(env) < FInt::LuauSubtypingExactIterationLimit);
+
+    cachedResult = env.tryFindSubtypingResult({subTy, superTy});
+    if (cachedResult && !isExact)
     {
         return *cachedResult;
     }
@@ -1311,6 +1430,11 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
          */
         SubtypingResult res;
         res.isSubtype = true;
+        if (isExact)
+        {
+            res.restsOn = seenDepths[typePair];
+            return res;
+        }
         res.isCacheable = false;
 
         env.seenSetCache[typePair] = res;
@@ -1319,6 +1443,9 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
     }
 
     ScopedSeenSet ssp{seenTypes, typePair};
+    if (FFlag::LuauFixRecursiveExternSubtyping)
+        seenDepths[typePair] = seenTypes.size();
+    const size_t provisionalBefore = provisionalResults.size();
 
     SubtypingResult result;
 
@@ -1373,13 +1500,10 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
         // If SuperTy <: UB and LB <: SuperTy, then it is possible that UB will later be narrowed such that SubTy <: SuperTy.
         // If LB </: SuperTy, then SubTy </: SuperTy
 
-        if (isCovariantWith(env, subFree->lowerBound, superTy, scope).isSubtype)
-        {
-            result = {true};
-            result.assumingConstraints = true;
-        }
-        else
-            result = {false};
+        const SubtypingResult lower = isCovariantWith(env, subFree->lowerBound, superTy, scope);
+        result = {lower.isSubtype};
+        result.assumingConstraints = lower.isSubtype;
+        result.restsOn = lower.restsOn;
     }
     else if ((is<BlockedType>(subTy) || is<BlockedType>(superTy)))
     {
@@ -1580,7 +1704,7 @@ SubtypingResult Subtyping::isCovariantWith(SubtypingEnvironment& env, TypeId sub
 
     assertReasoningValid(subTy, superTy, result, builtinTypes, arena);
 
-    return cache(env, std::move(result), subTy, superTy);
+    return cache(env, std::move(result), subTy, superTy, provisionalBefore);
 }
 
 /*
@@ -2956,6 +3080,15 @@ SubtypingResult Subtyping::isCovariantWith(
 {
     SubtypingResult result{true};
 
+    ReceiverScope saved{superTy, seenTypes.size(), {}, {}};
+    TypeId previous = nullptr;
+    if (FFlag::LuauFixRecursiveExternSubtyping)
+    {
+        std::swap(receiverScope, saved);
+
+        // A nested extern may implement the same table with a different receiver.
+        previous = env.tryFindSubstitution(superTy).value_or(nullptr);
+    }
     env.substitutions[superTy] = subTy;
 
     for (const auto& [name, prop] : superTable->props)
@@ -3011,7 +3144,16 @@ SubtypingResult Subtyping::isCovariantWith(
     //  - Neither the extern type nor the table has an indexer, which is
     //    also fine.
 
-    env.substitutions[superTy] = nullptr;
+    env.substitutions[superTy] = previous;
+    if (FFlag::LuauFixRecursiveExternSubtyping)
+    {
+        std::swap(receiverScope, saved);
+
+        // A result computed while another receiver table was substituted is only
+        // valid in that enclosing context. A context-free result can still be
+        // cached, but later lookups must ignore it if one of those tables is bound.
+        pendingResultCacheDeps = std::move(saved.foreignTables);
+    }
 
     return result;
 }
@@ -3464,6 +3606,8 @@ SubtypingResult Subtyping::isCovariantWith(
     NotNull<Scope> scope
 )
 {
+    SubtypingResult all{true};
+
     for (const auto& [subExternTypeTy, _] : subExternType.externTypes)
     {
         SubtypingResult result;
@@ -3484,9 +3628,11 @@ SubtypingResult Subtyping::isCovariantWith(
 
         if (!result.isSubtype)
             return result;
+
+        all.restsOn = std::min(all.restsOn, result.restsOn);
     }
 
-    return {true};
+    return all;
 }
 
 SubtypingResult Subtyping::isCovariantWith(
@@ -3496,6 +3642,8 @@ SubtypingResult Subtyping::isCovariantWith(
     NotNull<Scope> scope
 )
 {
+    SubtypingResult all{true};
+
     for (const auto& [subExternTypeTy, _] : subExternType.externTypes)
     {
         SubtypingResult result;
@@ -3505,9 +3653,11 @@ SubtypingResult Subtyping::isCovariantWith(
 
         if (!result.isSubtype)
             return result;
+
+        all.restsOn = std::min(all.restsOn, result.restsOn);
     }
 
-    return {true};
+    return all;
 }
 
 SubtypingResult Subtyping::isCovariantWith(
@@ -3729,7 +3879,18 @@ SubtypingResult Subtyping::trySemanticSubtyping(
     SubtypingResult& original
 )
 {
-    SubtypingResult semantic = isCovariantWith(env, normalizer->normalize(subTy), normalizer->normalize(superTy), scope);
+    const auto normalize = [&](TypeId ty) -> std::shared_ptr<const NormalizedType>
+    {
+        if (env.tooComplexToNormalize.contains(ty))
+            return nullptr;
+
+        std::shared_ptr<const NormalizedType> normal = normalizer->normalize(ty);
+        if (!normal && FFlag::LuauFixRecursiveExternSubtyping)
+            env.tooComplexToNormalize.insert(ty);
+        return normal;
+    };
+
+    SubtypingResult semantic = isCovariantWith(env, normalize(subTy), normalize(superTy), scope);
 
     if (semantic.normalizationTooComplex)
     {

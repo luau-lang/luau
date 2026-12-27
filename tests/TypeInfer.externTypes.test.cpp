@@ -15,6 +15,7 @@ using namespace Luau;
 using std::nullopt;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauFixRecursiveExternSubtyping)
 
 TEST_SUITE_BEGIN("TypeInferExternTypes");
 
@@ -844,6 +845,28 @@ TEST_CASE_FIXTURE(ExternTypeFixture, "cannot_index_a_class_with_no_indexer")
     CHECK(getBuiltins()->errorType == requireType("c"));
 }
 
+TEST_CASE_FIXTURE(Fixture, "recursive_read_property_must_match_the_extern_field")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauFixRecursiveExternSubtyping, true}};
+
+    loadDefinition(R"(
+        declare extern type Record with
+            parent: number
+        end
+    )");
+
+    CheckResult result = check(R"(
+        --!strict
+        type ParentLink = { read parent: ParentLink? }
+        local function asLink(record: Record): ParentLink
+            return record
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(get<TypeMismatch>(result.errors[0]));
+}
+
 TEST_CASE_FIXTURE(ExternTypeFixture, "cyclic_tables_are_assumed_to_be_compatible_with_extern_types")
 {
     /*
@@ -1275,6 +1298,59 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "table_intersected_against_extern_type_2")
     LUAU_REQUIRE_NO_ERRORS(result);
 
     CHECK_EQ("(number) -> { PlayerData: { Settings: { Audio: Folder & {  } } } }", toString(requireType("Spread")));
+}
+
+TEST_CASE_FIXTURE(Fixture, "recursive_read_property_does_not_drop_nil_in_an_optional_type")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauFixRecursiveExternSubtyping, true}};
+
+    loadDefinition(R"(
+        declare extern type Instance with
+            Parent: Instance?
+        end
+    )");
+
+    CheckResult result = check(R"(
+        type Link = { read Parent: Link }
+        type Outer = { read Parent: Link }
+        type OptionalLink = { read Parent: OptionalLink? }
+
+        local function bad(instance: Instance): Outer?
+            return instance
+        end
+
+        local function good(instance: Instance): OptionalLink?
+            return instance
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ(6, result.errors[0].location.begin.line);
+}
+
+TEST_CASE_FIXTURE(Fixture, "a_failed_union_option_does_not_make_the_next_one_pass")
+{
+    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauFixRecursiveExternSubtyping, true}};
+
+    loadDefinition(R"(
+        declare extern type Instance with
+            Name: string
+            Parent: Instance?
+        end
+    )");
+
+    CheckResult result = check(R"(
+        type Link = { read Parent: Link }
+        type First = { read Parent: Link }
+        type Second = { read Parent: Link }
+
+        local function bad(instance: Instance): First | Second
+            return instance
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(get<TypeMismatch>(result.errors[0]));
 }
 
 TEST_SUITE_END();

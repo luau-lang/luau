@@ -122,6 +122,10 @@ struct SubtypingResult
     // assumptions about what the free type eventually resolves to.  If so,
     // this is set.
     bool assumingConstraints = false;
+    // If this result assumes that comparisons still in progress will succeed, the depth of the outermost one.
+    // See Subtyping::seenDepths.
+    static constexpr size_t kNoAssumption = ~size_t(0);
+    size_t restsOn = kNoAssumption;
     ErrorVec errors;
     /// The reason for isSubtype to be false. May not be present even if
     /// isSubtype is false, depending on the input types.
@@ -219,6 +223,9 @@ struct SubtypingEnvironment
     // for performance reasons.
     using SeenSetCache = DenseHashMap<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash>;
     SeenSetCache seenSetCache;
+
+    // The normalizer doesn't remember types that it gave up on, and giving up is slow.
+    DenseHashSet<TypeId> tooComplexToNormalize;
 
     int* iterationCount = nullptr;
 
@@ -335,7 +342,31 @@ struct Subtyping
 private:
     DenseHashMap<std::pair<TypeId, TypeId>, SubtypingResult, TypePairHash> resultCache;
 
-    SubtypingResult cache(SubtypingEnvironment& env, SubtypingResult res, TypeId subTy, TypeId superTy);
+    // While an extern type is being compared with a table, method and property
+    // results can depend on which extern currently stands in for that table.
+    // Keep those results in a per-receiver cache. Shared extern-to-table
+    // results also record any other tables that appeared on the left, so a
+    // later lookup can ignore the cache if one of those tables is substituted.
+    struct ReceiverScope
+    {
+        TypeId table = nullptr;
+        size_t depth = SubtypingResult::kNoAssumption;
+        SubtypingEnvironment::SeenSetCache cache;
+        TypeIds foreignTables;
+    };
+
+    ReceiverScope receiverScope;
+    DenseHashMap<std::pair<TypeId, TypeId>, TypeIds, TypePairHash> resultCacheDeps;
+    TypeIds pendingResultCacheDeps;
+
+    // The size of seenTypes when each of its pairs was added.
+    DenseHashMap<std::pair<TypeId, TypeId>, size_t, TypePairHash> seenDepths;
+
+    // Cached results that rest on an assumption. They become final once the assumed comparison succeeds, and are
+    // dropped if it fails.
+    std::vector<std::pair<TypeId, TypeId>> provisionalResults;
+
+    SubtypingResult cache(SubtypingEnvironment& env, SubtypingResult res, TypeId subTy, TypeId superTy, size_t provisionalBefore);
 
     SubtypingResult isCovariantWith(SubtypingEnvironment& env, TypeId subTy, TypeId superTy, NotNull<Scope> scope);
 

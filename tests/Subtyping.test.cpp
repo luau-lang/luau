@@ -23,7 +23,10 @@ LUAU_FASTFLAG(LuauRefactorStringSemanticSubtyping)
 LUAU_FASTFLAG(LuauReworkSubtypingSubstitutions2)
 LUAU_FASTFLAG(LuauSubtypingSkipUnreadReasoning)
 LUAU_FASTFLAG(LuauSubtypingSharedIterationCount)
+LUAU_FASTFLAG(LuauFixRecursiveExternSubtyping)
+LUAU_FASTINT(LuauSubtypingExactIterationLimit)
 LUAU_FASTINT(LuauSubtypingIterationLimit)
+LUAU_FASTINT(LuauSubtypingRetryFailuresLimit)
 
 using namespace Luau;
 
@@ -1217,6 +1220,696 @@ TEST_CASE_FIXTURE(SubtypeFixture, "Vec2 <: { X: number, Y: number }")
     });
 
     CHECK_IS_SUBTYPE(vec2Class, xy);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_read_property_on_an_extern_type")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["X"] = Property::readonly(ty);
+        }
+    );
+
+    CHECK_IS_NOT_SUBTYPE(vec2Class, node);
+
+    TypeId child = cls("ChildNode");
+    getMutable<ExternType>(child)->props["X"] = Property::readonly(child);
+    TypeId parent = cls("ParentNode", {{"X", Property::readonly(child)}});
+    CHECK_IS_SUBTYPE(parent, node);
+    CHECK_IS_SUBTYPE(child, node);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_extern_types_have_distinct_method_receivers")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["child"] = Property::readonly(ty);
+            tt->props["visit"] = Property::readonly(fn({ty}, {}));
+        }
+    );
+
+    TypeId child = cls("ChildNode");
+    TypeId parent = cls("ParentNode");
+    for (TypeId ty : {parent, child})
+    {
+        ExternType* et = getMutable<ExternType>(ty);
+        et->props["child"] = Property::readonly(child);
+        et->props["visit"] = Property::readonly(fn({ty}, {}));
+    }
+
+    CHECK_IS_SUBTYPE(parent, node);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "a_shared_method_must_accept_each_extern_receiver")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    for (const char* link : {"child", "youngest"})
+    {
+        TypeId node = cyclicTable(
+            [&](TypeId ty, TableType* tt)
+            {
+                tt->props[link] = Property::readonly(ty);
+                tt->props["visit"] = Property::readonly(fn({ty}, {}));
+            }
+        );
+
+        TypeId child = cls("ChildNode");
+        TypeId parent = cls("ParentNode");
+        TypeId sharedVisit = fn({child}, {});
+        for (TypeId ty : {parent, child})
+        {
+            ExternType* et = getMutable<ExternType>(ty);
+            et->props[link] = Property::readonly(child);
+            et->props["visit"] = Property::readonly(sharedVisit);
+        }
+
+        CHECK_IS_NOT_SUBTYPE(parent, node);
+        CHECK_IS_SUBTYPE(child, node);
+    }
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "standalone_method_cache_does_not_override_the_receiver")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId visit = nullptr;
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            visit = fn({ty}, {});
+            tt->props["visit"] = Property::readonly(visit);
+        }
+    );
+
+    TypeId child = cls("ChildNode");
+    TypeId sharedVisit = fn({child}, {});
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(sharedVisit);
+
+    CHECK_IS_NOT_SUBTYPE(sharedVisit, visit);
+    CHECK_IS_SUBTYPE(child, node);
+    CHECK_IS_NOT_SUBTYPE(sharedVisit, visit);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId outer = tbl({});
+    TypeId inner = tbl({{"visit", Property::readonly(fn({outer}, {}))}});
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(fn({parent}, {}));
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_write_only")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId outer = tbl({});
+    TypeId inner = tbl({{"slot", Property::writeonly(outer)}});
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["slot"] = Property::writeonly(parent);
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_write_only_does_not_poison_parent")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::writeonly(outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::writeonly(parent);
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_readonly_does_not_poison_parent")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["visit"] = Property::readonly(fn({outer}, {}));
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(fn({parent}, {}));
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_write_only_table_target_poison")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    // Write-only comparison is contravariant, so the outer table appears on the
+    // left. A failed standalone Child <: inner result must not be reused when
+    // Parent later stands in for outer.
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::writeonly(outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(parent)->props["x"] = Property::readonly(getBuiltins()->numberType);
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::writeonly(target);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_write_only_table_target_parent_first")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::writeonly(outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(parent)->props["x"] = Property::readonly(getBuiltins()->numberType);
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::writeonly(target);
+
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_read_write")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::rw(target, outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::rw(target, parent);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_read_write_parent_first")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({});
+    TypeId inner = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["self"] = Property::readonly(ty);
+            tt->props["slot"] = Property::rw(target, outer);
+        }
+    );
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    getMutable<ExternType>(child)->props["slot"] = Property::rw(target, parent);
+
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_three_levels")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId outer = tbl({});
+    TypeId mid = tbl({});
+    TypeId inner = tbl({{"visit", Property::readonly(fn({outer}, {}))}});
+    getMutable<TableType>(mid)->props["child"] = Property::readonly(inner);
+    getMutable<TableType>(outer)->props["parent"] = Property::readonly(mid);
+
+    TypeId grandparent = cls("Grandparent");
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(fn({grandparent}, {}));
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+    getMutable<ExternType>(grandparent)->props["parent"] = Property::readonly(parent);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_NOT_SUBTYPE(parent, mid);
+    CHECK_IS_SUBTYPE(grandparent, outer);
+    CHECK_IS_SUBTYPE(grandparent, outer);
+    CHECK_IS_NOT_SUBTYPE(parent, mid);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "nested_receiver_dependency_union")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId outer = tbl({});
+    TypeId inner = tbl({{"visit", Property::readonly(fn({join(outer, getBuiltins()->stringType)}, {}))}});
+    getMutable<TableType>(outer)->props["child"] = Property::readonly(inner);
+
+    TypeId parent = cls("Parent");
+    TypeId child = cls("Child");
+    getMutable<ExternType>(child)->props["visit"] = Property::readonly(fn({join(parent, getBuiltins()->stringType)}, {}));
+    getMutable<ExternType>(parent)->props["child"] = Property::readonly(child);
+
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_SUBTYPE(parent, outer);
+    CHECK_IS_NOT_SUBTYPE(child, inner);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_self_read_follows_bound_types")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["X"] = Property::readonly(ty);
+        }
+    );
+
+    TypeId child = cls("BoundChild");
+    TypeId boundChild = arena.addType(BlockedType{});
+    asMutable(boundChild)->ty.emplace<BoundType>(child);
+    TypeId boundNode = arena.addType(BlockedType{});
+    asMutable(boundNode)->ty.emplace<BoundType>(node);
+    getMutable<ExternType>(child)->props["X"] = Property::readonly(boundChild);
+
+    TypeId boundNodeTable = node;
+    getMutable<TableType>(boundNodeTable)->props["X"] = Property::readonly(boundNode);
+
+    CHECK_IS_SUBTYPE(child, node);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_extern_children_share_their_subtyping_result")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["left"] = Property::readonly(ty);
+            tt->props["right"] = Property::readonly(ty);
+            tt->props["visit"] = Property::readonly(fn({ty}, {}));
+        }
+    );
+
+    TypeId child = nullptr;
+    for (int i = 0; i < 15; ++i)
+    {
+        TypeId current = cls("Node" + std::to_string(i));
+        ExternType* et = getMutable<ExternType>(current);
+        et->props["left"] = Property::readonly(child ? child : current);
+        et->props["right"] = Property::readonly(child ? child : current);
+        et->props["visit"] = Property::readonly(fn({current}, {}));
+        child = current;
+    }
+
+    CHECK_IS_SUBTYPE(child, node);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_extern_children_with_plain_table_property_share_their_subtyping_result")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId meta = tbl({{"id", Property::readonly(getBuiltins()->numberType)}});
+    TypeId node = cyclicTable(
+        [&](TypeId ty, TableType* tt)
+        {
+            tt->props["left"] = Property::readonly(ty);
+            tt->props["right"] = Property::readonly(ty);
+            tt->props["visit"] = Property::readonly(fn({ty}, {}));
+            tt->props["meta"] = Property::readonly(meta);
+        }
+    );
+
+    TypeId child = nullptr;
+    for (int i = 0; i < 15; ++i)
+    {
+        TypeId current = cls("MetaNode" + std::to_string(i));
+        ExternType* et = getMutable<ExternType>(current);
+        et->props["left"] = Property::readonly(child ? child : current);
+        et->props["right"] = Property::readonly(child ? child : current);
+        et->props["visit"] = Property::readonly(fn({current}, {}));
+        et->props["meta"] = Property::readonly(meta);
+        child = current;
+    }
+
+    SubtypingResult result = isSubtype(child, node);
+    CHECK(result.isSubtype);
+    CHECK(!result.normalizationTooComplex);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_optional_reads_on_extern_types_are_not_too_complex")
+{
+    // LuauReworkSubtypingSubstitutions2 checks the same pairs again for every option of a union, which is too complex here.
+    ScopedFastFlag sffs[] = {{FFlag::LuauFixRecursiveExternSubtyping, true}, {FFlag::LuauReworkSubtypingSubstitutions2, false}};
+
+    const int count = 24;
+    std::vector<TypeId> externs;
+    std::vector<TypeId> tables;
+    for (int i = 0; i < count; ++i)
+    {
+        externs.push_back(cls("Node" + std::to_string(i)));
+        tables.push_back(tbl({}));
+    }
+
+    for (int i = 0; i < count; ++i)
+    {
+        for (auto [name, target] : {std::pair{"a", i + 1}, std::pair{"b", 5 * i + 2}, std::pair{"c", 7 * i + 3}})
+        {
+            getMutable<ExternType>(externs[i])->props[name] = Property::readonly(join(externs[target % count], getBuiltins()->nilType));
+            getMutable<TableType>(tables[i])->props[name] = Property::readonly(join(tables[target % count], getBuiltins()->nilType));
+        }
+    }
+
+    SubtypingResult result = isSubtype(externs[0], tables[0]);
+    CHECK(result.isSubtype);
+    CHECK(!result.normalizationTooComplex);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "recursive_unions_of_extern_types_are_not_too_complex")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauFixRecursiveExternSubtyping, true}, {FFlag::LuauReworkSubtypingSubstitutions2, false}};
+
+    const int count = 6;
+    std::vector<TypeId> externs;
+    std::vector<TypeId> tables;
+    for (int i = 0; i < count; ++i)
+    {
+        // Nothing fits the last table, but every union below has another option.
+        externs.push_back(cls("Node" + std::to_string(i), {{"v", Property::readonly(getBuiltins()->numberType)}}));
+        tables.push_back(tbl({{"v", Property::readonly(i == count - 1 ? getBuiltins()->stringType : getBuiltins()->numberType)}}));
+    }
+
+    for (int i = 0; i < count; ++i)
+    {
+        for (auto [name, target] : {std::pair{"a", i + 1}, std::pair{"b", 3 * i + 2}})
+        {
+            getMutable<ExternType>(externs[i])->props[name] = Property::readonly(join(externs[target % count], externs[(target + 1) % count]));
+            getMutable<TableType>(tables[i])->props[name] = Property::readonly(join(tables[target % count], tables[(target + 1) % count]));
+        }
+    }
+
+    SubtypingResult result = isSubtype(externs[0], tables[0]);
+    CHECK(result.isSubtype);
+    CHECK(!result.normalizationTooComplex);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "small_recursive_extern_types_are_not_too_complex_with_reworked_substitutions")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauFixRecursiveExternSubtyping, true}, {FFlag::LuauReworkSubtypingSubstitutions2, true}};
+
+    TypeId num = getBuiltins()->numberType;
+    TypeId str = getBuiltins()->stringType;
+    TypeId nil = getBuiltins()->nilType;
+    const auto read = [](TypeId ty)
+    {
+        return Property::readonly(ty);
+    };
+
+    TypeId t0 = tbl({});
+    TypeId t1 = tbl({});
+    TypeId t2 = tbl({});
+    TypeId t3 = tbl({});
+    TypeId t4 = tbl({{"a", read(t1)}, {"c", read(t3)}});
+    // Every property has its own union, as it does in source code.
+    const auto either = [&]()
+    {
+        return read(join(t0, t2));
+    };
+    getMutable<TableType>(t0)->props = {{"a", either()}, {"e", read(t1)}, {"h", either()}};
+    getMutable<TableType>(t1)->props = {{"c", read(str)}, {"f", read(t0)}, {"h", either()}};
+    getMutable<TableType>(t2)->props = {{"a", read(nil)}, {"e", either()}, {"f", read(t0)}, {"h", read(join(t3, nil))}};
+    getMutable<TableType>(t3)->props = {{"a", read(t2)}, {"c", either()}, {"f", read(t2)}, {"h", read(t1)}};
+
+    TypeId e0 = cls("Node0");
+    TypeId e1 = cls("Node1");
+    TypeId e2 = cls("Node2");
+    TypeId e3 = cls("Node3");
+    getMutable<ExternType>(e0)->props = {{"a", read(e2)}, {"c", read(str)}, {"e", read(e1)}, {"f", read(t4)}, {"h", read(e0)}};
+    getMutable<ExternType>(e1)->props = {{"a", read(str)}, {"c", read(str)}, {"e", read(t4)}, {"f", read(e0)}, {"h", read(e2)}};
+    getMutable<ExternType>(e2)->props = {{"a", read(nil)}, {"c", read(str)}, {"e", read(e2)}, {"f", read(e0)}, {"h", read(e3)}};
+    getMutable<ExternType>(e3)->props = {{"a", read(e2)}, {"c", read(e2)}, {"e", num}, {"f", read(e2)}, {"h", read(e1)}};
+
+    SubtypingResult result = isSubtype(e3, t3);
+    CHECK(result.isSubtype);
+    CHECK(!result.normalizationTooComplex);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "a_failure_that_depends_on_the_receiver_is_not_reused")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId target = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId outer = tbl({{"x", Property::readonly(getBuiltins()->numberType)}});
+    TypeId inner = tbl({{"slot", Property::writeonly(outer)}});
+    TypeId middle = tbl({{"child", Property::readonly(inner)}});
+    getMutable<TableType>(outer)->props["middle"] = Property::readonly(middle);
+
+    TypeId child = cls("Child", {{"slot", Property::writeonly(target)}});
+    TypeId parent = cls("Parent", {{"child", Property::readonly(child)}});
+    TypeId root = cls("Root", {{"x", Property::readonly(getBuiltins()->stringType)}, {"middle", Property::readonly(parent)}});
+
+    CHECK_IS_NOT_SUBTYPE(root, outer);
+    CHECK_IS_SUBTYPE(parent, middle);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "a_failure_that_depends_on_a_generic_is_not_reused")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypePackId pack = arena.addTypePack(GenericTypePack{moduleScope.get(), "A"});
+    TypeId callback = arena.addType(FunctionType{pack, getBuiltins()->emptyTypePack});
+    TypeId table = tbl({{"f", Property::readonly(callback)}});
+    TypeId generic = arena.addType(FunctionType{{}, {pack}, arena.addTypePack({table}), getBuiltins()->emptyTypePack});
+    TypeId child = cls("Child", {{"f", Property::readonly(fn({getBuiltins()->numberType}, {}))}});
+
+    CHECK_IS_NOT_SUBTYPE(child, table);
+    CHECK_IS_SUBTYPE(generic, fn({child}, {}));
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "a_failure_inside_a_recursive_comparison_does_not_drop_reasons_later")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId left = cls("Left", {{"n", Property::readonly(getBuiltins()->numberType)}});
+    TypeId right = cls("Right", {{"x", Property::readonly(getBuiltins()->numberType)}, {"left", Property::readonly(left)}});
+    getMutable<ExternType>(left)->props["right"] = Property::readonly(right);
+
+    TypeId leftTable = tbl({{"n", Property::readonly(getBuiltins()->stringType)}});
+    TypeId rightTable = tbl({{"x", Property::readonly(getBuiltins()->stringType)}, {"left", Property::readonly(leftTable)}});
+    getMutable<TableType>(leftTable)->props["right"] = Property::readonly(rightTable);
+
+    // Right is compared inside Left first, where the wrong `n` isn't known yet.
+    CHECK_IS_NOT_SUBTYPE(left, leftTable);
+    CHECK_EQ(2, isSubtype(right, rightTable).reasoning.size());
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "results_that_rest_on_a_failed_comparison_are_not_reused")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId first = tbl({});
+    TypeId second = tbl({{"shared", first}});
+    getMutable<TableType>(first)->props = {{"next", Property::readonly(first)}, {"self", Property::readonly(second)}};
+
+    // Child fits neither table, but it fits `second` as long as `second` is assumed to fit `first`.
+    TypeId child = cls("Child", {{"next", Property::readonly(second)}, {"shared", second}});
+    getMutable<ExternType>(child)->props["self"] = Property::readonly(child);
+    TypeId parent = cls("Parent", {{"child", Property::readonly(child)}});
+
+    CHECK_IS_NOT_SUBTYPE(child, first);
+    CHECK_IS_NOT_SUBTYPE(child, second);
+    CHECK_IS_NOT_SUBTYPE(parent, tbl({{"child", Property::readonly(join(first, second))}}));
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "results_that_rest_on_a_failed_comparison_are_not_reused_after_a_semantic_test")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    TypeId left = cls("Left", {{"n", Property::readonly(getBuiltins()->numberType)}});
+    TypeId stringOrLeft = join(left, getBuiltins()->stringType);
+    TypeId refined = meet(stringOrLeft, negate(getBuiltins()->stringType));
+    TypeId free = arena.addType(FreeType{moduleScope.get(), left, getBuiltins()->unknownType, Polarity::Mixed});
+
+    for (TypeId back : {refined, free})
+    {
+        TypeId right = cls("Right", {{"left", Property::readonly(back)}});
+        getMutable<ExternType>(left)->props["right"] = Property::readonly(right);
+
+        TypeId leftTable = tbl({{"n", Property::readonly(getBuiltins()->stringType)}});
+        TypeId rightTable = tbl({{"left", Property::readonly(leftTable)}});
+        getMutable<TableType>(leftTable)->props["right"] = Property::readonly(rightTable);
+
+        // Right only fits while Left is assumed to fit.
+        CHECK_IS_NOT_SUBTYPE(left, leftTable);
+        CHECK_IS_NOT_SUBTYPE(right, rightTable);
+    }
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "results_that_need_a_receiver_are_not_reused_without_it")
+{
+    ScopedFastFlag sff{FFlag::LuauFixRecursiveExternSubtyping, true};
+
+    {
+        TypeId first = tbl({});
+        TypeId second = tbl({{"b", Property::readonly(first)}});
+        getMutable<TableType>(first)->props["a"] = Property::readonly(second);
+        getMutable<TableType>(second)->props["a"] = Property::readonly(second);
+        TypeId object = cls("Object", {{"a", Property::readonly(join(first, second))}, {"b", Property::readonly(second)}});
+
+        CHECK_IS_SUBTYPE(object, first);
+        CHECK_IS_NOT_SUBTYPE(object, second);
+    }
+
+    {
+        TypeId second = tbl({});
+        getMutable<TableType>(second)->props["b"] = Property::readonly(second);
+        TypeId first = tbl({{"a", Property::readonly(second)}});
+        TypeId inner = cls("Inner", {{"b", Property::readonly(first)}});
+        TypeId middle = cls("Middle", {{"b", Property::readonly(inner)}});
+        TypeId object = cls("Object", {{"a", Property::readonly(middle)}, {"b", Property::readonly(middle)}});
+
+        // `first` stands for Object in the first test, but it has no `b` in the second one.
+        CHECK_IS_SUBTYPE(object, first);
+        CHECK_IS_NOT_SUBTYPE(object, second);
+    }
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "large_recursive_comparisons_become_less_exact_instead_of_too_complex")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauFixRecursiveExternSubtyping, true}, {FFlag::LuauReworkSubtypingSubstitutions2, false}};
+    ScopedFastInt iterationLimit{FInt::LuauSubtypingIterationLimit, 200};
+    ScopedFastInt exactLimit{FInt::LuauSubtypingExactIterationLimit, 100};
+    ScopedFastInt retryLimit{FInt::LuauSubtypingRetryFailuresLimit, 20};
+
+    TypeId t0 = tbl({});
+    TypeId t1 = tbl({});
+    TypeId t2 = tbl({});
+    TypeId t3 = tbl({});
+    TypeId nil = getBuiltins()->nilType;
+
+    // Needs LuauSubtypingRetryFailuresLimit.
+    getMutable<TableType>(t0)->props = {{"d", join(t0, t2)}};
+    getMutable<TableType>(t1)->props = {{"b", Property::readonly(t2)}, {"d", t0}};
+    getMutable<TableType>(t2)->props = {{"a", Property::writeonly(t1)}, {"b", Property::readonly(t1)}, {"d", t2}};
+    TypeId failing = cls("Failing", {{"b", Property::readonly(nil)}, {"d", join(t1, nil)}});
+    getMutable<ExternType>(failing)->props["a"] = Property::writeonly(cls("Other"));
+
+    SubtypingResult result = isSubtype(failing, t0);
+    CHECK(!result.isSubtype);
+    CHECK(!result.normalizationTooComplex);
+
+    // Needs LuauSubtypingExactIterationLimit.
+    TypeId u0 = tbl({{"a", t3}});
+    TypeId u2 = tbl({{"b", Property::readonly(u0)}});
+    getMutable<TableType>(u2)->props["a"] = u2;
+    getMutable<TableType>(u2)->props["c"] = u2;
+    getMutable<TableType>(u0)->props["c"] = u2;
+    getMutable<TableType>(t3)->props = {{"c", join(u0, u2)}, {"d", Property::writeonly(t3)}};
+    TypeId u1 = tbl({{"a", t3}, {"c", u2}});
+    TypeId first = cls("First", {{"c", u1}});
+    TypeId second = cls("Second", {{"a", first}, {"c", first}, {"d", Property::writeonly(u0)}});
+    getMutable<ExternType>(first)->props["a"] = second;
+    getMutable<ExternType>(first)->props["b"] = Property::readonly(first);
+
+    result = isSubtype(second, u1);
+    CHECK(!result.isSubtype);
+    CHECK(!result.normalizationTooComplex);
+}
+
+TEST_CASE_FIXTURE(SubtypeFixture, "a_recursive_comparison_that_ran_out_of_steps_can_be_asked_again")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauFixRecursiveExternSubtyping, true}, {FFlag::LuauSubtypingSharedIterationCount, true}};
+    ScopedFastInt sfi{FInt::LuauSubtypingIterationLimit, 5};
+
+    TypeId child = cls("Child");
+    TypeId childTable = tbl({{"b", Property::readonly(getBuiltins()->numberType)}});
+    getMutable<ExternType>(child)->props = {
+        {"a", Property::readonly(join(child, getBuiltins()->nilType))}, {"b", Property::readonly(getBuiltins()->numberType)}
+    };
+    getMutable<TableType>(childTable)->props["a"] = Property::readonly(join(childTable, getBuiltins()->nilType));
+
+    TypeId parent = cls("Parent", {{"child", Property::readonly(child)}});
+    CHECK(isSubtype(parent, tbl({{"child", Property::readonly(childTable)}})).normalizationTooComplex);
+    CHECK_IS_SUBTYPE(child, childTable);
 }
 
 TEST_CASE_FIXTURE(SubtypeFixture, "Vec2 <: { X: number }")
