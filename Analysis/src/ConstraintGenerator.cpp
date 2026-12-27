@@ -52,6 +52,7 @@ LUAU_FLAGVERSION(LuauBanGlobalsInTypeFunctions, 3)
 LUAU_FASTFLAGVARIABLE(LuauFillInUninitializedGlobals)
 LUAU_FLAGVERSION(LuauFillInUninitializedGlobals, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAGVARIABLE(LuauComparisonStringLiteralsAreStrings)
 LUAU_FLAGVERSION(LuauExperimentalWhileLocalAnalysis, 2)
 
 namespace Luau
@@ -3933,22 +3934,20 @@ Inference ConstraintGenerator::checkAstExprBinary(
         return Inference{resultType, std::move(refinement)};
     }
     case AstExprBinary::Op::CompareLt:
-    {
-        addConstraint(scope, location, EqualityConstraint{leftType, rightType});
-        return Inference{builtinTypes->booleanType, std::move(refinement)};
-    }
     case AstExprBinary::Op::CompareGe:
-    {
-        addConstraint(scope, location, EqualityConstraint{leftType, rightType});
-        return Inference{builtinTypes->booleanType, std::move(refinement)};
-    }
     case AstExprBinary::Op::CompareLe:
-    {
-        addConstraint(scope, location, EqualityConstraint{leftType, rightType});
-        return Inference{builtinTypes->booleanType, std::move(refinement)};
-    }
     case AstExprBinary::Op::CompareGt:
     {
+        if (FFlag::LuauComparisonStringLiteralsAreStrings)
+        {
+            // A literal's free type cannot be generalized while the other operand
+            // is bound to it, and only its primitive type matters to an ordering.
+            if (left->is<AstExprConstantString>())
+                leftType = builtinTypes->stringType;
+            if (right->is<AstExprConstantString>())
+                rightType = builtinTypes->stringType;
+        }
+
         addConstraint(scope, location, EqualityConstraint{leftType, rightType});
         return Inference{builtinTypes->booleanType, std::move(refinement)};
     }
