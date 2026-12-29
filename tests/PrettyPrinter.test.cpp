@@ -2921,4 +2921,21 @@ TEST_CASE("pretty_print_readonly_indexer")
     CHECK_EQ(code, prettyPrint(code, {}, true, true).code);
 }
 
+TEST_CASE("tokens_stay_apart_without_cst")
+{
+    // The first two lines get longer when printed, which uses up the space that was there in the source
+    std::string code = R"(local a = .5 and .25 or x
+type T<U = (V, V) -> W> = U
+local b = 0 ..c
+)";
+
+    Allocator allocator;
+    AstNameTable names{allocator};
+    ParseResult parseResult = Parser::parse(code.data(), code.size(), names, allocator, {});
+    REQUIRE(parseResult.errors.empty());
+
+    std::string printed = prettyPrintWithTypes(*parseResult.root);
+    CHECK_EQ("local a = 0.5 and 0.25 or x\ntype T<U = (V, V)->  (W)> =U\nlocal b = 0 ..c\n", printed);
+}
+
 TEST_SUITE_END();
