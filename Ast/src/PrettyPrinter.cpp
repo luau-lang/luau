@@ -754,6 +754,9 @@ struct Printer
                     writer.maybeSpace(a->right->location.begin, 2);
                     break;
                 case AstExprBinary::Concat:
+                    // Without a space, the dots after a number would be read as part of it
+                    writer.space();
+                    break;
                 case AstExprBinary::CompareNe:
                 case AstExprBinary::CompareEq:
                 case AstExprBinary::CompareLe:
@@ -769,7 +772,10 @@ struct Printer
                 }
             }
 
-            writer.symbol(toString(a->op));
+            if (a->op == AstExprBinary::And || a->op == AstExprBinary::Or)
+                writer.keyword(toString(a->op));
+            else
+                writer.symbol(toString(a->op));
 
             visualize(*a->right);
         }
@@ -1351,7 +1357,11 @@ struct Printer
                     maybeAdvanceAndWrite(cstNode->equalsPosition, "=");
                 else
                 {
-                    writer.maybeSpace(a->type->location.begin, 2);
+                    // Without a space, the '>' that closes the generics and '=' would be read as '>='
+                    if (a->generics.size > 0 || a->genericPacks.size > 0)
+                        writer.space();
+                    else
+                        writer.maybeSpace(a->type->location.begin, 2);
                     writer.symbol("=");
                 }
 
