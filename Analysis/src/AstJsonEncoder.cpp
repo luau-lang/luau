@@ -685,6 +685,19 @@ struct AstJsonEncoder : public AstVisitor
         );
     }
 
+    void write(class AstExprInstantiate* node)
+    {
+        writeNode(
+            node,
+            "AstExprInstantiate",
+            [&]()
+            {
+                PROP(expr);
+                PROP(typeArguments);
+            }
+        );
+    }
+
     void write(class AstExprError* node)
     {
         writeNode(
@@ -1351,6 +1364,12 @@ struct AstJsonEncoder : public AstVisitor
     }
 
     bool visit(class AstExprTypeAssertion* node) override
+    {
+        write(node);
+        return false;
+    }
+
+    bool visit(class AstExprInstantiate* node) override
     {
         write(node);
         return false;

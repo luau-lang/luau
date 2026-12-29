@@ -727,4 +727,14 @@ TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstTypeOptional")
     CHECK(toJson(root->body.data[0]) == expected);
 }
 
+TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstExprInstantiate")
+{
+    AstStat* statement = expectParseStatement("local a = f<<number, ...string>>");
+
+    std::string_view expected =
+        R"({"type":"AstStatLocal","location":"0,0 - 0,32","vars":[{"luauType":null,"name":"a","isConst":false,"type":"AstLocal","location":"0,6 - 0,7"}],"values":[{"type":"AstExprInstantiate","location":"0,10 - 0,32","expr":{"type":"AstExprGlobal","location":"0,10 - 0,11","global":"f"},"typeArguments":[{"type":"AstTypeReference","location":"0,13 - 0,19","name":"number","nameLocation":"0,13 - 0,19","parameters":[]},{"type":"AstTypePackVariadic","location":"0,21 - 0,30","variadicType":{"type":"AstTypeReference","location":"0,24 - 0,30","name":"string","nameLocation":"0,24 - 0,30","parameters":[]}}]}]})";
+
+    CHECK(toJson(statement) == expected);
+}
+
 TEST_SUITE_END();
