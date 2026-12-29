@@ -922,10 +922,11 @@ struct Printer
             }
             else
             {
+                writer.keyword("do");
+
                 for (const auto& s : block->body)
                     visualize(*s);
 
-                writer.advance(block->location.end);
                 writeEnd(program.location);
             }
         }
