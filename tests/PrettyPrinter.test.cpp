@@ -2921,4 +2921,16 @@ TEST_CASE("pretty_print_readonly_indexer")
     CHECK_EQ(code, prettyPrint(code, {}, true, true).code);
 }
 
+TEST_CASE("quoted_table_type_properties_without_cst")
+{
+    std::string code = R"(type T = { a: X, ['c-d']: X, ['end']: X, ['1']: X, ['']: X })";
+
+    Allocator allocator;
+    AstNameTable names{allocator};
+    ParseResult parseResult = Parser::parse(code.data(), code.size(), names, allocator, {});
+    REQUIRE(parseResult.errors.empty());
+
+    CHECK_EQ(code, prettyPrintWithTypes(*parseResult.root));
+}
+
 TEST_SUITE_END();

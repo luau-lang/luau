@@ -35,6 +35,11 @@ bool isIdentifierChar(char c)
     return isIdentifierStartChar(c) || isDigit(c);
 }
 
+bool isIdentifierName(const std::string& s)
+{
+    return !s.empty() && isIdentifierStartChar(s[0]) && std::all_of(s.begin(), s.end(), isIdentifierChar) && !Luau::Lexer::isReserved(s);
+}
+
 const std::vector<std::string> keywords = {"and",   "break", "do",  "else", "elseif", "end",    "false", "for",  "function", "if",   "in",
                                            "local", "nil",   "not", "or",   "repeat", "return", "then",  "true", "until",    "while"};
 
@@ -1988,12 +1993,21 @@ struct Printer
                     for (size_t i = 0; i < a->props.size; ++i)
                     {
                         comma();
-                        advance(a->props.data[i].location.begin);
-                        writer.identifier(a->props.data[i].name.value);
-                        if (a->props.data[i].type)
+                        const AstTableProp& prop = a->props.data[i];
+
+                        advance(prop.location.begin);
+                        if (isIdentifierName(prop.name.value))
+                            writer.identifier(prop.name.value);
+                        else
+                        {
+                            writer.symbol("[");
+                            writer.string(prop.name.value);
+                            writer.symbol("]");
+                        }
+                        if (prop.type)
                         {
                             writer.symbol(":");
-                            visualizeTypeAnnotation(*a->props.data[i].type);
+                            visualizeTypeAnnotation(*prop.type);
                         }
                     }
                     if (a->indexer)
