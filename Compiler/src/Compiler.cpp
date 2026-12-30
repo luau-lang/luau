@@ -385,12 +385,14 @@ struct Compiler
 
             if (FFlag::DebugLuauUserDefinedClasses)
             {
-                for (auto& [classLocal, classReg] : exports.exportedClasses)
+                for (auto& classLocal : exports.exportedClasses)
                 {
                     BytecodeBuilder::StringRef classNameRef = sref(classLocal->name);
                     int32_t classNameCid = bytecode.addConstantString(classNameRef);
                     if (classNameCid < 0)
                         CompileError::raise(locNode->location, "Exceeded constant limit; simplify the code to compile");
+
+                    uint8_t classReg = getLocalReg(classLocal);
 
                     bytecode.emitABC(LOP_SETTABLEKS, classReg, tableReg, uint8_t(BytecodeBuilder::getStringHash(classNameRef)));
                     bytecode.emitAux(classNameCid);
@@ -2048,9 +2050,7 @@ struct Compiler
             uint8_t reg = allocReg(decl, 1u);
             pushLocal(decl->localName, reg, kDefaultAllocPc);
             checkExportedLocal(decl->localName, decl->location);
-            // we eagerly insert into the exported classes map, as the class may be referenced by one of its methods
             ensureExportTable(decl);
-            exports.exportedClasses[decl->localName] = reg;
             compileClassObject(decl, reg);
         }
             break;
@@ -3449,7 +3449,7 @@ struct Compiler
         }
         else if (AstExprLocal* expr = node->as<AstExprLocal>())
         {
-            if (FFlag::LuauExportValueSyntax && expr->local->isExported && !exports.exportedClassLocals.contains(expr->local) &&
+            if (FFlag::LuauExportValueSyntax && expr->local->isExported && !exports.exportedClasses.contains(expr->local) &&
                 (!FFlag::LuauOptimizeExportTable || !exports.exportedFunctions.contains(expr->local)))
             {
                 BytecodeBuilder::StringRef name = sref(expr->local->name);
@@ -5871,7 +5871,7 @@ struct Compiler
     {
         DenseHashMap<AstExprFunction*, std::vector<AstStatClass*>>& enclosingClasses;
         DenseHashMap<AstStatClass*, DenseHashMap<AstName, std::pair<uint8_t, bool>>>& classPrivateFieldOffsets;
-        DenseHashSet<AstLocal*>& exportedClassLocals;
+        DenseHashSet<AstLocal*>& exportedClasses;
 
         std::vector<AstStatClass*> classStack;
         std::vector<AstExprFunction*> funcStack;
@@ -5880,11 +5880,11 @@ struct Compiler
         ClassVisitor(
             DenseHashMap<AstExprFunction*, std::vector<AstStatClass*>>& enclosingClasses,
             DenseHashMap<AstStatClass*, DenseHashMap<AstName, std::pair<uint8_t, bool>>>& classPrivateFieldOffsets,
-            DenseHashSet<AstLocal*>& exportedClassLocals
+            DenseHashSet<AstLocal*>& exportedClasses
         )
             : enclosingClasses(enclosingClasses)
             , classPrivateFieldOffsets(classPrivateFieldOffsets)
-            , exportedClassLocals(exportedClassLocals)
+            , exportedClasses(exportedClasses)
         {
             LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
         }
@@ -5892,7 +5892,7 @@ struct Compiler
         bool visit(AstStatClass* cls) override
         {
             if (cls->declModifier == AstStatClass::DeclModifier::Export)
-                exportedClassLocals.insert(cls->localName);
+                exportedClasses.insert(cls->localName);
 
             if (cls->super)
                 cls->super->visit(this);
@@ -6126,8 +6126,7 @@ struct Compiler
     struct Exports
     {
         AstLocal exportTableLocal;
-        DenseHashSet<AstLocal*> exportedClassLocals;
-        DenseHashMap<AstLocal*, uint8_t> exportedClasses;
+        DenseHashSet<AstLocal*> exportedClasses;
         DenseHashSet<AstLocal*> exportedFunctions;
         std::vector<AstLocal*> exportedVariables;
         int32_t exportedTableCid = -1;
@@ -6293,7 +6292,7 @@ void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, A
 
     if (FFlag::DebugLuauUserDefinedClasses)
     {
-        Compiler::ClassVisitor classVisitor(compiler.enclosingClasses, compiler.classPrivateFieldOffsets, compiler.exports.exportedClassLocals);
+        Compiler::ClassVisitor classVisitor(compiler.enclosingClasses, compiler.classPrivateFieldOffsets, compiler.exports.exportedClasses);
         root->visit(&classVisitor);
     }
 
