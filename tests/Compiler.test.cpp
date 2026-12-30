@@ -14664,6 +14664,59 @@ CALL R3 1 1
 RETURN R3 1
 )"
     );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+export class Point
+    function create()
+        return Point {}
+    end
+end
+
+local point = Point.create()
+)",
+                   0,
+                   2
+               ),
+        R"(
+GETUPVAL R0 U0
+NEWTABLE R1 0 0
+FINCONSTRUCT R1 L0
+CALL R0 1 -1
+L0: RETURN R0 -1
+)"
+    );
+
+    CHECK_EQ(
+        "\n" + compileFunction(
+                   R"(
+export class Point
+    function create()
+        return Point {}
+    end
+end
+
+local point = Point.create()
+)",
+                   1,
+                   2
+               ),
+    R"(
+NEWTABLE R1 0 0
+NEWCLASS R0 no_base K4 0 [class Point (public fields: 0, public methods: 2, private fields: 0, private methods: 0)]
+DUPCLOSURE R2 K1 ['create']
+CAPTURE VAL R0
+NEWCLASSMEMBER R0 R2 [public] ['create']
+GETTABLEKS R2 R0 K2 ['create']
+CALL R2 0 1
+SETTABLEKS R0 R1 K0 ['Point']
+GETIMPORT R3 7 [table.freeze]
+MOVE R4 R1
+CALL R3 1 1
+RETURN R3 1
+)"
+    );
 }
 
 TEST_CASE("VectorOptionsDefault")

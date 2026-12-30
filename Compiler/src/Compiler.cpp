@@ -3449,7 +3449,7 @@ struct Compiler
         }
         else if (AstExprLocal* expr = node->as<AstExprLocal>())
         {
-            if (FFlag::LuauExportValueSyntax && expr->local->isExported && !exports.exportedClasses.contains(expr->local) &&
+            if (FFlag::LuauExportValueSyntax && expr->local->isExported && !exports.exportedClassLocals.contains(expr->local) &&
                 (!FFlag::LuauOptimizeExportTable || !exports.exportedFunctions.contains(expr->local)))
             {
                 BytecodeBuilder::StringRef name = sref(expr->local->name);
@@ -5871,6 +5871,7 @@ struct Compiler
     {
         DenseHashMap<AstExprFunction*, std::vector<AstStatClass*>>& enclosingClasses;
         DenseHashMap<AstStatClass*, DenseHashMap<AstName, std::pair<uint8_t, bool>>>& classPrivateFieldOffsets;
+        DenseHashSet<AstLocal*>& exportedClassLocals;
 
         std::vector<AstStatClass*> classStack;
         std::vector<AstExprFunction*> funcStack;
@@ -5878,16 +5879,21 @@ struct Compiler
 
         ClassVisitor(
             DenseHashMap<AstExprFunction*, std::vector<AstStatClass*>>& enclosingClasses,
-            DenseHashMap<AstStatClass*, DenseHashMap<AstName, std::pair<uint8_t, bool>>>& classPrivateFieldOffsets
+            DenseHashMap<AstStatClass*, DenseHashMap<AstName, std::pair<uint8_t, bool>>>& classPrivateFieldOffsets,
+            DenseHashSet<AstLocal*>& exportedClassLocals
         )
             : enclosingClasses(enclosingClasses)
             , classPrivateFieldOffsets(classPrivateFieldOffsets)
+            , exportedClassLocals(exportedClassLocals)
         {
             LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
         }
 
         bool visit(AstStatClass* cls) override
         {
+            if (cls->declModifier == AstStatClass::DeclModifier::Export)
+                exportedClassLocals.insert(cls->localName);
+
             if (cls->super)
                 cls->super->visit(this);
 
@@ -6120,6 +6126,7 @@ struct Compiler
     struct Exports
     {
         AstLocal exportTableLocal;
+        DenseHashSet<AstLocal*> exportedClassLocals;
         DenseHashMap<AstLocal*, uint8_t> exportedClasses;
         DenseHashSet<AstLocal*> exportedFunctions;
         std::vector<AstLocal*> exportedVariables;
@@ -6286,7 +6293,7 @@ void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, A
 
     if (FFlag::DebugLuauUserDefinedClasses)
     {
-        Compiler::ClassVisitor classVisitor(compiler.enclosingClasses, compiler.classPrivateFieldOffsets);
+        Compiler::ClassVisitor classVisitor(compiler.enclosingClasses, compiler.classPrivateFieldOffsets, compiler.exports.exportedClassLocals);
         root->visit(&classVisitor);
     }
 
