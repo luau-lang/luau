@@ -756,6 +756,21 @@ void luaH_resizearray(lua_State* L, LuaTable* t, int nasize)
     resize(L, t, asize, nsize);
 }
 
+void luaH_growarray(lua_State* L, LuaTable* t, int minsize)
+{
+    // grow geometrically to make sure that a sequence of appends has amortized linear cost; an empty array is allocated at the exact size
+    int nasize = t->sizearray + t->sizearray / 2;
+
+    if (nasize > MAXSIZE)
+        nasize = MAXSIZE;
+
+    // if the key right after the largest array is in use, growing past minsize could move the boundary over the limit and fail needlessly
+    if (nasize < minsize || !ttisnil(luaH_getnum(t, MAXSIZE + 1)))
+        nasize = minsize;
+
+    luaH_resizearray(L, t, nasize);
+}
+
 void luaH_resizehash(lua_State* L, LuaTable* t, int nhsize)
 {
     resize(L, t, t->sizearray, nhsize);

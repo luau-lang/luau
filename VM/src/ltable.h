@@ -25,6 +25,7 @@ LUAI_FUNC TValue* luaH_set(lua_State* L, LuaTable* t, const TValue* key);
 LUAI_FUNC TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key);
 LUAI_FUNC LuaTable* luaH_new(lua_State* L, int narray, int lnhash);
 LUAI_FUNC void luaH_resizearray(lua_State* L, LuaTable* t, int nasize);
+LUAI_FUNC void luaH_growarray(lua_State* L, LuaTable* t, int minsize);
 LUAI_FUNC void luaH_resizehash(lua_State* L, LuaTable* t, int nhsize);
 LUAI_FUNC void luaH_free(lua_State* L, LuaTable* t, struct lua_Page* page);
 LUAI_FUNC int luaH_next(lua_State* L, LuaTable* t, StkId key);

@@ -135,6 +135,18 @@ do
   table.move({[1] = "first", [10000000] = "last"}, 1, 10000000, 1, a)
   eqT(a, {[1] = "first", [10000000] = "last"})
 
+  -- repeated appends grow the destination array geometrically instead of reallocating it on every call
+  a = table.create(1000, 0)
+  local chunk = {1}
+  table.move(chunk, 1, 1, #a + 1, a)
+  collectgarbage()
+  local before = gcinfo()
+  for i = 1, 400 do
+    table.move(chunk, 1, 1, #a + 1, a)
+  end
+  assert(#a == 1401)
+  assert(gcinfo() <= before)
+
   -- sparse moving on the fringes
   a = table.move({[maxI - 100] = 1, [maxI - 50] = 2, [maxI] = 3},
                  maxI - 100, maxI, -100, {})

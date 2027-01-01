@@ -80,6 +80,7 @@ LUAU_FASTFLAG(LuauCoroWrapFinalizeClear)
 LUAU_FASTFLAG(LuauProtectedErrorBeforeHandler)
 LUAU_FASTFLAG(LuauCompileNoOverflows)
 LUAU_FASTFLAG(LuauNoOverflows)
+LUAU_FASTFLAG(LuauTableMoveAmortizedGrowth)
 LUAU_FASTFLAG(LuauBytecodeLongJumpParse)
 LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
 
@@ -1482,6 +1483,7 @@ TEST_CASE("Sort")
 
 TEST_CASE("Move")
 {
+    ScopedFastFlag luauTableMoveAmortizedGrowth{FFlag::LuauTableMoveAmortizedGrowth, true};
 
     runConformance("move.luau");
 }

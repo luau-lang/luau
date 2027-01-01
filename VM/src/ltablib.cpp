@@ -12,6 +12,7 @@
 #include "lvm.h"
 
 LUAU_FASTFLAG(LuauNoOverflows)
+LUAU_FASTFLAGVARIABLE(LuauTableMoveAmortizedGrowth)
 
 static int foreachi(lua_State* L)
 {
@@ -293,7 +294,10 @@ static int tmove(lua_State* L)
 
         if (t > 0 && (t - 1) <= dst->sizearray && (t - 1 + n) > dst->sizearray)
         { // grow the destination table array
-            luaH_resizearray(L, dst, t - 1 + n);
+            if (FFlag::LuauTableMoveAmortizedGrowth)
+                luaH_growarray(L, dst, t - 1 + n);
+            else
+                luaH_resizearray(L, dst, t - 1 + n);
         }
 
         moveelements(L, 1, tt, f, e, t, sparsemove);
