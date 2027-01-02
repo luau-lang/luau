@@ -646,6 +646,7 @@ if(TARGET Luau.CLI.Test)
         tests/ReplWithPathFixture.cpp
         tests/RegisterCallbacks.h
         tests/RegisterCallbacks.cpp
+        tests/Flags.test.cpp
         tests/Repl.test.cpp
         tests/RequireByString.test.cpp
         tests/main.cpp)

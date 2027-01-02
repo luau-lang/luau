@@ -734,7 +734,7 @@ static void displayHelp(const char* argv0)
     printf("  --dump-promotion: print runtime promotion and recompilation logs when codegen is enabled\n");
     printf("  --codegen-perf: execute code using native code generation and profile using perf (only on Linux)\n");
     printf("  --program-args,-a: declare start of arguments to be passed to the Luau program\n");
-    printf("  --fflags=<flags>: comma-separated list of fast flags to enable/disable (--fflags=true,false,LuauFlag1=true,LuauFlag2=false).\n");
+    printf("  --fflags=<flags>: comma-separated list of fast flags to enable/disable (--fflags=true,false,LuauFlag1=true,LuauFlag2=false,LuauIntFlag=42).\n");
     printf("  --jit-inliner: enable JIT bytecode inliner\n");
 }
 

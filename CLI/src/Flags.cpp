@@ -2,6 +2,7 @@
 #include "Luau/Common.h"
 #include "Luau/ExperimentalFlags.h"
 
+#include <charconv>
 #include <string>
 #include <string_view>
 
@@ -10,26 +11,32 @@
 
 LUAU_FASTFLAGVARIABLE(DebugLuauAnalyzeDumpsCFG)
 
-static void setLuauFlag(std::string_view name, bool state)
+static void warnUnrecognizedFlag(std::string_view name)
 {
-    for (Luau::FValue<bool>* flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+    fprintf(stderr, "Warning: unrecognized flag '%.*s'.\n", int(name.length()), name.data());
+}
+
+template<typename T>
+static bool setLuauFlagValue(std::string_view name, T state)
+{
+    for (Luau::FValue<T>* flag = Luau::FValue<T>::list; flag; flag = flag->next)
     {
         if (name == flag->name)
         {
             flag->value = state;
-            return;
+            return true;
         }
         if (flag->version != 0)
         {
             if (name == std::string(flag->name) + std::to_string(flag->version))
             {
                 flag->value = state;
-                return;
+                return true;
             }
         }
     }
 
-    fprintf(stderr, "Warning: unrecognized flag '%.*s'.\n", int(name.length()), name.data());
+    return false;
 }
 
 static void setLuauFlags(bool state)
@@ -61,13 +68,26 @@ void setLuauFlags(const char* list)
             std::string_view value = element.substr(separator + 1);
 
             if (value == "true" || value == "True")
-                setLuauFlag(key, true);
+            {
+                if (!setLuauFlagValue(key, true))
+                    warnUnrecognizedFlag(key);
+            }
             else if (value == "false" || value == "False")
-                setLuauFlag(key, false);
+            {
+                if (!setLuauFlagValue(key, false))
+                    warnUnrecognizedFlag(key);
+            }
             else
-                fprintf(
-                    stderr, "Warning: unrecognized value '%.*s' for flag '%.*s'.\n", int(value.length()), value.data(), int(key.length()), key.data()
-                );
+            {
+                int state = 0;
+                std::from_chars_result result = std::from_chars(value.data(), value.data() + value.size(), state);
+                bool parsed = result.ec == std::errc() && result.ptr == value.data() + value.size();
+
+                if (!parsed || !setLuauFlagValue(key, state))
+                    fprintf(
+                        stderr, "Warning: unrecognized value '%.*s' for flag '%.*s'.\n", int(value.length()), value.data(), int(key.length()), key.data()
+                    );
+            }
         }
         else
         {
@@ -75,8 +95,8 @@ void setLuauFlags(const char* list)
                 setLuauFlags(true);
             else if (element == "false" || element == "False")
                 setLuauFlags(false);
-            else
-                setLuauFlag(element, true);
+            else if (!setLuauFlagValue(element, true))
+                warnUnrecognizedFlag(element);
         }
 
         if (ending != std::string_view::npos)

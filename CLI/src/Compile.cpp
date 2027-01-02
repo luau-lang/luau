@@ -455,7 +455,7 @@ static void displayHelp(const char* argv0)
     printf("  --vector-type=<name>: name of the vector type.\n");
     printf("  --only-parse: Only parse the input.\n");
     printf("  --parse-cst: Whether parser should parse CST in addition to AST.\n");
-    printf("  --fflags=<flags>: comma-separated list of fast flags to enable/disable (--fflags=true,false,LuauFlag1=true,LuauFlag2=false).\n");
+    printf("  --fflags=<flags>: comma-separated list of fast flags to enable/disable (--fflags=true,false,LuauFlag1=true,LuauFlag2=false,LuauIntFlag=42).\n");
 }
 
 static int assertionHandler(const char* expr, const char* file, int line, const char* function)
